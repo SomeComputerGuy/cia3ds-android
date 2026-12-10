@@ -885,11 +885,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         Text(
                             when {
                                 isBatch && !zipHas3ds && zipHasNds -> when {
+                                    ndsFormat.encrypted && ndsFormat.trimmed -> stringResource(R.string.batch_encrypt_trim_all)
                                     ndsFormat.encrypted -> stringResource(R.string.batch_encrypt_all)
                                     ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
                                     else -> stringResource(R.string.batch_decrypt_all)
                                 }
                                 isBatch -> stringResource(R.string.batch_decrypt_all)
+                                useNdsForAction && ndsFormat.encrypted && ndsFormat.trimmed -> stringResource(R.string.single_encrypt_trim_save_as)
                                 useNdsForAction && ndsFormat.encrypted -> stringResource(R.string.single_encrypt_save_as)
                                 useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
                                 else -> stringResource(R.string.single_save_as)

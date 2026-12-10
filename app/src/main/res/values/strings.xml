@@ -30,6 +30,7 @@
     <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.nds/.dsi/.srl inside the zip.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_encrypt_save_as">Encrypt and save…</string>
+    <string name="single_encrypt_trim_save_as">Encrypt, trim and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
     <string name="single_idle">Pick a file to begin.</string>
@@ -68,6 +69,7 @@
     <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_encrypt_all">Encrypt all</string>
+    <string name="batch_encrypt_trim_all">Encrypt and trim all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_idle">No folder selected.</string>
     <string name="batch_no_files">No .cia, .3ds, .nds, .dsi or .srl files found in this folder.</string>
