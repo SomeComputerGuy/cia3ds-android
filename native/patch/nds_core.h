@@ -16,7 +16,7 @@ struct NdsInfo {
     std::string title;         // header 0x00, trimmed ASCII
     std::string gamecode;      // header 0x0C
     std::string maker;         // header 0x10
-    std::string banner_title;  // English banner title, first line
+    std::string banner_title;  // English banner title, lines but the last
     std::string secure;        // "encrypted" | "decrypted" | "none"
     std::string modcrypt;      // "encrypted" | "decrypted" | "unknown" |
                                // "none" (unknown = header HMAC digests

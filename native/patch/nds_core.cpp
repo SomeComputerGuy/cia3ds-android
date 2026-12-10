@@ -119,13 +119,12 @@ void append_utf8(std::string &out, uint32_t cp) {
     }
 }
 
-std::string banner_first_line(int fd, uint64_t banner_off, uint64_t file_size) {
+std::string banner_title(int fd, uint64_t banner_off, uint64_t file_size) {
     /* Banner: version(2) crc(2) reserved(28) tiles(0x200) palette(0x20),
      * then 6 languages x 128 UTF-16LE code units in the order
      * Japanese, English, French, German, Italian, Spanish (ndstool
-     * banner.cpp). The English title is slot 1; its first line ends at
-     * a 0x000A code unit. Titles must not contain '\n' in the info
-     * string, so stop at the line break. */
+     * banner.cpp). The English title is slot 1; its lines are
+     * '\n'-separated, last one the publisher; join them below. */
     const uint64_t title_off = banner_off + 0x240 + 0x100;
     if (banner_off == 0 || title_off + 0x100 > file_size) return "";
     uint8_t buf[0x100];
@@ -133,7 +132,11 @@ std::string banner_first_line(int fd, uint64_t banner_off, uint64_t file_size) {
     std::string out;
     for (size_t i = 0; i + 1 < sizeof(buf); i += 2) {
         uint16_t cu = rd_u16_le(buf + i);
-        if (cu == 0x0000 || cu == 0x000A || cu == 0x000D) break;
+        if (cu == 0x0000) break;
+        if (cu == 0x000A || cu == 0x000D) {
+            out.push_back('\n');
+            continue;
+        }
         uint32_t cp = cu;
         /* Combine a UTF-16 surrogate pair into one code point;
          * unpaired surrogates fall through to '?' in append_utf8. */
@@ -146,6 +149,27 @@ std::string banner_first_line(int fd, uint64_t banner_off, uint64_t file_size) {
             }
         }
         append_utf8(out, cp);
+    }
+    /* Keep every non-blank line but the last (the publisher),
+     * spaces trimmed, joined with one space; blank lines (e.g. a
+     * trailing break) carry no title text. */
+    std::vector<std::string> lines;
+    for (size_t pos = 0; pos <= out.size();) {
+        size_t nl = out.find('\n', pos);
+        size_t end = nl == std::string::npos ? out.size() : nl;
+        size_t b = out.find_first_not_of(' ', pos);
+        if (b != std::string::npos && b < end) {
+            size_t e = out.find_last_not_of(' ', end - 1);
+            lines.push_back(out.substr(b, e - b + 1));
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    out.clear();
+    size_t count = lines.size() > 1 ? lines.size() - 1 : lines.size();
+    for (size_t i = 0; i < count; i++) {
+        if (!out.empty()) out += ' ';
+        out += lines[i];
     }
     return out;
 }
@@ -265,7 +289,7 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
         }
     }
 
-    out.banner_title = banner_first_line(fd, rd_u32_le(hdr + 0x68), out.file_size);
+    out.banner_title = banner_title(fd, rd_u32_le(hdr + 0x68), out.file_size);
 
     struct NdsModcryptArea areas[2];
     out.modcrypt_present =
