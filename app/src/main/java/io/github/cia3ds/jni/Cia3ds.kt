@@ -42,6 +42,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
+    private external fun nativeNdsInfo(inFd: Int): String
+
+    private external fun nativeProcessNds(
+        inFd: Int,
+        outFd: Int,
+        tmpDir: String,
+        originalName: String,
+        ops: Int,
+        progress: NativeProgressCallback?,
+        log: NativeLogCallback?,
+    ): Int
+
     private external fun nativeVersion(): String
 
     private external fun nativeCancel()
@@ -63,7 +75,125 @@ class Cia3ds private constructor(private val appCtx: Context) {
         ensureSeedDb()
         val seedDbPath = seedDbFile().absolutePath
         val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+        runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native decrypt threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                val fetcher = SeedFetcher(appCtx)
+                val scb = NativeSeedFetcherCallback { tid ->
+                    runBlocking { fetcher.fetch(tid) { line ->
+                        LogStream.append(line)
+                        logEmit(line)
+                    } }
+                }
+                nativeDecryptCia(
+                    inFd,
+                    outFd,
+                    seedDbPath,
+                    tmpDir,
+                    originalName,
+                    format.useNcsdRebuild,
+                    pcb,
+                    lcb,
+                    scb,
+                )
+            },
+        ) { rc ->
+            when (rc) {
+                0 -> DecryptResult.Success
+                10, 11 -> DecryptResult.AlreadyDecrypted
+                12 -> DecryptResult.Failure("Not a recognised CIA/3DS (already decrypted, wrong file type, or corrupt)")
+                13 -> DecryptResult.Failure("Cancelled by user")
+                6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
+                5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
+                1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
+                2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
+                4 -> DecryptResult.Failure("File was already decrypted, but copying it to the chosen output failed (out of storage, or destination unwritable)")
+                7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
+                8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
+                9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+                else -> DecryptResult.Failure("Engine error code $rc")
+            }
+        }
+    }
 
+    fun decryptAsFlow(
+        input: Uri,
+        output: Uri,
+        format: OutputFormat,
+        originalName: String,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        decrypt(input, output, format, originalName, progressEmit, logEmit)
+    }
+
+    suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
+        runCatching {
+            val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
+                ?: return@runCatching null
+            pfd.use { NdsInfo.fromNative(nativeNdsInfo(it.fd)) }
+        }.getOrNull()
+    }
+
+    suspend fun processNds(
+        input: Uri,
+        output: Uri,
+        ops: Int,
+        originalName: String,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit = {},
+    ): DecryptResult = withContext(Dispatchers.IO) {
+        val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+        runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native NDS process threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                nativeProcessNds(
+                    inFd,
+                    outFd,
+                    tmpDir,
+                    originalName,
+                    ops,
+                    pcb,
+                    lcb,
+                )
+            },
+        ) { rc ->
+            when (rc) {
+                0 -> DecryptResult.Success
+                13 -> DecryptResult.Failure("Cancelled by user")
+                20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
+                21 -> DecryptResult.Failure("This operation does not apply to this ROM")
+                22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
+                23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
+                else -> DecryptResult.Failure("Engine error code $rc")
+            }
+        }
+    }
+
+    fun processNdsAsFlow(
+        input: Uri,
+        output: Uri,
+        ops: Int,
+        originalName: String,
+    ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
+        processNds(input, output, ops, originalName, progressEmit, logEmit)
+    }
+
+    private suspend fun runNative(
+        input: Uri,
+        output: Uri,
+        errorLabel: String,
+        progressEmit: (Int, String) -> Unit,
+        logEmit: (String) -> Unit,
+        nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
+        mapResult: (Int) -> DecryptResult,
+    ): DecryptResult = withContext(Dispatchers.IO) {
         val cr = appCtx.contentResolver
         val inPfd = cr.openFileDescriptor(input, "r")
             ?: return@withContext DecryptResult.Failure("Cannot open input")
@@ -81,46 +211,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
                         LogStream.append(line)
                         logEmit(line)
                     }
-                    val fetcher = SeedFetcher(appCtx)
-                    val scb = NativeSeedFetcherCallback { tid ->
-                        runBlocking { fetcher.fetch(tid) { line ->
-                            LogStream.append(line)
-                            logEmit(line)
-                        } }
-                    }
-                    val code = nativeDecryptCia(
-                        inPfd.fd,
-                        outPfd.fd,
-                        seedDbPath,
-                        tmpDir,
-                        originalName,
-                        format.useNcsdRebuild,
-                        pcb,
-                        lcb,
-                        scb,
-                    )
+                    val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
                     if (cont.isActive) cont.resume(code)
                 }, "cia3ds-engine")
                 t.isDaemon = true
                 t.start()
             }
-            when (rc) {
-                0 -> DecryptResult.Success
-                10, 11 -> DecryptResult.AlreadyDecrypted
-                12 -> DecryptResult.Failure("Not a recognised CIA/3DS (already decrypted, wrong file type, or corrupt)")
-                13 -> DecryptResult.Failure("Cancelled by user")
-                6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
-                5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
-                1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
-                2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
-                4 -> DecryptResult.Failure("File was already decrypted, but copying it to the chosen output failed (out of storage, or destination unwritable)")
-                7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
-                8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
-                9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
-                else -> DecryptResult.Failure("Engine error code $rc")
-            }
+            mapResult(rc)
         } catch (t: Throwable) {
-            Log.e("Cia3ds", "Native decrypt threw", t)
+            Log.e("Cia3ds", errorLabel, t)
             DecryptResult.Failure(t.message ?: "Unknown native error")
         } finally {
             try { inPfd.close() } catch (_: Throwable) {}
@@ -128,20 +227,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    fun decryptAsFlow(
-        input: Uri,
-        output: Uri,
-        format: OutputFormat,
-        originalName: String,
+    private fun engineFlow(
+        call: suspend (progressEmit: (Int, String) -> Unit, logEmit: (String) -> Unit) -> DecryptResult,
     ): Flow<DecryptUpdate> = callbackFlow {
         var meta = DecryptMetadata()
-        val result = decrypt(
-            input = input,
-            output = output,
-            format = format,
-            originalName = originalName,
-            progressEmit = { pct, msg -> trySend(DecryptUpdate.Progress(pct, msg)) },
-            logEmit = { line ->
+        val result = call(
+            { pct, msg -> trySend(DecryptUpdate.Progress(pct, msg)) },
+            { line ->
                 trySend(DecryptUpdate.Log(line))
                 if (line.trim().startsWith("META:")) {
                     val updated = meta.mergedWith(line)
@@ -207,6 +299,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
     companion object {
         private const val SEEDDB_ASSET = "seeddb.bin"
 
+        const val NDS_OP_SECURE_DECRYPT = 1
+        const val NDS_OP_SECURE_ENCRYPT = 2
+        const val NDS_OP_MODCRYPT_DECRYPT = 4
+        const val NDS_OP_MODCRYPT_ENCRYPT = 8
+        const val NDS_OP_TRIM = 16
+
         @Volatile private var instance: Cia3ds? = null
 
         fun get(context: Context): Cia3ds =
@@ -247,6 +345,7 @@ data class DecryptMetadata(
     val kind: TitleKind? = null,
     val version: String? = null,
     val actualFormat: ActualFormat? = null,
+    val ndsFamily: String? = null,
 ) {
     fun mergedWith(line: String): DecryptMetadata {
         val m = META_RE.matchEntire(line.trim()) ?: return this
@@ -257,6 +356,7 @@ data class DecryptMetadata(
             "kind" -> copy(kind = TitleKind.fromNative(value))
             "version" -> copy(version = value.takeIf { it.isNotEmpty() })
             "format_actual" -> copy(actualFormat = ActualFormat.fromNative(value))
+            "family" -> copy(ndsFamily = value.takeIf { it.isNotEmpty() })
             else -> this
         }
     }
@@ -311,4 +411,113 @@ enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     Cia("cia", false),
     Cci("cci", true),
     ThreeDs("3ds", true),
+}
+
+enum class NdsFamily(val display: String, val token: String) {
+    Nds("NDS", "nds"),
+    DsiEnhanced("DSi-enhanced", "dsi-enhanced"),
+    DsiOnly("DSi-only", "dsi-only");
+
+    val isDsi: Boolean get() = this != Nds
+
+    companion object {
+        fun fromNative(s: String): NdsFamily? = when (s) {
+            "nds" -> Nds
+            "dsi-enhanced" -> DsiEnhanced
+            "dsi-only" -> DsiOnly
+            else -> null
+        }
+    }
+}
+
+enum class NdsAreaState(val token: String) {
+    Encrypted("encrypted"),
+    Decrypted("decrypted"),
+    None("none"),
+    Unknown("unknown");
+
+    companion object {
+        fun fromNative(s: String): NdsAreaState = when (s) {
+            "encrypted" -> Encrypted
+            // DSi digests match neither form: areas toggle either way.
+            // Behaves like encrypted for enabling the format chips.
+            "unknown" -> Encrypted
+            "decrypted" -> Decrypted
+            "none" -> None
+            else -> Unknown
+        }
+    }
+}
+
+data class NdsInfo(
+    val family: NdsFamily,
+    val title: String = "",
+    val gamecode: String = "",
+    val maker: String = "",
+    val bannerTitle: String = "",
+    val secure: NdsAreaState = NdsAreaState.Unknown,
+    val modcrypt: NdsAreaState = NdsAreaState.Unknown,
+) {
+    companion object {
+        fun fromNative(raw: String?): NdsInfo? {
+            if (raw.isNullOrBlank()) return null
+            val kv = mutableMapOf<String, String>()
+            for (line in raw.lines()) {
+                val cut = line.indexOf('=')
+                if (cut <= 0) continue
+                kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
+            }
+            val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
+            return NdsInfo(
+                family = family,
+                title = kv["title"] ?: "",
+                gamecode = kv["gamecode"] ?: "",
+                maker = kv["maker"] ?: "",
+                bannerTitle = kv["banner_title"] ?: "",
+                secure = NdsAreaState.fromNative(kv["secure"] ?: ""),
+                modcrypt = NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
+            )
+        }
+    }
+}
+
+enum class NdsOutputFormat(
+    val tokenSuffix: String,
+    val encrypted: Boolean,
+    val trimmed: Boolean,
+) {
+    Decrypted("", false, false),
+    Encrypted("-enc", true, false),
+    DecryptedTrimmed("-trim", false, true),
+    EncryptedTrimmed("-enc-trim", true, true);
+
+    fun extension(family: NdsFamily?): String =
+        if (family?.isDsi == true) "srl" else "nds"
+
+    fun token(family: NdsFamily?): String =
+        (if (family?.isDsi == true) "srl" else "nds") + tokenSuffix
+
+    fun isEnabledFor(info: NdsInfo): Boolean =
+        !(info.secure == NdsAreaState.None && encrypted)
+
+    fun effectiveFor(info: NdsInfo): NdsOutputFormat =
+        if (isEnabledFor(info)) {
+            this
+        } else if (trimmed) {
+            DecryptedTrimmed
+        } else {
+            Decrypted
+        }
+
+    fun opsFor(info: NdsInfo): Int {
+        var ops = 0
+        if (info.secure != NdsAreaState.None) {
+            ops = ops or if (encrypted) Cia3ds.NDS_OP_SECURE_ENCRYPT else Cia3ds.NDS_OP_SECURE_DECRYPT
+        }
+        if (info.family.isDsi && info.modcrypt != NdsAreaState.None) {
+            ops = ops or if (encrypted) Cia3ds.NDS_OP_MODCRYPT_ENCRYPT else Cia3ds.NDS_OP_MODCRYPT_DECRYPT
+        }
+        if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM
+        return ops
+    }
 }
