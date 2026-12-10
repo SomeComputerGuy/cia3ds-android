@@ -33,6 +33,7 @@ ctrtool::CiaProcess::CiaProcess() :
 	mTitleMetaDataSigValid(ValidState::Unchecked),
 	mDecryptedTitleKey(),
 	mIsTwlTitle(false),
+	mNcchOutputRequested(false),
 	mNcchProcess(),
 	mFsReader()
 {
@@ -116,6 +117,12 @@ void ctrtool::CiaProcess::setShowSyscallName(bool show_name)
 
 void ctrtool::CiaProcess::setNcchRegionProcessOutputMode(NcchProcess::NcchRegion region, bool show_info, bool show_fs, const tc::Optional<tc::io::Path>& bin_extract_path, const tc::Optional<tc::io::Path>& fs_extract_path)
 {
+	// show_info is not counted: Settings defaults it on for every
+	// run, so it cannot tell a region request from none.
+	if (show_fs || bin_extract_path.isSet() || fs_extract_path.isSet())
+	{
+		mNcchOutputRequested = true;
+	}
 	mNcchProcess.setRegionProcessOutputMode(region, show_info, show_fs, bin_extract_path, fs_extract_path);
 }
 
@@ -788,10 +795,25 @@ void ctrtool::CiaProcess::processContent()
 		fmt::print(stderr, "[{} ERROR] Content index {:d} isn't valid for CIA, use index 0-{:d}, defaulting to 0 now.\n", mModuleLabel, mContentIndex, ((size_t)ntd::n3ds::CiaHeader::kCiaMaxContentNum)-1);
 		mContentIndex = 0;
 	}
+	if (mIsTwlTitle)
+	{
+		// A TWL title has no NCCH to process. When no NCCH region
+		// or filesystem output was requested, extractCia() above
+		// has already written any requested contents (--contents)
+		// out (titlekey-decrypted), and there is nothing left to
+		// do. Only fail callers that asked for NCCH regions of
+		// this content: their output would otherwise silently
+		// never be written.
+		if (mNcchOutputRequested)
+		{
+			throw tc::NotImplementedException(mModuleLabel, "TWL title processing not supported.");
+		}
+		return;
+	}
 	if (mContentInfo.find(mContentIndex) != mContentInfo.end() && mContentInfo[mContentIndex].size != 0)
 	{
 		std::shared_ptr<tc::io::IStream> content_stream = std::shared_ptr<tc::io::SubStream>(new tc::io::SubStream(mInputStream, mContentInfo[mContentIndex].offset, mContentInfo[mContentIndex].size));
-		
+
 		if (!mPlain && mContentInfo[mContentIndex].is_encrypted && mDecryptedTitleKey.isSet())
 		{
 			tc::crypto::Aes128CbcEncryptedStream::iv_t content_iv;
@@ -799,24 +821,9 @@ void ctrtool::CiaProcess::processContent()
 
 			content_stream = std::shared_ptr<tc::crypto::Aes128CbcEncryptedStream>(new tc::crypto::Aes128CbcEncryptedStream(content_stream, mDecryptedTitleKey.get(), content_iv));
 		}
-		
-		if (mIsTwlTitle == false)
-		{
-			mNcchProcess.setInputStream(content_stream);
-			mNcchProcess.process();
-		}
-		else
-		{
-			// A TWL title has no NCCH to process. When contents were
-			// requested (--contents), extractCia() above has already
-			// written them out (titlekey-decrypted), so there is
-			// nothing left to do; keep failing only for callers that
-			// ask for NCCH regions of this content.
-			if (!mContentExtractPath.isSet())
-			{
-				throw tc::NotImplementedException(mModuleLabel, "TWL title processing not supported.");
-			}
-		}
+
+		mNcchProcess.setInputStream(content_stream);
+		mNcchProcess.process();
 	}
 }
 

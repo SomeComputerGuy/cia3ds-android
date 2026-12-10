@@ -66,6 +66,7 @@ private:
 	ValidState mTitleMetaDataSigValid;
 	tc::Optional<KeyBag::Aes128Key> mDecryptedTitleKey;
 	bool mIsTwlTitle;
+	bool mNcchOutputRequested;
 	ctrtool::NcchProcess mNcchProcess;
 	std::shared_ptr<tc::io::IFileSystem> mFsReader;
 	
