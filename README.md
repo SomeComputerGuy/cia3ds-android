@@ -1,12 +1,12 @@
-# cia3ds-android (CIA/NDS Decryptor fork)
+# cia3dsnds-android (CIA/NDS Decryptor)
 
 This is a fork of [Hinoaaaaaf212/cia3ds-android](https://github.com/Hinoaaaaaf212/cia3ds-android)
 that adds Nintendo DS/DSi support. Its releases are signed with a different key and use the package ID
 `io.github.somecomputerguy.cia3dsnds`, so they install alongside the original app, not over it.
 
-[<img src="https://img.shields.io/badge/Obtainium-Add%20to%20Obtainium-blueviolet?style=for-the-badge&logo=android" alt="Add to Obtainium" height="32">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/SomeComputerGuy/cia3ds-android)
-[<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3ds-android?include_prereleases&style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3ds-android/releases/latest)
-[<img src="https://img.shields.io/github/downloads/SomeComputerGuy/cia3ds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/SomeComputerGuy/cia3ds-android/releases)
+[<img src="https://img.shields.io/badge/Obtainium-Add%20to%20Obtainium-blueviolet?style=for-the-badge&logo=android" alt="Add to Obtainium" height="32">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/SomeComputerGuy/cia3dsnds-android)
+[<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3dsnds-android?include_prereleases&style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest)
+[<img src="https://img.shields.io/github/downloads/SomeComputerGuy/cia3dsnds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases)
 
 On-device decryption of Nintendo 3DS `.cia` and `.3ds` files and Nintendo
 DS/DSi `.nds`, `.dsi`, and `.srl` files. Inspired by the
@@ -38,7 +38,7 @@ Stable and feature-complete. The full pipeline (ctrtool extract, NCCH-flags
 patch, makerom rebuild) works for `.cia` and `.3ds` input across game, DLC,
 update, system, and DSiWare titles, and `.nds`/`.dsi`/`.srl` input is handled
 alongside it. New features land occasionally; see the
-[releases](https://github.com/SomeComputerGuy/cia3ds-android/releases) for what's
+[releases](https://github.com/SomeComputerGuy/cia3dsnds-android/releases) for what's
 changed.
 
 ## Build
@@ -50,7 +50,7 @@ Requirements:
 - JDK 17
 
 ```sh
-git clone --recurse-submodules -b release https://github.com/SomeComputerGuy/cia3ds-android.git
+git clone --recurse-submodules -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
 cd cia3ds-android
 ./gradlew :app:assembleDebug
 ```
