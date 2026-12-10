@@ -42,7 +42,7 @@ changed.
 Requirements:
 
 - Android Studio Hedgehog (or newer) with NDK `28.2.13676358` and
-  CMake `3.22.1` installed via the SDK manager
+  CMake `4.1.2` installed via the SDK manager
 - JDK 17
 
 ```sh
@@ -72,8 +72,9 @@ The app has a single **Decrypt** tab that handles one file or many.
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
    pick `.nds` or `.dsi` (the extension is your choice, `.nds` by
    default) and optionally trim; the output is always decrypted.
-3. Tap *Decrypt and save*, choose a destination filename, and watch
-   progress on the right pane.
+3. Tap *Decrypt and save* (*Trim and save* for a trimmed NDS/DSi
+   output), choose a destination filename, and watch progress on the
+   right pane.
 
 ### Multiple files (zip)
 
@@ -87,7 +88,9 @@ The app has a single **Decrypt** tab that handles one file or many.
 2. Pick the output format and the output structure:
    - *No folder*: outputs go directly into the folder you pick.
    - *Grouped*: outputs go into a new subfolder named after the zip.
-3. Tap *Decrypt all* and pick an output folder.
+3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed zip, when
+   NDS/DSi trimming is on) and pick an output folder. If two entries
+   would get the same output name, later ones get ` (2)`, ` (3)`, ...
 
 Batch jobs run in a foreground service so they survive backgrounding. Zip
 entries are extracted lazily, one at a time, so cache pressure stays low
