@@ -93,8 +93,17 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
         uint64_t cmd_off = tmd_off + sig_sz + sizeof(tmd_hdr) + 0x920;
         uint8_t cmd0[48];
         if (pread_full(fd, cmd0, sizeof(cmd0), (off_t)cmd_off)) {
+            // ESV1ContentMeta: id@0, index@4, type@6, size@8, hash@16.
             uint16_t type = rd_u16_be(cmd0 + 0x06);
             tmd_says_encrypted = (type & 0x1) != 0;
+            uint64_t sz = 0;
+            for (int i = 0; i < 8; ++i) sz = (sz << 8) | cmd0[0x08 + i];
+            out.content0_size = sz;
+            char hbuf[65];
+            for (int i = 0; i < 32; ++i)
+                snprintf(hbuf + i * 2, 3, "%02x", cmd0[0x10 + i]);
+            hbuf[64] = '\0';
+            out.content0_sha256 = hbuf;
         }
     }
 
@@ -111,11 +120,17 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     }
 
     out.is_3ds = false;
+    // TWL titles carry bit 47 of the title id (DSiWare); their content
+    // is an SRL with no NCCH header, so the NCCH check below cannot
+    // tell a decrypted one apart. For TWL the TMD record decides.
+    out.is_twl_cia = ((title_id >> 47) & 1) == 1;
     format_title_id(title_id, out.title_id);
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)title_version);
     out.title_version = vbuf;
-    out.already_decrypted = !tmd_says_encrypted && !ncch_says_encrypted;
+    out.already_decrypted = out.is_twl_cia
+        ? !tmd_says_encrypted
+        : (!tmd_says_encrypted && !ncch_says_encrypted);
     out.valid = true;
     return true;
 }

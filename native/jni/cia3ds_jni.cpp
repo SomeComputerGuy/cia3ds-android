@@ -31,6 +31,7 @@ int makerom_main(int argc, char *argv[]);
 
 #include "cancel_flag.h"
 #include "metadata_sniff.h"
+#include "stdout_capture.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
 
@@ -295,53 +296,6 @@ bool copy_path_to_fd(const std::string &path, int fd) {
     close(in);
     return ok;
 }
-
-class StdoutCapture {
-public:
-    StdoutCapture(const std::string &path) : path_(path), saved_stdout_(-1), saved_stderr_(-1) {
-        fflush(stdout);
-        fflush(stderr);
-        saved_stdout_ = dup(STDOUT_FILENO);
-        saved_stderr_ = dup(STDERR_FILENO);
-        int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (fd >= 0) {
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            close(fd);
-        }
-    }
-
-    ~StdoutCapture() { restore(); }
-
-    void restore() {
-        if (saved_stdout_ < 0 && saved_stderr_ < 0) return;
-        fflush(stdout);
-        fflush(stderr);
-        if (saved_stdout_ >= 0) {
-            dup2(saved_stdout_, STDOUT_FILENO);
-            close(saved_stdout_);
-            saved_stdout_ = -1;
-        }
-        if (saved_stderr_ >= 0) {
-            dup2(saved_stderr_, STDERR_FILENO);
-            close(saved_stderr_);
-            saved_stderr_ = -1;
-        }
-    }
-
-    std::string read() {
-        restore();
-        std::ifstream f(path_);
-        std::stringstream ss;
-        ss << f.rdbuf();
-        return ss.str();
-    }
-
-private:
-    std::string path_;
-    int saved_stdout_;
-    int saved_stderr_;
-};
 
 struct CiaInfo {
     std::string title_id;
@@ -943,6 +897,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         sink.emitf("META: kind=%s", kind_to_suffix(info.kind));
         sink.emitf("META: version=%s",
                    info.title_version.empty() ? "0" : info.title_version.c_str());
+    }
+
+    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
+     * handled by the NDS path (nativeProcessNds extracts the title
+     * and decrypts/trims it like a cart dump). Never send it down
+     * the NCCH pipeline below. */
+    if (sniffed_ok && sniffed.is_twl_cia) {
+        sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
+        rmtree(work);
+        return 24;
     }
 
     if (info.already_decrypted) {

@@ -210,6 +210,7 @@ add_library(cia3ds SHARED
     jni/cia3ds_jni.cpp
     jni/nds_jni.cpp
     jni/metadata_sniff.cpp
+    jni/twl_cia.cpp
     patch/ncch_flags.c
     patch/nds_core.cpp
     patch/nds_modcrypt.c
