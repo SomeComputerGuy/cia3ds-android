@@ -88,8 +88,11 @@ import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.NDS_ZIP_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
+import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.checkFreeSpace
+import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.scanZip
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,10 +101,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.util.UUID
-import java.util.zip.ZipInputStream
 
 enum class InputMode { None, SingleFile, Zip }
 
@@ -111,7 +111,7 @@ class DecryptUiState {
     var singleFileName by mutableStateOf<String?>(null)
     var pickedZipUri by mutableStateOf<Uri?>(null)
     var pickedZipName by mutableStateOf<String?>(null)
-    var zipEntryNames by mutableStateOf<List<String>>(emptyList())
+    var zipEntries by mutableStateOf<List<ZipEntryInfo>>(emptyList())
     var zipScanning by mutableStateOf(false)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
@@ -158,7 +158,7 @@ class DecryptUiState {
         singleFileName = null
         pickedZipUri = null
         pickedZipName = null
-        zipEntryNames = emptyList()
+        zipEntries = emptyList()
         zipScanning = false
         gamePreview = null
         ndsInfo = null
@@ -334,25 +334,25 @@ class DecryptUiState {
             }
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return
-                val firstEntry = zipEntryNames.firstOrNull() ?: return
+                val firstEntry = zipEntries.firstOrNull() ?: return
                 isRunning = true
                 status = "Extracting from zip…"
                 percent = 0
                 logLines.clear()
                 LogStream.start(ctx)
-                val extractMsg = "extracting $firstEntry…"
+                val extractMsg = "extracting ${firstEntry.name}…"
                 logLines += extractMsg
                 LogStream.append(extractMsg)
                 val extractGeneration = inputGeneration
                 runningJob = appScope.launch {
-                    val pair = withContext(Dispatchers.IO) {
-                        extractZipEntryToTemp(ctx, zipUri, firstEntry)
+                    val extracted = withContext(Dispatchers.IO) {
+                        extractZipEntryToTemp(ctx, zipUri, firstEntry.name)
                     }
                     if (inputGeneration != extractGeneration) {
-                        pair?.first?.let { runCatching { it.delete() } }
+                        extracted?.let { runCatching { it.delete() } }
                         return@launch
                     }
-                    if (pair == null) {
+                    if (extracted == null) {
                         val err = "ERR: could not extract entry from zip"
                         logLines += err
                         LogStream.append(err)
@@ -363,7 +363,7 @@ class DecryptUiState {
                         status = ctx.getString(R.string.error_generic, "zip extract failed")
                         return@launch
                     }
-                    val (extracted, displayName) = pair
+                    val displayName = firstEntry.name.substringAfterLast('/').ifBlank { "entry.bin" }
                     val extractedNdsInfo = runCatchingCancellable {
                         Cia3ds.get(ctx).ndsInfo(Uri.fromFile(extracted))
                     }.getOrNull()
@@ -402,14 +402,14 @@ class DecryptUiState {
             }
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return null
-                val firstEntry = zipEntryNames.firstOrNull() ?: return null
+                val firstEntry = zipEntries.firstOrNull() ?: return null
                 // A .cia entry can be a DSiWare title; sniffing it tells
                 // the save-as name to use the NDS format instead.
-                val firstIsCia = firstEntry.substringAfterLast('/').lowercase().endsWith(".cia")
-                if (!isNdsEntryName(firstEntry) && !firstIsCia) {
+                val firstIsCia = firstEntry.name.substringAfterLast('/').lowercase().endsWith(".cia")
+                if (!isNdsEntryName(firstEntry.name) && !firstIsCia) {
                     null
                 } else {
-                    withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry) }
+                    withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry.name, firstEntry.prefix) }
                 }
             }
             else -> null
@@ -429,7 +429,7 @@ class DecryptUiState {
     ) {
         val zipUri = pickedZipUri ?: return
         val zipName = pickedZipName ?: "archive.zip"
-        val entryNamesSnapshot = zipEntryNames.toList()
+        val entriesSnapshot = zipEntries.toList()
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
@@ -445,7 +445,7 @@ class DecryptUiState {
                         ctx = ctx,
                         zipUri = zipUri,
                         zipName = zipName,
-                        entryNames = entryNamesSnapshot,
+                        entries = entriesSnapshot,
                         outDir = outDir,
                         format = capturedFormat,
                         ndsFormat = capturedNdsFormat,
@@ -507,9 +507,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var singleFileName by state::singleFileName
     var pickedZipUri by state::pickedZipUri
     var pickedZipName by state::pickedZipName
-    var zipEntryNames by state::zipEntryNames
+    var zipEntries by state::zipEntries
     var zipScanning by state::zipScanning
-    val zipEntryCount = zipEntryNames.size
+    val zipEntryCount = zipEntries.size
     var output by state::output
 
     var format by state::format
@@ -608,9 +608,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             zipScanning = true
             val scanGeneration = state.inputGeneration
             appScope.launch {
-                val names = withContext(Dispatchers.IO) { listZipEntries(ctx, uri) }
+                val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
                 if (state.inputGeneration != scanGeneration) return@launch
-                zipEntryNames = names
+                zipEntries = entries
                 zipScanning = false
             }
         }
@@ -633,10 +633,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 ctx,
                 inputMode,
                 singleFileUri,
-                pickedZipUri,
-                zipEntryNames.firstOrNull(),
+                zipEntries.firstOrNull()?.size ?: 0L,
             )
-            val spaceName = singleFileName ?: zipEntryNames.firstOrNull() ?: "input"
+            val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
             val spaceIsNds = ndsInfo != null || guessNdsFamily(spaceName) != null
             val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(spaceName, format, spaceIsNds, inputMode == InputMode.Zip))
             if (check is SpaceCheckResult.Low) {
@@ -662,10 +661,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            val zipUri = pickedZipUri ?: return@rememberLauncherForActivityResult
-            val totalBytes = batchInputSizeBytes(ctx, zipUri, zipEntryNames)
-            val batchMultiplier = if (zipEntryNames.any { isNdsEntryName(it) } &&
-                zipEntryNames.none { isThreeDsEntryName(it) }) {
+            val totalBytes = zipEntries.sumOf { it.size }
+            val batchMultiplier = if (zipEntries.any { isNdsEntryName(it.name) } &&
+                zipEntries.none { isThreeDsEntryName(it.name) }) {
                 NDS_SPACE_HEADROOM_MULTIPLIER
             } else {
                 SPACE_HEADROOM_MULTIPLIER
@@ -797,8 +795,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             }
 
             if (inputMode != InputMode.None) {
-                val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
-                val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
+                val zipHas3ds = zipEntries.any { isThreeDsEntryName(it.name) }
+                val zipHasNds = zipEntries.any { isNdsEntryName(it.name) }
                 val singleGuessFamily = guessNdsFamily(singleFileName)
                 // A single-entry zip whose entry sniffed as an NDS
                 // title (a DSiWare .cia) follows the NDS row even
@@ -817,7 +815,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 val bothRows = showThreeDsRow && showNdsRow
                 val useNdsForAction = when (inputMode) {
                     InputMode.SingleFile -> showNdsRow
-                    InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true || zipSingleNdsInfo
+                    InputMode.Zip -> zipEntries.firstOrNull()?.let { isNdsEntryName(it.name) } == true || zipSingleNdsInfo
                     InputMode.None -> false
                 }
                 if (!bothRows) {
@@ -1189,13 +1187,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     // A single-entry zip holding a .cia may be a DSiWare title; sniff
     // its entry now so the format rows and save-as name follow the
     // NDS side before the user taps save.
-    LaunchedEffect(pickedZipUri, zipEntryNames) {
-        if (inputMode != InputMode.Zip || zipEntryNames.size != 1) return@LaunchedEffect
-        val entry = zipEntryNames.first()
-        if (!entry.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
+    LaunchedEffect(pickedZipUri, zipEntries) {
+        if (inputMode != InputMode.Zip || zipEntries.size != 1) return@LaunchedEffect
+        val entry = zipEntries.first()
+        if (!entry.name.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
-        val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
+        val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry.name, entry.prefix) }
         if (info != null && state.inputGeneration == effectGeneration) {
             ndsInfo = info
         }
@@ -1220,9 +1218,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 zipScanning = true
                 val scanGeneration = state.inputGeneration
                 appScope.launch {
-                    val names = withContext(Dispatchers.IO) { listZipEntries(ctx, uri) }
+                    val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
                     if (state.inputGeneration != scanGeneration) return@launch
-                    zipEntryNames = names
+                    zipEntries = entries
                     zipScanning = false
                 }
             }
@@ -1567,100 +1565,23 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
         Result.failure(t)
     }
 
-private fun listZipEntries(ctx: Context, uri: Uri): List<String> {
-    val out = mutableListOf<String>()
-    runCatching {
-        ctx.contentResolver.openInputStream(uri)?.use { input ->
-            ZipInputStream(input).use { zin ->
-                var entry = zin.nextEntry
-                while (entry != null) {
-                    val n = entry.name.lowercase()
-                    if (!entry.isDirectory && n.isSupportedInputName()) {
-                        out.add(entry.name)
-                    }
-                    zin.closeEntry()
-                    entry = zin.nextEntry
-                }
-            }
-        }
-    }
-    return out
-}
+// Pick-time zip index: one scan of the archive, kept in UI state so
+// batch prep never re-scans the zip per entry. Only supported inputs
+// are indexed, matching what the pickers accept.
+private fun scanZipIndex(ctx: Context, uri: Uri): List<ZipEntryInfo> =
+    scanZip(ctx, uri).filter { it.name.isSupportedInputName() }
 
-private fun extractZipEntryToTemp(
-    ctx: Context,
-    zipUri: Uri,
-    entryName: String,
-): Pair<File, String>? {
-    val tmpRoot = ctx.cacheDir.resolve("cia3ds-zip-tmp").apply { mkdirs() }
-    val safeName = entryName.substringAfterLast('/').ifBlank { "entry.bin" }
-    val tmp = File(tmpRoot, UUID.randomUUID().toString() + "_" + safeName)
-    return runCatching {
-        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-            ZipInputStream(input).use { zin ->
-                var entry = zin.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name == entryName) {
-                        tmp.outputStream().use { os -> zin.copyTo(os) }
-                        zin.closeEntry()
-                        return@runCatching tmp to safeName
-                    }
-                    zin.closeEntry()
-                    entry = zin.nextEntry
-                }
-            }
-        }
-        null
-    }.getOrElse {
-        runCatching { tmp.delete() }
-        null
-    }
-}
-
-private fun readZipEntryPrefix(
-    ctx: Context,
-    zipUri: Uri,
-    entryName: String,
-    maxBytes: Int,
-): ByteArray? {
-    return runCatching {
-        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-            ZipInputStream(input).use { zin ->
-                var entry = zin.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name == entryName) {
-                        val out = ByteArrayOutputStream()
-                        val buf = ByteArray(8192)
-                        var remaining = maxBytes
-                        while (remaining > 0) {
-                            val read = zin.read(buf, 0, minOf(buf.size, remaining))
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            remaining -= read
-                        }
-                        zin.closeEntry()
-                        return@runCatching out.toByteArray()
-                    }
-                    zin.closeEntry()
-                    entry = zin.nextEntry
-                }
-            }
-        }
-        null
-    }.getOrNull()
-}
-
-private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String): NdsInfo? {
+private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String, ciaPrefix: ByteArray? = null): NdsInfo? {
     // A .cia entry's DSiWare-ness is decided by its leading bytes alone
     // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
-    // temp copy just to be sniffed. Only a TWL entry — or one the prefix
-    // does not settle — is extracted in full below.
+    // temp copy just to be sniffed. The prefix comes from the pick-time
+    // zip index; only a TWL entry — or one the prefix does not settle —
+    // is extracted in full below.
     if (entryName.substringAfterLast('/').lowercase().endsWith(".cia")) {
-        val prefix = readZipEntryPrefix(ctx, zipUri, entryName, CIA_PREFIX_BYTES)
-        val twl = prefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+        val twl = ciaPrefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
         if (twl == 0) return null
     }
-    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)?.first ?: return null
+    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName) ?: return null
     return try {
         runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
     } finally {
@@ -1672,7 +1593,7 @@ private suspend fun buildBatchItemsForZip(
     ctx: Context,
     zipUri: Uri,
     zipName: String,
-    entryNames: List<String>,
+    entries: List<ZipEntryInfo>,
     outDir: DocumentFile,
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
@@ -1691,14 +1612,15 @@ private suspend fun buildBatchItemsForZip(
     // Names assigned in this batch (lowercased): a later entry must not
     // reuse one, or findFile below would delete the earlier output file.
     val usedOutNames = mutableSetOf<String>()
-    for (entryName in entryNames) {
+    for (entry in entries) {
+        val entryName = entry.name
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
         val entryIsNds = isNdsEntryName(entryFileName)
         // A .cia entry may be a DSiWare title; sniffing decides whether
         // its output name (and per-item format) follows the NDS row.
         val entryMayBeNds = entryIsNds || entryFileName.lowercase().endsWith(".cia")
-        val sniffedInfo = if (entryMayBeNds) sniffNdsEntry(ctx, zipUri, entryName) else null
+        val sniffedInfo = if (entryMayBeNds) sniffNdsEntry(ctx, zipUri, entryName, entry.prefix) else null
         var outName = if (sniffedInfo != null) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
@@ -1726,7 +1648,7 @@ private suspend fun buildBatchItemsForZip(
                 source = BatchSource.ZipEntry(zipUri, entryName),
                 output = outFile.uri,
                 displayName = "$zipName / $entryFileName",
-                inputSizeBytes = zipEntrySize(ctx, zipUri, entryName),
+                inputSizeBytes = entry.size,
                 ndsFormat = if (sniffedInfo != null) ndsFormat else null,
             )
         )
@@ -1746,63 +1668,16 @@ private fun singleInputSizeBytes(
     ctx: Context,
     inputMode: InputMode,
     singleFileUri: Uri?,
-    pickedZipUri: Uri?,
-    firstZipEntry: String?,
+    firstZipEntrySize: Long,
 ): Long {
     return when (inputMode) {
         InputMode.SingleFile -> {
             val u = singleFileUri ?: return 0L
             DocumentFile.fromSingleUri(ctx, u)?.length()?.takeIf { it > 0 } ?: 0L
         }
-        InputMode.Zip -> {
-            val u = pickedZipUri ?: return 0L
-            val entry = firstZipEntry ?: return 0L
-            zipEntrySize(ctx, u, entry)
-        }
+        InputMode.Zip -> firstZipEntrySize
         else -> 0L
     }
-}
-
-private fun batchInputSizeBytes(ctx: Context, zipUri: Uri, entryNames: List<String>): Long {
-    if (entryNames.isEmpty()) return 0L
-    val wanted = entryNames.toHashSet()
-    var total = 0L
-    runCatching {
-        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-            ZipInputStream(input).use { zin ->
-                var entry = zin.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name in wanted) {
-                        if (entry.size > 0) total += entry.size
-                    }
-                    zin.closeEntry()
-                    entry = zin.nextEntry
-                }
-            }
-        }
-    }
-    return total
-}
-
-private fun zipEntrySize(ctx: Context, zipUri: Uri, entryName: String): Long {
-    var size = 0L
-    runCatching {
-        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-            ZipInputStream(input).use { zin ->
-                var entry = zin.nextEntry
-                while (entry != null) {
-                    if (!entry.isDirectory && entry.name == entryName) {
-                        if (entry.size > 0) size = entry.size
-                        zin.closeEntry()
-                        return@runCatching
-                    }
-                    zin.closeEntry()
-                    entry = zin.nextEntry
-                }
-            }
-        }
-    }
-    return size
 }
 
 private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
@@ -1846,8 +1721,4 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_LOG_LINES = 50000
-// Leading bytes of a .cia entry read for the DSiWare test: the CIA
-// header, cert chain and ticket plus the TMD title id fit well inside
-// this; a prefix that does not settle it falls back to the full sniff.
-private const val CIA_PREFIX_BYTES = 64 * 1024
 private const val TAG = "cia3ds-ui"

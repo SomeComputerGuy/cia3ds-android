@@ -23,6 +23,7 @@ import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
+import io.github.cia3ds.util.extractZipEntryToTemp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,7 +87,7 @@ class DecryptionService : Service() {
                             currentLog += "extracting ${src.entryName} from zip…"
                             LogStream.append("extracting ${src.entryName} from zip…")
                             publish()
-                            val tmp = extractEntryToTemp(src.zipUri, src.entryName, tmpRoot)
+                            val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryName, tmpRoot)
                             if (tmp == null) {
                                 results += BatchResult(
                                     item.displayName,
@@ -191,35 +192,6 @@ class DecryptionService : Service() {
             _state.value = BatchState.Done(results.toList(), format)
             stopForegroundCompat()
             postDoneNotification(results)
-        }
-    }
-
-    private fun extractEntryToTemp(
-        zipUri: Uri,
-        entryName: String,
-        tmpRoot: java.io.File,
-    ): java.io.File? {
-        val safeName = entryName.substringAfterLast('/').ifBlank { "entry.bin" }
-        val tmp = java.io.File(tmpRoot, java.util.UUID.randomUUID().toString() + "_" + safeName)
-        return runCatching {
-            contentResolver.openInputStream(zipUri)?.use { input ->
-                java.util.zip.ZipInputStream(input).use { zin ->
-                    var entry = zin.nextEntry
-                    while (entry != null) {
-                        if (!entry.isDirectory && entry.name == entryName) {
-                            tmp.outputStream().use { os -> zin.copyTo(os) }
-                            zin.closeEntry()
-                            return@runCatching tmp
-                        }
-                        zin.closeEntry()
-                        entry = zin.nextEntry
-                    }
-                }
-            }
-            null
-        }.getOrElse {
-            runCatching { tmp.delete() }
-            null
         }
     }
 
