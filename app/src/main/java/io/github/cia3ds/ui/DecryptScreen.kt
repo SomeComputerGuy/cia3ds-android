@@ -496,7 +496,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     fun launchSaveLog() {
         val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
-        saveLogLauncher.launch("cia3ds-log-$ts.txt")
+        saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
     }
 
     val isBatch = when (inputMode) {
@@ -978,7 +978,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
                         cm?.setPrimaryClip(
                             android.content.ClipData.newPlainText(
-                                "cia3ds log",
+                                "cia3dsnds log",
                                 running.currentLog.joinToString("\n"),
                             )
                         )
@@ -1000,7 +1000,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     onCopy = {
                         val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
                         cm?.setPrimaryClip(
-                            android.content.ClipData.newPlainText("cia3ds log", logLines.joinToString("\n"))
+                            android.content.ClipData.newPlainText("cia3dsnds log", logLines.joinToString("\n"))
                         )
                     },
                     onSave = { launchSaveLog() },
