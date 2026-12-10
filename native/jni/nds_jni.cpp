@@ -267,9 +267,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             return new_string_or_empty(env, "");
         }
         /* The info sniff is not a cancellable job: pass no cancel
-         * callback, so a stale g_cancel left behind by a cancelled job
-         * cannot make the sniff fail. The flag stays set for the next
-         * nativeProcessNds, which honours (and consumes) it. */
+         * callback, so a stale g_cancel cannot make the sniff fail.
+         * The flag stays set for the next nativeProcessNds, which
+         * honours (and consumes) it. A job cancelled mid-run clears
+         * the flag on return, so only a cancel pressed while no NDS
+         * job was running reaches here. */
         std::string srl_path;
         int rc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
                                  std::function<void(const std::string &)>(),
@@ -352,6 +354,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         sink.emit("Cancelled by user.");
         return 13;
     }
+    /* A cancel of this job is consumed here: clear the flag on every
+     * return below, so a cancelled job cannot poison the next one
+     * (which would otherwise honour the stale flag at the exchange
+     * above and stop at once). */
+    struct CancelClearGuard {
+        ~CancelClearGuard() { g_cancel.store(false, std::memory_order_relaxed); }
+    } cancel_clear_guard;
     auto cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
