@@ -39,6 +39,35 @@ namespace {
  * secure-area globals are serialized in the core on top of this. */
 std::mutex process_mutex;
 
+/* The banner icon decoded from the SRL by the last TWL nativeNdsInfo
+ * extraction, keyed by the TMD content-0 SHA-256 hex. nativeNdsIcon
+ * answers a TWL CIA from this cache instead of extracting the SRL a
+ * second time just for the icon; the key is the extracted content's
+ * own hash, so a different CIA can never be served this icon (at
+ * worst the cache has moved on and the card stays text-only). One
+ * entry only: the icon is 4 KiB and ndsInfo() asks info-then-icon
+ * back to back on the same fd. */
+std::mutex icon_cache_mutex;
+std::string icon_cache_key;
+bool icon_cache_has_icon = false;
+uint32_t icon_cache_pixels[32 * 32];
+
+void cache_twl_icon(const std::string &key, const uint32_t *pixels, bool has_icon) {
+    if (key.empty()) return;
+    std::lock_guard<std::mutex> lock(icon_cache_mutex);
+    icon_cache_key = key;
+    icon_cache_has_icon = has_icon;
+    if (has_icon) memcpy(icon_cache_pixels, pixels, sizeof(icon_cache_pixels));
+}
+
+bool cached_twl_icon(const std::string &key, uint32_t *pixels) {
+    if (key.empty()) return false;
+    std::lock_guard<std::mutex> lock(icon_cache_mutex);
+    if (icon_cache_key != key || !icon_cache_has_icon) return false;
+    memcpy(pixels, icon_cache_pixels, sizeof(icon_cache_pixels));
+    return true;
+}
+
 struct ProgressReporter {
     JNIEnv *env;
     jobject callback;
@@ -251,6 +280,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         if (sniff_rc == 20 || info.family.empty()) {
             return new_string_or_empty(env, "");
         }
+        /* Decode the banner icon now, while the extracted SRL is at
+         * hand: nativeNdsIcon serves a TWL CIA from this cache
+         * instead of extracting the title again. */
+        uint32_t pixels[32 * 32];
+        bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
+        cache_twl_icon(meta.content0_sha256, pixels, has_icon);
         std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
         return new_string_or_empty(env, text.c_str());
     }
@@ -436,12 +471,24 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
 /* The 32x32 banner icon as ARGB8888 ints, row-major, or null when the
  * ROM has none in bounds. The fd is read from offset 0 (pread) and
- * left alone, like nativeNdsInfo. */
+ * left alone, like nativeNdsInfo. A DSiWare (TWL) CIA has no banner
+ * at its own fd offset, so its icon comes from the cache the
+ * preceding nativeNdsInfo extraction filled (keyed by the TMD
+ * content-0 hash); a cache miss yields null rather than extracting
+ * the SRL again. ndsInfo() always asks for the info first, on the
+ * same fd, so the normal flow hits. */
 extern "C" JNIEXPORT jintArray JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsIcon(
     JNIEnv *env, jobject /*thiz*/, jint inFd) {
     uint32_t pixels[32 * 32];
-    if (!nds_banner_icon_fd((int)inFd, pixels)) return nullptr;
+    SniffedMetadata meta;
+    bool ok;
+    if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
+        ok = cached_twl_icon(meta.content0_sha256, pixels);
+    } else {
+        ok = nds_banner_icon_fd((int)inFd, pixels);
+    }
+    if (!ok) return nullptr;
     jintArray out = env->NewIntArray(32 * 32);
     if (!out) {
         if (env->ExceptionCheck()) env->ExceptionClear();
