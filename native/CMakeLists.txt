@@ -206,11 +206,24 @@ target_compile_definitions(makerom_static PRIVATE
 )
 
 #-----------------------------------------------------------------------------
-# Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
-# ndstool sources below, DSi modcrypt in patch/nds_modcrypt.c) and the
-# JNI surface.
+# ndstool: vendored devkitPro sources reduced to the secure-area Blowfish
+# decryption and CRC-16 (see third_party/ndstool/README.md). Built as a
+# static lib like the other vendored components; DecryptSecureArea keeps
+# its file/header/Blowfish state in per-call locals, so it needs no glue
+# globals from the app side.
 #-----------------------------------------------------------------------------
 set(NDSTOOL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ndstool)
+add_library(ndstool_static STATIC
+    ${NDSTOOL_ROOT}/source/encryption.cpp
+    ${NDSTOOL_ROOT}/source/crc.cpp
+)
+target_include_directories(ndstool_static PUBLIC ${NDSTOOL_ROOT}/source)
+
+#-----------------------------------------------------------------------------
+# Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
+# ndstool_static above, DSi modcrypt in patch/nds_modcrypt.c) and the
+# JNI surface.
+#-----------------------------------------------------------------------------
 add_library(cia3ds SHARED
     jni/cia3ds_jni.cpp
     jni/nds_jni.cpp
@@ -220,12 +233,9 @@ add_library(cia3ds SHARED
     patch/nds_core.cpp
     patch/nds_modcrypt.c
     patch/iconv_shim.c
-    ${NDSTOOL_ROOT}/source/encryption.cpp
-    ${NDSTOOL_ROOT}/source/crc.cpp
 )
 target_include_directories(cia3ds PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/patch
-    ${NDSTOOL_ROOT}/source
     ${CTRTOOL_ROOT}/src
     ${MAKEROM_ROOT}/src
 )
@@ -233,6 +243,7 @@ target_link_libraries(cia3ds PRIVATE
     ctrtool_static
     makerom_static
     mbedtls_static
+    ndstool_static
     cia3ds_hw_aes_static
     log
     android

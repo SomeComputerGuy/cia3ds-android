@@ -134,26 +134,8 @@ struct Header
 
 #pragma pack()
 
-
-struct Country
-{
-	const char countrycode;
-	const char *name;
-};
-
-struct Maker
-{
-	const char *makercode;
-	const char *name;
-};
-
-extern Country countries[];
-extern int NumCountries;
-
-extern Maker makers[];
-extern int NumMakers;
-
-void FixHeaderCRC(char *ndsfilename);
-void ShowInfo(char *ndsfilename);
-int HashAndCompareWithList(char *filename, unsigned char sha1[]);
-int DetectRomType();
+/* cia3ds patch: upstream's Country/Maker tables and the
+ * FixHeaderCRC/ShowInfo/HashAndCompareWithList declarations are
+ * dropped (their definitions in header.cpp are not vendored and
+ * nothing here calls them). DetectRomType's declaration is dropped
+ * too: it is a static helper inside encryption.cpp now. */

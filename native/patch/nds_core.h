@@ -70,8 +70,7 @@ bool nds_banner_icon_path(const char *path, uint32_t *out_argb);
  * reported 0..100 over this call). On success, outcome (when given)
  * holds the resulting secure/modcrypt states. Calls on different files
  * may run concurrently: each works on its own staged file, and the
- * secure-area section (the only part using the vendored ndstool
- * globals) is serialized internally. */
+ * secure-area decrypt keeps its state in per-call locals. */
 int nds_process_staged(const char *path, int ops,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,

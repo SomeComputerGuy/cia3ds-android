@@ -2,7 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ndstool.h"
-#include "crc.h"
 
 const unsigned char encr_data[] =
 {
@@ -269,9 +268,6 @@ const unsigned char encr_data[] =
 	0x96,0xE7,0xC4,0x18,0x5F,0xAD,0xF5,0x19,
 };
 
-// cia3ds patch: file-scope state below is static; only this file uses it
-static u32 card_hash[0x412];
-
 u32 lookup(u32 *magic, u32 v)
 {
 	u32 a = (v >> 24) & 0xFF;
@@ -317,16 +313,6 @@ void decrypt(u32 *magic, u32 *arg1, u32 *arg2)
 	*arg2 = a ^ magic[1];
 }
 
-void encrypt(u32 *magic, u64 &cmd)
-{
-	encrypt(magic, (u32 *)&cmd + 1, (u32 *)&cmd + 0);
-}
-
-void decrypt(u32 *magic, u64 &cmd)
-{
-	decrypt(magic, (u32 *)&cmd + 1, (u32 *)&cmd + 0);
-}
-
 void update_hashtable(u32* magic, u8 arg1[8])
 {
 	for (int j=0;j<18;j++)
@@ -356,8 +342,6 @@ void update_hashtable(u32* magic, u8 arg1[8])
 	}
 }
 
-static u32 arg2[3];
-
 void init2(u32 *magic, u32 a[3])
 {
 	encrypt(magic, a+2, a+1);
@@ -365,14 +349,17 @@ void init2(u32 *magic, u32 a[3])
 	update_hashtable(magic, (u8*)a);
 }
 
-void init1(u32 cardheader_gamecode)
+// cia3ds patch: init1 takes the caller's hash table and state words
+// (locals of decrypt_arm9) instead of the upstream file-scope statics,
+// so concurrent decrypts share no mutable state.
+void init1(u32 *magic, u32 a[3], u32 cardheader_gamecode)
 {
-	memcpy(card_hash, &encr_data, 4*(1024 + 18));
-	arg2[0] = *(u32 *)&cardheader_gamecode;
-	arg2[1] = (*(u32 *)&cardheader_gamecode) >> 1;
-	arg2[2] = (*(u32 *)&cardheader_gamecode) << 1;
-	init2(card_hash, arg2);
-	init2(card_hash, arg2);
+	memcpy(magic, &encr_data, 4*(1024 + 18));
+	a[0] = *(u32 *)&cardheader_gamecode;
+	a[1] = (*(u32 *)&cardheader_gamecode) >> 1;
+	a[2] = (*(u32 *)&cardheader_gamecode) << 1;
+	init2(magic, a);
+	init2(magic, a);
 }
 
 // ARM9 decryption check values
@@ -381,13 +368,18 @@ void init1(u32 cardheader_gamecode)
 
 /*
  * decrypt_arm9
- * (cia3ds patch: returns 1 instead of exit()ing when the "encryObj" check fails)
+ * (cia3ds patch: returns 1 instead of exit()ing when the "encryObj" check
+ * fails; the Blowfish hash table and state words are per-call locals,
+ * not upstream's file-scope statics)
  */
 int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
 {
 	u32 *p = (u32*)data;
+	// cia3ds patch: locals replacing the upstream static card_hash/arg2
+	u32 card_hash[0x412];
+	u32 arg2[3];
 
-	init1(cardheader_gamecode);
+	init1(card_hash, arg2, cardheader_gamecode);
 	decrypt(card_hash, p+1, p);
 	arg2[1] <<= 1;
 	arg2[2] >>= 1;	
@@ -411,19 +403,44 @@ int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
 	return 0;
 }
 
+/* cia3ds patch: follows upstream header.cpp's DetectRomType, vendored
+ * here as a static helper taking the open file and header as parameters
+ * instead of upstream's fNDS/header globals (see DecryptSecureArea).
+ * Returns -1 on a failed read/seek: DecryptSecureArea treats anything
+ * below ROMTYPE_ENCRSECURE as "no secure area" and returns -1. */
+static int DetectRomType(FILE *fNDS, Header &header)
+{
+	if (fseek(fNDS, 0x4000, SEEK_SET) != 0) return -1;
+	unsigned int data[3] = {0, 0, 0};
+	if (fread(data, 1, sizeof(data), fNDS) != sizeof(data)) return -1;
+	if (header.arm9_rom_offset < 0x4000) return ROMTYPE_HOMEBREW;
+	if (data[0] == 0x00000000 && data[1] == 0x00000000) return ROMTYPE_MULTIBOOT;
+	if (data[0] == 0xE7FFDEFF && data[1] == 0xE7FFDEFF) return ROMTYPE_NDSDUMPED;
+	if (fseek(fNDS, 0x200, SEEK_SET) != 0) return -1;
+	for (int i = 0x200; i < 0x4000; i++) {
+		int c = fgetc(fNDS);
+		if (c == EOF) return ferror(fNDS) ? -1 : ROMTYPE_ENCRSECURE;
+		if (c) return ROMTYPE_MASKROM;
+	}
+	return ROMTYPE_ENCRSECURE;
+}
+
 /*
  * DecryptSecureArea
  * (cia3ds patch: the upstream encrypt direction is dropped -- the app
  * never re-encrypts -- and it returns 0/1/-1 instead of exit()ing,
  * prints nothing; any failed read/write/seek/flush of the staged
- * file returns -1)
+ * file returns -1. The file and header are locals, not upstream's
+ * process-wide fNDS/header globals.)
  */
-int DecryptSecureArea(char *ndsfilename)
+int DecryptSecureArea(const char *ndsfilename)
 {
-	fNDS = fopen(ndsfilename, "r+b");
+	Header header;
+	memset(&header, 0, sizeof(header));	// cia3ds patch: was the caller's reset of the header global
+	FILE *fNDS = fopen(ndsfilename, "r+b");	// cia3ds patch: local, was the fNDS global
 	if (!fNDS) return -1;	// cia3ds patch: no fprintf/exit
 	if (fread(&header, 512, 1, fNDS) != 1) { fclose(fNDS); return -1; }	// cia3ds patch
-	int romType = DetectRomType();
+	int romType = DetectRomType(fNDS, header);
 	unsigned char data[0x4000];
 	if (fseek(fNDS, 0x4000, SEEK_SET) != 0 || fread(data, 1, 0x4000, fNDS) != 0x4000) { fclose(fNDS); return -1; }	// cia3ds patch
 

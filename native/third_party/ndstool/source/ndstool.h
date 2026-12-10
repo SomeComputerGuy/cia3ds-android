@@ -16,13 +16,8 @@
 #define ROMTYPE_ENCRSECURE	3
 #define ROMTYPE_MASKROM		4	// unknown layout
 
-#define MAX_FILEMASKS		16
-
-enum { BANNER_BINARY, BANNER_IMAGE };
-
-/* cia3ds patch: upstream declares the CLI/banner/overlay globals here
- * (free_file_id, filemasks, arm9filename, ...); none of them is defined
- * or used by the vendored encryption/crc code, so only the two globals
- * our glue defines and shares are declared. */
-extern Header header;
-extern FILE *fNDS;
+/* cia3ds patch: upstream's CLI/banner/overlay declarations here
+ * (MAX_FILEMASKS, the BANNER_BINARY/BANNER_IMAGE enum and the
+ * header/fNDS globals) are dropped: none of them is used by the
+ * vendored encryption/crc code, and DecryptSecureArea keeps its
+ * file and header in locals instead (see encryption.cpp). */

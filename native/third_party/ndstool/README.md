@@ -9,19 +9,22 @@ License: GPL-3.0 (see COPYING).
 
 ## Files used
 
-Only the secure-area decryption and CRC code is built; the CLI, ROM
-creation/extraction and banner code are not used, and neither is the
-secure-area encryption direction. The header helper
-`encryption.cpp` calls (`DetectRomType`) lives in upstream's
-`header.cpp`, which is not vendored: ours is implemented in
-`native/patch/nds_core.cpp`, following `header.cpp` there. The
-`header` and `fNDS` globals it shares are also defined
-there and reset on every call.
+Only the secure-area decryption and CRC code is built, as the
+`ndstool_static` CMake target; the CLI, ROM creation/extraction and
+banner code are not used, and neither is the secure-area encryption
+direction. The header helper `encryption.cpp` calls (`DetectRomType`)
+lives in upstream's `header.cpp`, which is not vendored: ours is a
+static helper in `encryption.cpp` itself, following `header.cpp`
+there and taking the open file and header as parameters.
+`DecryptSecureArea` keeps both in locals (the header zeroed on entry,
+exactly as the old caller-side reset of the upstream `header` global
+did), and the Blowfish state is per-call too, so concurrent calls
+share no mutable state and need no lock.
 
 - `source/encryption.cpp`, `source/encryption.h` - secure-area
   Blowfish decryption (with the built-in `encr_data` card hash table)
   and `DecryptSecureArea`.
-- `source/crc.cpp`, `source/crc.h` - CRC-16 tables and `CalcCrc16`.
+- `source/crc.cpp`, `source/crc.h` - the CRC-16 table and `CalcCrc16`.
 - `source/header.h` - the packed 0x4000-byte cartridge header struct.
 - `source/ndstool.h`, `source/types.h`, `source/little.h` - declarations
   the above include.
@@ -31,13 +34,16 @@ there and reset on every call.
 `encryption.h` and `encryption.cpp` carry small patches, each marked
 with a `cia3ds patch` comment:
 
-- The upstream encrypt direction is dropped: `encrypt_arm9`, `init0`
-  and the encrypt branch of `EnDecryptSecureArea` (the static-area
-  tables, test patterns and CRC recomputation it wrote) are removed,
-  leaving `DecryptSecureArea`, the decrypt branch of upstream's
-  function. `DecryptSecureArea` and `decrypt_arm9` return an `int`
+- The upstream encrypt direction is dropped: `encrypt_arm9`, `init0`,
+  the encrypt branch of `EnDecryptSecureArea` (the static-area
+  tables, test patterns and CRC recomputation it wrote) and the
+  `u64` `encrypt`/`decrypt` overloads (whose only caller was that
+  direction) are removed, leaving `DecryptSecureArea`, the decrypt
+  branch of upstream's function. `DecryptSecureArea` and
+  `decrypt_arm9` return an `int`
   (0 = ok / already decrypted, 1 = verification failed, -1 = IO error
-  or no secure area) instead of calling `exit(1)`.
+  or no secure area) instead of calling `exit(1)`; its filename
+  parameter is `const char *`.
   `DecryptSecureArea` checks the result of every
   `fread`/`fseek`/`fputc`/`fwrite` on the staged file, plus
   `fflush`/`ferror` before reporting success, so a failed write
@@ -46,12 +52,25 @@ with a `cia3ds patch` comment:
   through its own callback instead.
 - `little.h` includes `<endian.h>` when `BYTE_ORDER` is not defined yet
   (Android bionic's `<sys/param.h>` does not define it).
-- `crc.h`: the `Calc*`/`FCalc*`/`Fix*` macros name the table element
-  types directly instead of GNU `typeof` (strict C++ compilers).
-- `encryption.cpp`: the file-scope state (`card_hash`, `arg2`) is
-  `static` (only this file uses it).
-- `ndstool.h`: the unused upstream CLI/banner/overlay `extern`
-  declarations are dropped; only `header` and `fNDS` remain declared.
+- `crc.h`: upstream's generic `CalcCcitt`/`CalcCrc`/`FCalcCrc`/
+  `RevCrc`/`FixCrc`/`FFixCrc` templates are dropped with their
+  CCITT-16/CRC-32 instantiations; `CalcCrc16` is the one CRC-16 of
+  upstream's `CalcCrc` template, kept as a plain function over
+  `crc16tab` (no GNU `typeof` macro gymnastics).
+- `crc.cpp`: the unused CCITT-16 (`ccitt16tab`) and CRC-32
+  (`crc32tab`) tables are dropped; only `crc16tab` is built.
+- `encryption.cpp`: the Blowfish hash table (`card_hash`) and state
+  words (`arg2`) are per-call locals of `decrypt_arm9` (`init1`
+  takes them as parameters) instead of upstream's file-scope
+  statics, and its now-unused `crc.h` include is dropped.
+- `ndstool.h`: the unused upstream CLI/banner/overlay declarations
+  are dropped -- the `MAX_FILEMASKS`/`BANNER_*` defines and the
+  `header`/`fNDS` globals alike (the ROM-type constants stay;
+  `DecryptSecureArea` uses them).
 - `header.h`: the `CalcHeaderCRC`/`CalcLogoCRC`/`CalcSecureAreaCRC`
   declarations are dropped with the encrypt direction (their only
-  callers were the encrypt branch).
+  callers were the encrypt branch), and so are the `Country`/`Maker`
+  tables with their `extern`s and the
+  `FixHeaderCRC`/`ShowInfo`/`HashAndCompareWithList` declarations
+  (no definitions are vendored); `DetectRomType`'s declaration goes
+  too, as the helper is static in `encryption.cpp` now.

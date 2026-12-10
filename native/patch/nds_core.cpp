@@ -1,10 +1,9 @@
 /* Shared NDS/DSi core: header sniffing plus the in-place secure-area
  * decrypt, modcrypt and trim transforms on a staged ROM copy. The
  * secure-area Blowfish work is the vendored devkitPro ndstool code
- * (native/third_party/ndstool); the header helper below
- * (DetectRomType) follows its header.cpp,
- * and the `header`/`fNDS` globals it uses are defined here and reset
- * on every call.
+ * (native/third_party/ndstool, built as ndstool_static); it keeps its
+ * file, header and Blowfish state in per-call locals, so concurrent
+ * calls on different staged files share no mutable state.
  */
 #include "nds_core.h"
 
@@ -18,40 +17,10 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <vector>
 
-#include "ndstool.h"
 #include "crc.h"
 #include "encryption.h"
-
-/* Globals shared with the vendored ndstool sources (declared in
- * ndstool.h). DecryptSecureArea fills `header` from the file itself
- * and opens `fNDS`; we zero both before every call. */
-Header header;
-FILE *fNDS = nullptr;
-
-/* The header helper encryption.cpp needs, following devkitPro
- * ndstool's header.cpp (DetectRomType :42). */
-
-int DetectRomType() {
-    /* -1 on a failed read/seek: DecryptSecureArea treats anything
-     * below ROMTYPE_ENCRSECURE as "no secure area" and returns -1,
-     * which the caller maps to an IO error. */
-    if (fseek(fNDS, 0x4000, SEEK_SET) != 0) return -1;
-    unsigned int data[3] = {0, 0, 0};
-    if (fread(data, 1, sizeof(data), fNDS) != sizeof(data)) return -1;
-    if (header.arm9_rom_offset < 0x4000) return ROMTYPE_HOMEBREW;
-    if (data[0] == 0x00000000 && data[1] == 0x00000000) return ROMTYPE_MULTIBOOT;
-    if (data[0] == 0xE7FFDEFF && data[1] == 0xE7FFDEFF) return ROMTYPE_NDSDUMPED;
-    if (fseek(fNDS, 0x200, SEEK_SET) != 0) return -1;
-    for (int i = 0x200; i < 0x4000; i++) {
-        int c = fgetc(fNDS);
-        if (c == EOF) return ferror(fNDS) ? -1 : ROMTYPE_ENCRSECURE;
-        if (c) return ROMTYPE_MASKROM;
-    }
-    return ROMTYPE_ENCRSECURE;
-}
 
 namespace {
 
@@ -184,24 +153,6 @@ int modcrypt_progress(void *ctx, int percent) {
     if (m->cancelled && *m->cancelled && (*m->cancelled)()) return 1;
     if (m->progress && *m->progress) (*m->progress)(30 + percent * 4 / 10);
     return 0;
-}
-
-/* The vendored ndstool code keeps its state in process-wide globals
- * (`header`/`fNDS` above, `card_hash`/`arg2` in encryption.cpp), so
- * concurrent secure decrypts would interleave on that state and
- * corrupt each other's output. Serialize
- * run_secure_decrypt (the only entry into the vendored code); the
- * app runs one job at a time anyway. */
-std::mutex secure_area_mutex;
-
-int run_secure_decrypt(const char *path) {
-    std::lock_guard<std::mutex> lock(secure_area_mutex);
-    memset(&header, 0, sizeof(header));
-    fNDS = nullptr;
-    std::string p = path;
-    int rc = DecryptSecureArea(p.data());
-    fNDS = nullptr;
-    return rc;
 }
 
 /* Recomputes the stored header CRC (0x15E) from the file's current
@@ -539,7 +490,7 @@ int nds_process_staged(const char *path, int ops,
             emit("decrypting secure area");
             if (cancelled_now()) return 13;
             if (progress) progress(10);
-            int src = run_secure_decrypt(path);
+            int src = DecryptSecureArea(path);
             if (src == 1) {
                 emit("ERR: secure-area decryption failed verification "
                      "(bad or corrupt secure area)");
