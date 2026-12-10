@@ -83,6 +83,7 @@ import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.NCSD_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
+import io.github.cia3ds.util.NDS_ZIP_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.checkFreeSpace
@@ -213,6 +214,10 @@ class DecryptUiState {
                 }
             }
             val inputBytes = inputSizeForUri(ctx, inUri)
+            // The extracted zip temp (pendingTempFile), when present, already
+            // occupies cache space, so StatFs available already excludes it:
+            // staged + output is the remaining 2x. Zip entries are charged
+            // the full 3x upfront at pick time, before extraction.
             when (val space = checkFreeSpace(ctx, inputBytes, outUri, spaceHeadroomMultiplier(displayName, format, resolvedNdsInfo != null))) {
                 is SpaceCheckResult.Low -> {
                     val err = lowSpaceLogLine(inputBytes, space.needed, space.available)
@@ -581,7 +586,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             )
             val spaceName = singleFileName ?: zipEntryNames.firstOrNull() ?: "input"
             val spaceIsNds = ndsInfo != null || guessNdsFamily(spaceName) != null
-            val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(spaceName, format, spaceIsNds))
+            val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(spaceName, format, spaceIsNds, inputMode == InputMode.Zip))
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
@@ -1606,8 +1611,12 @@ private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
     else -> DocumentFile.fromSingleUri(ctx, uri)?.length()?.takeIf { it > 0 } ?: 0L
 }
 
-private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false): Double {
-    if (isNds) return NDS_SPACE_HEADROOM_MULTIPLIER
+private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false, fromZip: Boolean = false): Double {
+    if (isNds) {
+        // From a zip the extracted temp stays alive next to the staged
+        // copy and the output, so the peak is three copies, not two.
+        return if (fromZip) NDS_ZIP_SPACE_HEADROOM_MULTIPLIER else NDS_SPACE_HEADROOM_MULTIPLIER
+    }
     val lower = name.lowercase()
     return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER

@@ -18,6 +18,7 @@ private const val TAG = "cia3ds-space"
 const val SPACE_HEADROOM_MULTIPLIER = 2.5
 const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.0
+const val NDS_ZIP_SPACE_HEADROOM_MULTIPLIER = 3.0
 
 fun checkFreeSpace(
     ctx: Context,
