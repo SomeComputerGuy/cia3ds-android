@@ -130,6 +130,7 @@ class DecryptUiState {
     // drops its result when the input has since changed.
     var inputGeneration by mutableStateOf(0)
     var resolvingOutputName by mutableStateOf(false)
+    var preparingBatch by mutableStateOf(false)
     var pendingTempFile by mutableStateOf<File?>(null)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
@@ -138,6 +139,8 @@ class DecryptUiState {
     fun resetRuntime() {
         isRunning = false
         resolvingOutputName = false
+        preparingBatch = false
+        runningJob?.cancel()
         runningJob = null
         percent = 0
         status = ""
@@ -340,9 +343,14 @@ class DecryptUiState {
                 val extractMsg = "extracting $firstEntry…"
                 logLines += extractMsg
                 LogStream.append(extractMsg)
+                val extractGeneration = inputGeneration
                 runningJob = appScope.launch {
                     val pair = withContext(Dispatchers.IO) {
                         extractZipEntryToTemp(ctx, zipUri, firstEntry)
+                    }
+                    if (inputGeneration != extractGeneration) {
+                        pair?.first?.let { runCatching { it.delete() } }
+                        return@launch
                     }
                     if (pair == null) {
                         val err = "ERR: could not extract entry from zip"
@@ -356,7 +364,7 @@ class DecryptUiState {
                         return@launch
                     }
                     val (extracted, displayName) = pair
-                    val extractedNdsInfo = runCatching {
+                    val extractedNdsInfo = runCatchingCancellable {
                         Cia3ds.get(ctx).ndsInfo(Uri.fromFile(extracted))
                     }.getOrNull()
                     if (extractedNdsInfo != null) {
@@ -390,7 +398,7 @@ class DecryptUiState {
         val info = when (inputMode) {
             InputMode.SingleFile -> {
                 val uri = singleFileUri ?: return null
-                runCatching { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+                runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
             }
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return null
@@ -425,25 +433,64 @@ class DecryptUiState {
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
+        if (preparingBatch) return
+        val prepareGeneration = inputGeneration
+        preparingBatch = true
+        status = ""
         appScope.launch {
-            val items = withContext(Dispatchers.IO) {
-                val outDir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return@withContext null
-                buildBatchItemsForZip(
-                    ctx = ctx,
-                    zipUri = zipUri,
-                    zipName = zipName,
-                    entryNames = entryNamesSnapshot,
-                    outDir = outDir,
-                    format = capturedFormat,
-                    ndsFormat = capturedNdsFormat,
-                    zipGrouped = capturedGrouped,
-                    template = template,
-                )
-            } ?: emptyList()
-            if (items.isEmpty()) return@launch
-            val intent = Intent(ctx, DecryptionService::class.java)
-            ctx.startForegroundService(intent)
-            service?.startBatch(items, capturedFormat, capturedNdsFormat)
+            try {
+                val items = withContext(Dispatchers.IO) {
+                    val outDir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return@withContext null
+                    buildBatchItemsForZip(
+                        ctx = ctx,
+                        zipUri = zipUri,
+                        zipName = zipName,
+                        entryNames = entryNamesSnapshot,
+                        outDir = outDir,
+                        format = capturedFormat,
+                        ndsFormat = capturedNdsFormat,
+                        zipGrouped = capturedGrouped,
+                        template = template,
+                    )
+                } ?: emptyList()
+                if (inputGeneration != prepareGeneration) return@launch
+                if (items.isEmpty()) {
+                    val err = "ERR: no files could be prepared for batch output"
+                    Log.e(TAG, err)
+                    logLines += err
+                    LogStream.append(err)
+                    status = ctx.getString(R.string.error_generic, "no files could be prepared")
+                    return@launch
+                }
+                if (service == null) {
+                    val err = "ERR: batch service unavailable"
+                    Log.e(TAG, err)
+                    logLines += err
+                    LogStream.append(err)
+                    status = ctx.getString(R.string.error_generic, "batch service unavailable")
+                    return@launch
+                }
+                val intent = Intent(ctx, DecryptionService::class.java)
+                ctx.startForegroundService(intent)
+                service.startBatch(items, capturedFormat, capturedNdsFormat)
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                if (inputGeneration == prepareGeneration) {
+                    val err = "ERR: batch preparation failed: ${t.message}"
+                    Log.e(TAG, err, t)
+                    logLines += err
+                    LogStream.append(err)
+                    status = ctx.getString(
+                        R.string.error_generic,
+                        t.message ?: "batch preparation failed",
+                    )
+                }
+            } finally {
+                if (inputGeneration == prepareGeneration) {
+                    preparingBatch = false
+                }
+            }
         }
     }
 }
@@ -479,6 +526,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var gamePreview by state::gamePreview
     var previewLoading by state::previewLoading
     var resolvingOutputName by state::resolvingOutputName
+    var preparingBatch by state::preparingBatch
     val logLines = state.logLines
     var pendingTempFile by state::pendingTempFile
 
@@ -558,8 +606,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             pickedZipUri = uri
             pickedZipName = DocumentFile.fromSingleUri(ctx, uri)?.name
             zipScanning = true
+            val scanGeneration = state.inputGeneration
             appScope.launch {
                 val names = withContext(Dispatchers.IO) { listZipEntries(ctx, uri) }
+                if (state.inputGeneration != scanGeneration) return@launch
                 zipEntryNames = names
                 zipScanning = false
             }
@@ -638,12 +688,15 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val controlsContent: @Composable () -> Unit = {
+            val inputSwitchDisabled = isRunning ||
+                batchState?.value is BatchState.Running || preparingBatch
             if (inputMode != InputMode.Zip) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Button(
+                        enabled = !inputSwitchDisabled,
                         onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "*/*")) },
                         modifier = Modifier.weight(1f),
                     ) {
@@ -656,7 +709,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         )
                     }
                     if (inputMode == InputMode.SingleFile) {
-                        IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
+                        IconButton(
+                            onClick = { resetForNewInput(); inputMode = InputMode.None },
+                            enabled = !inputSwitchDisabled,
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = stringResource(R.string.action_clear),
@@ -683,6 +739,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     OutlinedButton(
+                        enabled = !inputSwitchDisabled,
                         onClick = {
                             pickZipFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
                         },
@@ -699,7 +756,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         )
                     }
                     if (inputMode == InputMode.Zip) {
-                        IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
+                        IconButton(
+                            onClick = { resetForNewInput(); inputMode = InputMode.None },
+                            enabled = !inputSwitchDisabled,
+                        ) {
                             Icon(
                                 imageVector = Icons.Filled.Close,
                                 contentDescription = stringResource(R.string.action_clear),
@@ -871,6 +931,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
                 val canStart = !isRunning &&
                     !resolvingOutputName &&
+                    !preparingBatch &&
                     (batchState?.value !is BatchState.Running) &&
                     !zipScanning &&
                     when (inputMode) {
@@ -926,7 +987,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
-                if (isRunning || batchState?.value is BatchState.Running) {
+                if (isRunning && !isBatch) {
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
                         onClick = {
@@ -959,10 +1020,18 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
         val statusLogContent: @Composable ColumnScope.() -> Unit = {
             if (isBatch) {
+                if (batchState?.value !is BatchState.Running && status.isNotEmpty()) {
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 BatchStateBlock(
                     state = batchState?.value,
                     onCancel = {
                         runCatching { Cia3ds.get(ctx).cancel() }
+                        runningJob?.cancel()
                         service?.cancel()
                     },
                 )
@@ -1102,14 +1171,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             previewLoading = false
             return@LaunchedEffect
         }
+        val effectGeneration = state.inputGeneration
         gamePreview = null
         ndsInfo = null
         previewLoading = true
-        val info = runCatching { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+        val info = runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+        if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         if (info != null) {
             ndsInfo = info
         } else {
-            gamePreview = runCatching { Cia3ds.get(ctx).preview(uri) }.getOrNull()
+            gamePreview = runCatchingCancellable { Cia3ds.get(ctx).preview(uri) }.getOrNull()
+            if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         }
         previewLoading = false
     }
@@ -1122,8 +1194,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         val entry = zipEntryNames.first()
         if (!entry.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
+        val effectGeneration = state.inputGeneration
         val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
-        if (info != null && pickedZipUri == zipUri) {
+        if (info != null && state.inputGeneration == effectGeneration) {
             ndsInfo = info
         }
     }
@@ -1145,8 +1218,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 pickedZipUri = uri
                 pickedZipName = name
                 zipScanning = true
+                val scanGeneration = state.inputGeneration
                 appScope.launch {
                     val names = withContext(Dispatchers.IO) { listZipEntries(ctx, uri) }
+                    if (state.inputGeneration != scanGeneration) return@launch
                     zipEntryNames = names
                     zipScanning = false
                 }
@@ -1480,6 +1555,18 @@ private fun formatSubtitle(meta: DecryptMetadata): String {
     return parts.joinToString("  ·  ")
 }
 
+// runCatching for async callers: a CancellationException from the block
+// propagates instead of being swallowed, so a superseded launch/effect
+// stops instead of writing its stale result into state.
+private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
 private fun listZipEntries(ctx: Context, uri: Uri): List<String> {
     val out = mutableListOf<String>()
     runCatching {
@@ -1570,12 +1657,12 @@ private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String):
     // does not settle — is extracted in full below.
     if (entryName.substringAfterLast('/').lowercase().endsWith(".cia")) {
         val prefix = readZipEntryPrefix(ctx, zipUri, entryName, CIA_PREFIX_BYTES)
-        val twl = prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+        val twl = prefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
         if (twl == 0) return null
     }
     val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)?.first ?: return null
     return try {
-        runCatching { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
+        runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
     } finally {
         runCatching { tmp.delete() }
     }
