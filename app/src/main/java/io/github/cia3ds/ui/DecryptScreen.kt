@@ -389,7 +389,10 @@ class DecryptUiState {
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return null
                 val firstEntry = zipEntryNames.firstOrNull() ?: return null
-                if (!isNdsEntryName(firstEntry)) {
+                // A .cia entry can be a DSiWare title; sniffing it tells
+                // the save-as name to use the NDS format instead.
+                val firstIsCia = firstEntry.substringAfterLast('/').lowercase().endsWith(".cia")
+                if (!isNdsEntryName(firstEntry) && !firstIsCia) {
                     null
                 } else {
                     withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry) }
@@ -741,20 +744,24 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
                     val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
                     val singleGuessFamily = guessNdsFamily(singleFileName)
+                    // A single-entry zip whose entry sniffed as an NDS
+                    // title (a DSiWare .cia) follows the NDS row even
+                    // though its name looks like a 3DS entry.
+                    val zipSingleNdsInfo = inputMode == InputMode.Zip && !isBatch && ndsInfo != null
                     val showThreeDsRow = when (inputMode) {
                         InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
-                        InputMode.Zip -> zipHas3ds || !zipHasNds
+                        InputMode.Zip -> (zipHas3ds || !zipHasNds) && !zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     val showNdsRow = when (inputMode) {
                         InputMode.SingleFile -> ndsInfo != null || singleGuessFamily != null
-                        InputMode.Zip -> zipHasNds
+                        InputMode.Zip -> zipHasNds || zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     val bothRows = showThreeDsRow && showNdsRow
                     val useNdsForAction = when (inputMode) {
                         InputMode.SingleFile -> showNdsRow
-                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true
+                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true || zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     if (!bothRows) {
@@ -1048,6 +1055,20 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             gamePreview = runCatching { Cia3ds.get(ctx).preview(uri) }.getOrNull()
         }
         previewLoading = false
+    }
+
+    // A single-entry zip holding a .cia may be a DSiWare title; sniff
+    // its entry now so the format rows and save-as name follow the
+    // NDS side before the user taps save.
+    LaunchedEffect(pickedZipUri, zipEntryNames) {
+        if (inputMode != InputMode.Zip || zipEntryNames.size != 1) return@LaunchedEffect
+        val entry = zipEntryNames.first()
+        if (!entry.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
+        val zipUri = pickedZipUri ?: return@LaunchedEffect
+        val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
+        if (info != null && pickedZipUri == zipUri) {
+            ndsInfo = info
+        }
     }
 
     LaunchedEffect(incomingUriState.value) {
@@ -1465,7 +1486,10 @@ private suspend fun buildBatchItemsForZip(
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
         val entryIsNds = isNdsEntryName(entryFileName)
-        val sniffedInfo = if (entryIsNds) sniffNdsEntry(ctx, zipUri, entryName) else null
+        // A .cia entry may be a DSiWare title; sniffing decides whether
+        // its output name (and per-item format) follows the NDS row.
+        val entryMayBeNds = entryIsNds || entryFileName.lowercase().endsWith(".cia")
+        val sniffedInfo = if (entryMayBeNds) sniffNdsEntry(ctx, zipUri, entryName) else null
         var outName = if (sniffedInfo != null) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
