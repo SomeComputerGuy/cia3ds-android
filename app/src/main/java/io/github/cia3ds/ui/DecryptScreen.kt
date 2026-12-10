@@ -123,6 +123,9 @@ class DecryptUiState {
     var metadata by mutableStateOf(DecryptMetadata())
     var gamePreview by mutableStateOf<GamePreview?>(null)
     var previewLoading by mutableStateOf(false)
+    // Bumped on every new input; async work snapshots it at click and
+    // drops its result when the input has since changed.
+    var inputGeneration by mutableStateOf(0)
     var resolvingOutputName by mutableStateOf(false)
     var pendingTempFile by mutableStateOf<File?>(null)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
@@ -144,6 +147,7 @@ class DecryptUiState {
     }
 
     fun resetForNewInput() {
+        inputGeneration++
         singleFileUri = null
         singleFileName = null
         pickedZipUri = null
@@ -384,7 +388,11 @@ class DecryptUiState {
     // SingleFile, and a Zip entry is only sniffed after the output is picked,
     // so the save-as name must wait for this instead of trusting the file-name
     // guess. Returns the cached info when the preview sniff already finished.
-    suspend fun sniffNdsInfoForNaming(ctx: Context): NdsInfo? {
+    // The caller passes the input generation from the click; if the input
+    // changed while sniffing (resetForNewInput bumps the generation), the
+    // result is dropped instead of caching it for the new file.
+    suspend fun sniffNdsInfoForNaming(ctx: Context, clickedGeneration: Int): NdsInfo? {
+        if (clickedGeneration != inputGeneration) return null
         ndsInfo?.let { return it }
         val info = when (inputMode) {
             InputMode.SingleFile -> {
@@ -402,7 +410,7 @@ class DecryptUiState {
             }
             else -> null
         }
-        if (info != null) {
+        if (info != null && clickedGeneration == inputGeneration) {
             ndsInfo = info
         }
         return info
@@ -920,6 +928,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                 val clickedFormat = format
                                 val clickedUseNds = useNdsForAction
                                 val clickedNamingFamily = namingNdsFamily
+                                val clickedGeneration = state.inputGeneration
                                 val template = outputTemplateState.value
                                 val baseName = when (inputMode) {
                                     InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
@@ -928,7 +937,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                 } ?: "decrypted"
                                 appScope.launch {
                                     try {
-                                        val resolvedInfo = state.sniffNdsInfoForNaming(ctx)
+                                        val resolvedInfo = state.sniffNdsInfoForNaming(ctx, clickedGeneration)
+                                        if (state.inputGeneration != clickedGeneration) return@launch
                                         val suggestedName = if (clickedUseNds || resolvedInfo != null) {
                                             val effectiveNdsFormat = resolvedInfo?.let {
                                                 clickedNdsFormat.effectiveFor(it)
@@ -942,7 +952,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                         }
                                         pickOutputFile.launch(suggestedName)
                                     } finally {
-                                        resolvingOutputName = false
+                                        if (state.inputGeneration == clickedGeneration) {
+                                            resolvingOutputName = false
+                                        }
                                     }
                                 }
                             }
