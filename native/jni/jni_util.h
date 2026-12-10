@@ -1,0 +1,205 @@
+#pragma once
+
+#include <jni.h>
+#include <android/log.h>
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
+ * and log callbacks, jstring conversion, and the staging-dir helpers.
+ * Kept here so a fix to any of it lands once, in both entry points. */
+
+struct ProgressReporter {
+    JNIEnv *env;
+    jobject callback;
+    jmethodID onProgress;
+
+    void post(int percent, const std::string &msg) const {
+        if (!callback || !onProgress) return;
+        jstring jmsg = env->NewStringUTF(msg.c_str());
+        if (!jmsg) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        env->CallVoidMethod(callback, onProgress, (jint)percent, jmsg);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        env->DeleteLocalRef(jmsg);
+    }
+};
+
+inline ProgressReporter progress_reporter(JNIEnv *env, jobject callback) {
+    ProgressReporter progress{env, callback, nullptr};
+    if (callback) {
+        jclass cls = env->GetObjectClass(callback);
+        if (!cls) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetObjectClass for onProgress failed");
+            return progress;
+        }
+        progress.onProgress = env->GetMethodID(cls, "onProgress",
+                                               "(ILjava/lang/String;)V");
+        if (!progress.onProgress && env->ExceptionCheck()) {
+            env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetMethodID onProgress failed");
+        }
+        env->DeleteLocalRef(cls);
+    }
+    return progress;
+}
+
+struct LogSink {
+    JNIEnv *env;
+    jobject callback;
+    jmethodID onLine;
+
+    void emit(const std::string &line) const {
+        __android_log_print(ANDROID_LOG_INFO, "cia3ds-jni", "%s", line.c_str());
+        if (!callback || !onLine) return;
+        jstring jline = env->NewStringUTF(line.c_str());
+        if (!jline) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return;
+        }
+        env->CallVoidMethod(callback, onLine, jline);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(jline);
+    }
+
+    void emitf(const char *fmt, ...) const __attribute__((format(printf, 2, 3))) {
+        char buf[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        emit(buf);
+    }
+
+    void emitBlock(const std::string &text) const {
+        if (env) env->PushLocalFrame(16);
+        size_t start = 0;
+        size_t emitted = 0;
+        while (start < text.size()) {
+            size_t nl = text.find('\n', start);
+            std::string line = (nl == std::string::npos)
+                               ? text.substr(start)
+                               : text.substr(start, nl - start);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (!line.empty()) {
+                emit(line);
+                if (env && (++emitted % 64) == 0) {
+                    env->PopLocalFrame(nullptr);
+                    env->PushLocalFrame(16);
+                }
+            }
+            if (nl == std::string::npos) break;
+            start = nl + 1;
+        }
+        if (env) env->PopLocalFrame(nullptr);
+    }
+};
+
+inline LogSink log_sink(JNIEnv *env, jobject callback) {
+    LogSink sink{env, callback, nullptr};
+    if (callback) {
+        jclass cls = env->GetObjectClass(callback);
+        if (!cls) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetObjectClass for onLine failed");
+            return sink;
+        }
+        sink.onLine = env->GetMethodID(cls, "onLine", "(Ljava/lang/String;)V");
+        if (!sink.onLine && env->ExceptionCheck()) {
+            env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetMethodID onLine failed");
+        }
+        env->DeleteLocalRef(cls);
+    }
+    return sink;
+}
+
+inline bool make_dir_p(const std::string &path) {
+    if (path.empty()) return true;
+    if (mkdir(path.c_str(), 0700) == 0) return true;
+    if (errno == EEXIST) return true;
+    __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni", "mkdir %s failed: %s",
+                        path.c_str(), strerror(errno));
+    return false;
+}
+
+inline bool rmtree(const std::string &path) {
+    struct stat st;
+    if (lstat(path.c_str(), &st) != 0) return errno == ENOENT;
+    /* Never follow a symlink at the top: unlink it itself instead of
+     * deleting the target's contents. */
+    if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0;
+    DIR *d = opendir(path.c_str());
+    if (!d) return errno == ENOENT;
+    bool ok = true;
+    struct dirent *e;
+    while ((e = readdir(d)) != nullptr) {
+        std::string name = e->d_name;
+        if (name == "." || name == "..") continue;
+        std::string sub = path + "/" + name;
+        struct stat st;
+        if (lstat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            ok = rmtree(sub) && ok;
+        } else {
+            if (unlink(sub.c_str()) != 0) ok = false;
+        }
+    }
+    closedir(d);
+    if (rmdir(path.c_str()) != 0) ok = false;
+    return ok;
+}
+
+inline bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
+    if (!value) {
+        out = "";
+        return true;
+    }
+    const char *c = env->GetStringUTFChars(value, nullptr);
+    if (!c) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+    out = c;
+    env->ReleaseStringUTFChars(value, c);
+    return true;
+}
+
+inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
+    jstring result = env->NewStringUTF(text);
+    if (!result && env->ExceptionCheck()) {
+        env->ExceptionClear();
+        result = env->NewStringUTF("");
+    }
+    return result;
+}
+
+/* Removes the staging dir on scope exit. */
+struct WorkGuard {
+    std::string p;
+    ~WorkGuard() { if (!p.empty()) rmtree(p); }
+};
+
+/* Bounded local-ref frame for the duration of a job. */
+struct LocalFrameGuard {
+    JNIEnv *e;
+    LocalFrameGuard(JNIEnv *e, jint cap) : e(e) { e->PushLocalFrame(cap); }
+    ~LocalFrameGuard() { e->PopLocalFrame(nullptr); }
+};

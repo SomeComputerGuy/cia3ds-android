@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
-#include <fstream>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,6 +60,7 @@ int twl_cia_extract_srl(const std::string &cia_path,
     std::string seeddb_arg = "--seeddb=" + seeddb_path;
     emit("twl: $ ctrtool " + seeddb_arg + " " + contents_arg + " " + cia_path);
     int rc;
+    std::string captured;
     {
         StdoutCapture cap(work_dir + "/tool.log");
         std::string prog = "ctrtool";
@@ -69,13 +69,11 @@ int twl_cia_extract_srl(const std::string &cia_path,
                                  const_cast<char *>(cia_path.c_str()), nullptr};
         char *empty_envp[] = {nullptr};
         rc = ctrtool_main((int)argv.size() - 1, argv.data(), empty_envp);
+        captured = cap.read();
     }
     {
-        std::ifstream f(work_dir + "/tool.log");
-        std::stringstream ss;
-        ss << f.rdbuf();
         std::string line;
-        std::istringstream lines(ss.str());
+        std::istringstream lines(captured);
         while (std::getline(lines, line)) {
             if (!line.empty()) emit(line);
         }
@@ -89,20 +87,17 @@ int twl_cia_extract_srl(const std::string &cia_path,
 
     /* ctrtool writes "<prefix>.<index:04x>.<content id:08x>" files next
      * to the prefix. A TWL CIA carries one content (the SRL at index
-     * 0); prefer it, fall back to the first extracted content. */
+     * 0), so require exactly that file: anything else extracted (or
+     * nothing) is an extraction failure, not a guess. */
     std::string found;
-    std::string first;
     DIR *d = opendir(work_dir.c_str());
     if (!d) return 22;
     struct dirent *e;
     while ((e = readdir(d)) != nullptr) {
         std::string name = e->d_name;
-        if (name.rfind("c.", 0) != 0) continue;
-        if (first.empty()) first = name;
         if (name.rfind("c.0000.", 0) == 0) found = name;
     }
     closedir(d);
-    if (found.empty()) found = first;
     if (found.empty()) {
         emit("ERR: no title content was extracted from this DSiWare CIA.");
         return 24;

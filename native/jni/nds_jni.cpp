@@ -8,37 +8,27 @@
  * extracted to its SRL first (twl_cia.cpp) and then handled exactly
  * like that cart dump. */
 #include <jni.h>
-#include <android/log.h>
 
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstdarg>
-#include <dirent.h>
 #include <mutex>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <string>
 #include <vector>
 
 #include "cancel_flag.h"
 #include "copy_file.h"
+#include "jni_util.h"
 #include "metadata_sniff.h"
 #include "nds_core.h"
 #include "twl_cia.h"
 
-#define LOG_TAG "cia3ds-jni"
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-
 namespace {
 
-/* One conversion at a time: the shared g_cancel flag and the fixed
- * "nds-work" staging dir under tmpDir are not safe to share between
- * concurrent calls (the app runs one job at a time anyway). The
- * secure-area globals are serialized in the core on top of this. */
-std::mutex process_mutex;
+/* Jobs are serialized on g_process_mutex (cancel_flag.h), shared
+ * with the 3DS entry point; see there for what it guards. */
 
 /* The banner icon decoded from the SRL by the last TWL nativeNdsInfo
  * extraction, keyed by the TMD content-0 SHA-256 hex. nativeNdsIcon
@@ -67,151 +57,6 @@ bool cached_twl_icon(const std::string &key, uint32_t *pixels) {
     if (icon_cache_key != key || !icon_cache_has_icon) return false;
     memcpy(pixels, icon_cache_pixels, sizeof(icon_cache_pixels));
     return true;
-}
-
-struct ProgressReporter {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onProgress;
-
-    void post(int percent, const std::string &msg) const {
-        if (!callback || !onProgress) return;
-        jstring jmsg = env->NewStringUTF(msg.c_str());
-        if (!jmsg) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            return;
-        }
-        env->CallVoidMethod(callback, onProgress, (jint)percent, jmsg);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        env->DeleteLocalRef(jmsg);
-    }
-};
-
-struct LogSink {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onLine;
-
-    void emit(const std::string &line) const {
-        __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", line.c_str());
-        if (!callback || !onLine) return;
-        jstring jline = env->NewStringUTF(line.c_str());
-        if (!jline) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            return;
-        }
-        env->CallVoidMethod(callback, onLine, jline);
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(jline);
-    }
-
-    void emitf(const char *fmt, ...) const __attribute__((format(printf, 2, 3))) {
-        char buf[1024];
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
-        emit(buf);
-    }
-};
-
-bool make_dir_p(const std::string &path) {
-    if (path.empty()) return true;
-    if (mkdir(path.c_str(), 0700) == 0) return true;
-    if (errno == EEXIST) return true;
-    LOGE("mkdir %s failed: %s", path.c_str(), strerror(errno));
-    return false;
-}
-
-bool rmtree(const std::string &path) {
-    struct stat st;
-    if (lstat(path.c_str(), &st) != 0) return errno == ENOENT;
-    /* Never follow a symlink at the top: unlink it itself instead of
-     * deleting the target's contents. */
-    if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0;
-    DIR *d = opendir(path.c_str());
-    if (!d) return errno == ENOENT;
-    bool ok = true;
-    struct dirent *e;
-    while ((e = readdir(d)) != nullptr) {
-        std::string name = e->d_name;
-        if (name == "." || name == "..") continue;
-        std::string sub = path + "/" + name;
-        struct stat st;
-        if (lstat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            ok = rmtree(sub) && ok;
-        } else {
-            if (unlink(sub.c_str()) != 0) ok = false;
-        }
-    }
-    closedir(d);
-    if (rmdir(path.c_str()) != 0) ok = false;
-    return ok;
-}
-
-bool jstring_to_string(JNIEnv *env, jstring value, std::string &out) {
-    if (!value) {
-        out = "";
-        return true;
-    }
-    const char *c = env->GetStringUTFChars(value, nullptr);
-    if (!c) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return false;
-    }
-    out = c;
-    env->ReleaseStringUTFChars(value, c);
-    return true;
-}
-
-jstring new_string_or_empty(JNIEnv *env, const char *text) {
-    jstring result = env->NewStringUTF(text);
-    if (!result && env->ExceptionCheck()) {
-        env->ExceptionClear();
-        result = env->NewStringUTF("");
-    }
-    return result;
-}
-
-ProgressReporter progress_reporter(JNIEnv *env, jobject callback) {
-    ProgressReporter progress{env, callback, nullptr};
-    if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            LOGE("GetObjectClass for onProgress failed");
-            return progress;
-        }
-        progress.onProgress = env->GetMethodID(cls, "onProgress",
-                                               "(ILjava/lang/String;)V");
-        if (!progress.onProgress && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            LOGE("GetMethodID onProgress failed");
-        }
-        env->DeleteLocalRef(cls);
-    }
-    return progress;
-}
-
-LogSink log_sink(JNIEnv *env, jobject callback) {
-    LogSink sink{env, callback, nullptr};
-    if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            LOGE("GetObjectClass for onLine failed");
-            return sink;
-        }
-        sink.onLine = env->GetMethodID(cls, "onLine", "(Ljava/lang/String;)V");
-        if (!sink.onLine && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            LOGE("GetMethodID onLine failed");
-        }
-        env->DeleteLocalRef(cls);
-    }
-    return sink;
 }
 
 /* Stages a DSiWare (TWL) CIA fd under work (which must exist) and
@@ -254,7 +99,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * params are only touched on this branch. */
     SniffedMetadata meta;
     if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
-        std::lock_guard<std::mutex> lock(process_mutex);
+        std::lock_guard<std::mutex> lock(g_process_mutex);
         std::string seeddb_path;
         std::string tmp_dir;
         if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
@@ -263,19 +108,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         }
         std::string work = tmp_dir + "/nds-info-work";
         rmtree(work);
-        struct WorkGuard {
-            std::string p;
-            ~WorkGuard() { if (!p.empty()) rmtree(p); }
-        } work_guard{work};
+        WorkGuard work_guard{work};
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
             return new_string_or_empty(env, "");
         }
         /* The info sniff is not a cancellable job: pass no cancel
-         * callback, so a stale g_cancel cannot make the sniff fail.
-         * The flag stays set for the next nativeProcessNds, which
-         * honours (and consumes) it. A job cancelled mid-run clears
-         * the flag on return, so only a cancel pressed while no NDS
-         * job was running reaches here. */
+         * callback. Jobs clear g_cancel at start, so a stale flag
+         * left by an earlier cancel cannot fail the sniff either. */
         std::string srl_path;
         int rc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
                                  std::function<void(const std::string &)>(),
@@ -329,7 +168,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     jstring jTmpDir, jstring jSeedDb, jstring jOriginalName, jint ops,
     jobject progressCallback, jobject logCallback) {
 
-    std::lock_guard<std::mutex> lock(process_mutex);
+    std::lock_guard<std::mutex> lock(g_process_mutex);
 
     std::string tmp_dir;
     std::string seeddb_path;
@@ -343,28 +182,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
 
-    struct LocalFrameGuard {
-        JNIEnv *e;
-        LocalFrameGuard(JNIEnv *e, jint cap) : e(e) { e->PushLocalFrame(cap); }
-        ~LocalFrameGuard() { e->PopLocalFrame(nullptr); }
-    } _frame{env, 64};
+    LocalFrameGuard _frame{env, 64};
 
     sink.emitf("== cia3ds: process NDS %s (ops=%d) ==",
                orig_name.c_str(), (int)ops);
 
-    /* A cancel pressed just before this job started belongs to this
-     * job: honour it (and consume the flag) instead of dropping it. */
-    if (g_cancel.exchange(false, std::memory_order_relaxed)) {
-        sink.emit("Cancelled by user.");
-        return 13;
-    }
-    /* A cancel of this job is consumed here: clear the flag on every
-     * return below, so a cancelled job cannot poison the next one
-     * (which would otherwise honour the stale flag at the exchange
-     * above and stop at once). */
-    struct CancelClearGuard {
-        ~CancelClearGuard() { g_cancel.store(false, std::memory_order_relaxed); }
-    } cancel_clear_guard;
+    /* The one cancel rule, same as nativeDecryptCia: clear the flag
+     * at job start. A cancel pressed while no job was running, or
+     * left set by a cancelled job of either kind, is dropped here
+     * instead of poisoning this job. */
+    g_cancel.store(false, std::memory_order_relaxed);
     auto cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
@@ -405,10 +232,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     }
     std::string work = tmp_dir + "/nds-work";
     rmtree(work);
-    struct WorkGuard {
-        std::string p;
-        ~WorkGuard() { if (!p.empty()) rmtree(p); }
-    } work_guard{work};
+    WorkGuard work_guard{work};
     if (!make_dir_p(work)) {
         sink.emitf("ERR: cannot create work dir %s", work.c_str());
         return 22;

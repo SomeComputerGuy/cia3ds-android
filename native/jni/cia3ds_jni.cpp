@@ -31,6 +31,7 @@ int makerom_main(int argc, char *argv[]);
 
 #include "cancel_flag.h"
 #include "copy_file.h"
+#include "jni_util.h"
 #include "metadata_sniff.h"
 #include "stdout_capture.h"
 
@@ -42,8 +43,10 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 /* Defined here, declared in cancel_flag.h so nds_jni.cpp can poll the
- * same flag (nativeCancel sets it). */
+ * same flag and take the same process mutex (nativeCancel sets the
+ * flag). */
 std::atomic<bool> g_cancel{false};
+std::mutex g_process_mutex;
 
 namespace {
 
@@ -55,22 +58,6 @@ enum class CiaKind {
     Patch = 4,
     TWL = 5,
     Unknown = 6,
-};
-
-struct ProgressReporter {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onProgress;
-
-    void post(int percent, const std::string &msg) const {
-        if (!callback || !onProgress) return;
-        jstring jmsg = env->NewStringUTF(msg.c_str());
-        env->CallVoidMethod(callback, onProgress, (jint)percent, jmsg);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-        }
-        env->DeleteLocalRef(jmsg);
-    }
 };
 
 struct SeedFetcher {
@@ -96,55 +83,6 @@ struct SeedFetcher {
         }
         env->DeleteLocalRef(jbytes);
         return out;
-    }
-};
-
-struct LogSink {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onLine;
-
-    void emit(const std::string &line) const {
-        __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", line.c_str());
-        if (!callback || !onLine) return;
-        jstring jline = env->NewStringUTF(line.c_str());
-        env->CallVoidMethod(callback, onLine, jline);
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(jline);
-    }
-
-    void emitf(const char *fmt, ...) const __attribute__((format(printf, 2, 3))) {
-        char buf[1024];
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
-        emit(buf);
-    }
-
-    void emitBlock(const std::string &text) const {
-        if (env) env->PushLocalFrame(16);
-        size_t start = 0;
-        size_t emitted = 0;
-        while (start < text.size()) {
-            size_t nl = text.find('\n', start);
-            std::string line = (nl == std::string::npos)
-                               ? text.substr(start)
-                               : text.substr(start, nl - start);
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-                line.pop_back();
-            }
-            if (!line.empty()) {
-                emit(line);
-                if (env && (++emitted % 64) == 0) {
-                    env->PopLocalFrame(nullptr);
-                    env->PushLocalFrame(16);
-                }
-            }
-            if (nl == std::string::npos) break;
-            start = nl + 1;
-        }
-        if (env) env->PopLocalFrame(nullptr);
     }
 };
 
@@ -175,35 +113,6 @@ private:
     std::vector<std::string> owned_;
     std::vector<char *> ptrs_;
 };
-
-bool make_dir_p(const std::string &path) {
-    if (path.empty()) return true;
-    if (mkdir(path.c_str(), 0700) == 0) return true;
-    if (errno == EEXIST) return true;
-    LOGE("mkdir %s failed: %s", path.c_str(), strerror(errno));
-    return false;
-}
-
-bool rmtree(const std::string &path) {
-    DIR *d = opendir(path.c_str());
-    if (!d) return errno == ENOENT;
-    bool ok = true;
-    struct dirent *e;
-    while ((e = readdir(d)) != nullptr) {
-        std::string name = e->d_name;
-        if (name == "." || name == "..") continue;
-        std::string sub = path + "/" + name;
-        struct stat st;
-        if (lstat(sub.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-            ok = rmtree(sub) && ok;
-        } else {
-            if (unlink(sub.c_str()) != 0) ok = false;
-        }
-    }
-    closedir(d);
-    if (rmdir(path.c_str()) != 0) ok = false;
-    return ok;
-}
 
 std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
@@ -698,6 +607,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     jobject logCallback,
     jobject seedFetcherCallback) {
 
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
     const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
     const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
     const char *orig_c   = env->GetStringUTFChars(jOriginalName, nullptr);
@@ -708,18 +619,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     env->ReleaseStringUTFChars(jTmpDir, tmp_c);
     env->ReleaseStringUTFChars(jOriginalName, orig_c);
 
-    ProgressReporter progress{env, progressCallback, nullptr};
-    if (progressCallback) {
-        jclass cls = env->GetObjectClass(progressCallback);
-        progress.onProgress = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;)V");
-        env->DeleteLocalRef(cls);
-    }
-    LogSink sink{env, logCallback, nullptr};
-    if (logCallback) {
-        jclass cls = env->GetObjectClass(logCallback);
-        sink.onLine = env->GetMethodID(cls, "onLine", "(Ljava/lang/String;)V");
-        env->DeleteLocalRef(cls);
-    }
+    ProgressReporter progress = progress_reporter(env, progressCallback);
+    LogSink sink = log_sink(env, logCallback);
     SeedFetcher seedFetcher{env, seedFetcherCallback, nullptr};
     if (seedFetcherCallback) {
         jclass cls = env->GetObjectClass(seedFetcherCallback);
@@ -727,11 +628,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         env->DeleteLocalRef(cls);
     }
 
-    struct LocalFrameGuard {
-        JNIEnv *e;
-        LocalFrameGuard(JNIEnv *e, jint cap) : e(e) { e->PushLocalFrame(cap); }
-        ~LocalFrameGuard() { e->PopLocalFrame(nullptr); }
-    } _frame{env, 64};
+    LocalFrameGuard _frame{env, 64};
 
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
@@ -1266,6 +1163,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     jint inFd, jstring jSeedDb, jstring jTmpDir,
     jobject seedFetcherCallback) {
 
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
     const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
     const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
     std::string seeddb_path = seeddb_c;
@@ -1288,10 +1187,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     std::string work = tmp_dir + "/pwork";
     rmtree(work);
     if (!make_dir_p(work)) return nullptr;
-    struct WorkGuard {
-        std::string p;
-        ~WorkGuard() { if (!p.empty()) rmtree(p); }
-    } work_guard{work};
+    WorkGuard work_guard{work};
 
     std::string log_path = work + "/tool.log";
     std::string exefs_path = work + "/exefs.bin";
