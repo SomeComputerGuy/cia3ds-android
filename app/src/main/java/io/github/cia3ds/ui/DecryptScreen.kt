@@ -1458,16 +1458,33 @@ private suspend fun buildBatchItemsForZip(
         outDir
     }
     val out = mutableListOf<BatchItem>()
+    // Names assigned in this batch (lowercased): a later entry must not
+    // reuse one, or findFile below would delete the earlier output file.
+    val usedOutNames = mutableSetOf<String>()
     for (entryName in entryNames) {
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
         val entryIsNds = isNdsEntryName(entryFileName)
         val sniffedInfo = if (entryIsNds) sniffNdsEntry(ctx, zipUri, entryName) else null
-        val outName = if (sniffedInfo != null) {
+        var outName = if (sniffedInfo != null) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
             applyTemplate(template, baseName, format)
         }
+        if (outName.lowercase() in usedOutNames) {
+            val stem = outName.substringBeforeLast('.', outName)
+            val ext = outName.substringAfterLast('.', "")
+            var n = 2
+            while (true) {
+                val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+                if (candidate.lowercase() !in usedOutNames) {
+                    outName = candidate
+                    break
+                }
+                n += 1
+            }
+        }
+        usedOutNames.add(outName.lowercase())
         val outFile = targetDir.findFile(outName)?.also { it.delete() }
             .let { targetDir.createFile("application/octet-stream", outName) }
             ?: continue
