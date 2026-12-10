@@ -15,6 +15,7 @@ import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.isThreeDsRomName
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.NCSD_SPACE_HEADROOM_MULTIPLIER
@@ -355,8 +356,7 @@ sealed interface BatchState {
 
 private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false): Double {
     if (isNds) return NDS_SPACE_HEADROOM_MULTIPLIER
-    val lower = name.lowercase()
-    return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
+    return if (name.isThreeDsRomName() && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER
     } else {
         SPACE_HEADROOM_MULTIPLIER

@@ -12,7 +12,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -73,6 +75,8 @@ import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
+import io.github.cia3ds.jni.isSupportedInputName
+import io.github.cia3ds.jni.isThreeDsRomName
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchSource
@@ -523,8 +527,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_zip)
                 return@rememberLauncherForActivityResult
             }
-            if (!lower.endsWith(".cia") && !lower.endsWith(".3ds") &&
-                !lower.endsWith(".nds") && !lower.endsWith(".dsi") && !lower.endsWith(".srl")) {
+            if (!lower.isSupportedInputName()) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_other)
                 return@rememberLauncherForActivityResult
             }
@@ -627,354 +630,334 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Card(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxHeight()
-                .padding(top = 8.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(12.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (inputMode != InputMode.Zip) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    // Narrow windows (phone portrait) stack the controls above the
+    // status and log so they keep their full width; wide windows
+    // keep the side-by-side layout. 600dp is the compact-width
+    // breakpoint: below it the two columns would squeeze each
+    // other, above it they have room.
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val singleColumn = maxWidth < 600.dp
+        val controlsContent: @Composable () -> Unit = {
+            if (inputMode != InputMode.Zip) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Button(
+                        onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "*/*")) },
+                        modifier = Modifier.weight(1f),
                     ) {
-                        Button(
-                            onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "*/*")) },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = if (inputMode == InputMode.SingleFile)
-                                    singleFileName ?: stringResource(R.string.single_pick)
-                                else stringResource(R.string.single_pick),
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (inputMode == InputMode.SingleFile) {
-                            IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.action_clear),
-                                )
-                            }
-                        }
-                    }
-                    Text(
-                        stringResource(R.string.single_pick_help),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    singleFileError?.let { msg ->
                         Text(
-                            msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            text = if (inputMode == InputMode.SingleFile)
+                                singleFileName ?: stringResource(R.string.single_pick)
+                            else stringResource(R.string.single_pick),
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                         )
                     }
-                }
-                if (inputMode != InputMode.SingleFile) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                pickZipFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
-                            },
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = when {
-                                    inputMode != InputMode.Zip -> stringResource(R.string.batch_pick_zip)
-                                    zipScanning -> "${pickedZipName ?: "?"}  (scanning…)"
-                                    else -> "${pickedZipName ?: "?"}  ($zipEntryCount inside)"
-                                },
-                                maxLines = 1,
-                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    if (inputMode == InputMode.SingleFile) {
+                        IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.action_clear),
                             )
                         }
-                        if (inputMode == InputMode.Zip) {
-                            IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.action_clear),
-                                )
-                            }
-                        }
                     }
-                    if (zipScanning) {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 4.dp),
-                        )
-                    }
+                }
+                Text(
+                    stringResource(R.string.single_pick_help),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                singleFileError?.let { msg ->
                     Text(
-                        stringResource(R.string.batch_pick_zip_help),
+                        msg,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.error,
                     )
                 }
-
-                val info = ndsInfo
-                if (inputMode == InputMode.SingleFile) {
-                    if (info != null) {
-                        NdsPreviewCard(info)
-                    } else {
-                        GamePreviewCard(gamePreview, previewLoading)
+            }
+            if (inputMode != InputMode.SingleFile) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            pickZipFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = when {
+                                inputMode != InputMode.Zip -> stringResource(R.string.batch_pick_zip)
+                                zipScanning -> "${pickedZipName ?: "?"}  (scanning…)"
+                                else -> "${pickedZipName ?: "?"}  ($zipEntryCount inside)"
+                            },
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
                     }
-                } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
-                    // A single-entry zip sniffed as an NDS title gets
-                    // the card (banner icon included) instead.
+                    if (inputMode == InputMode.Zip) {
+                        IconButton(onClick = { resetForNewInput(); inputMode = InputMode.None }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = stringResource(R.string.action_clear),
+                            )
+                        }
+                    }
+                }
+                if (zipScanning) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                    )
+                }
+                Text(
+                    stringResource(R.string.batch_pick_zip_help),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            val info = ndsInfo
+            if (inputMode == InputMode.SingleFile) {
+                if (info != null) {
                     NdsPreviewCard(info)
                 } else {
-                    MetadataLine(metadata)
+                    GamePreviewCard(gamePreview, previewLoading)
                 }
+            } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
+                // A single-entry zip sniffed as an NDS title gets
+                // the card (banner icon included) instead.
+                NdsPreviewCard(info)
+            } else {
+                MetadataLine(metadata)
+            }
 
-                if (inputMode != InputMode.None) {
-                    val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
-                    val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
-                    val singleGuessFamily = guessNdsFamily(singleFileName)
-                    // A single-entry zip whose entry sniffed as an NDS
-                    // title (a DSiWare .cia) follows the NDS row even
-                    // though its name looks like a 3DS entry.
-                    val zipSingleNdsInfo = inputMode == InputMode.Zip && !isBatch && ndsInfo != null
-                    val showThreeDsRow = when (inputMode) {
-                        InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
-                        InputMode.Zip -> (zipHas3ds || !zipHasNds) && !zipSingleNdsInfo
-                        InputMode.None -> false
-                    }
-                    val showNdsRow = when (inputMode) {
-                        InputMode.SingleFile -> ndsInfo != null || singleGuessFamily != null
-                        InputMode.Zip -> zipHasNds || zipSingleNdsInfo
-                        InputMode.None -> false
-                    }
-                    val bothRows = showThreeDsRow && showNdsRow
-                    val useNdsForAction = when (inputMode) {
-                        InputMode.SingleFile -> showNdsRow
-                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true || zipSingleNdsInfo
-                        InputMode.None -> false
-                    }
-                    if (!bothRows) {
+            if (inputMode != InputMode.None) {
+                val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
+                val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
+                val singleGuessFamily = guessNdsFamily(singleFileName)
+                // A single-entry zip whose entry sniffed as an NDS
+                // title (a DSiWare .cia) follows the NDS row even
+                // though its name looks like a 3DS entry.
+                val zipSingleNdsInfo = inputMode == InputMode.Zip && !isBatch && ndsInfo != null
+                val showThreeDsRow = when (inputMode) {
+                    InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
+                    InputMode.Zip -> (zipHas3ds || !zipHasNds) && !zipSingleNdsInfo
+                    InputMode.None -> false
+                }
+                val showNdsRow = when (inputMode) {
+                    InputMode.SingleFile -> ndsInfo != null || singleGuessFamily != null
+                    InputMode.Zip -> zipHasNds || zipSingleNdsInfo
+                    InputMode.None -> false
+                }
+                val bothRows = showThreeDsRow && showNdsRow
+                val useNdsForAction = when (inputMode) {
+                    InputMode.SingleFile -> showNdsRow
+                    InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true || zipSingleNdsInfo
+                    InputMode.None -> false
+                }
+                if (!bothRows) {
+                    Text(
+                        stringResource(R.string.format_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+                if (showThreeDsRow) {
+                    if (bothRows) {
                         Text(
-                            stringResource(R.string.format_label),
+                            stringResource(R.string.format_label_3ds),
                             style = MaterialTheme.typography.labelLarge,
                         )
                     }
-                    if (showThreeDsRow) {
-                        if (bothRows) {
-                            Text(
-                                stringResource(R.string.format_label_3ds),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutputFormat.entries.forEach { f ->
-                                FilterChip(
-                                    selected = format == f,
-                                    onClick = { format = f },
-                                    label = { Text(".${f.extension}") },
-                                )
-                            }
-                        }
-                        Text(
-                            text = stringResource(
-                                when (format) {
-                                    OutputFormat.Cia -> R.string.format_desc_cia
-                                    OutputFormat.Cci -> R.string.format_desc_cci
-                                    OutputFormat.ThreeDs -> R.string.format_desc_3ds
-                                }
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    if (showNdsRow) {
-                        if (bothRows) {
-                            Text(
-                                stringResource(R.string.format_label_nds),
-                                style = MaterialTheme.typography.labelLarge,
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            FilterChip(
-                                selected = ndsFormat.extension == "nds",
-                                onClick = { ndsFormat = ndsFormat.withExtension("nds") },
-                                label = { Text(".nds") },
-                            )
-                            FilterChip(
-                                selected = ndsFormat.extension == "dsi",
-                                onClick = { ndsFormat = ndsFormat.withExtension("dsi") },
-                                label = { Text(".dsi") },
-                            )
-                            FilterChip(
-                                selected = ndsFormat.trimmed,
-                                onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
-                                label = { Text(stringResource(R.string.nds_trimmed)) },
-                            )
-                        }
-                        Text(
-                            text = stringResource(
-                                if (ndsFormat.trimmed) {
-                                    R.string.format_desc_nds_trimmed
-                                } else {
-                                    R.string.format_desc_nds_decrypted
-                                },
-                                ndsFormat.extension,
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
-                        Text(
-                            stringResource(R.string.batch_format_fallback_warning),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    if (isBatch && inputMode == InputMode.Zip) {
-                        Text(stringResource(R.string.batch_zip_output_label))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = !zipGrouped,
-                                onClick = { zipGrouped = false },
-                                label = { Text(stringResource(R.string.batch_zip_flat)) },
-                            )
-                            FilterChip(
-                                selected = zipGrouped,
-                                onClick = { zipGrouped = true },
-                                label = { Text(stringResource(R.string.batch_zip_grouped)) },
-                            )
-                        }
-                        Text(
-                            text = if (zipGrouped)
-                                stringResource(R.string.batch_zip_grouped_help)
-                            else stringResource(R.string.batch_zip_flat_help),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    val canStart = !isRunning &&
-                        !resolvingOutputName &&
-                        (batchState?.value !is BatchState.Running) &&
-                        !zipScanning &&
-                        when (inputMode) {
-                            InputMode.SingleFile -> singleFileUri != null
-                            InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
-                            else -> false
-                        }
-                    Button(
-                        enabled = canStart,
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            if (isBatch) {
-                                pickOutputTree.launch(null)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutputFormat.entries.forEach { f ->
+                            FilterChip(
+                                selected = format == f,
+                                onClick = { format = f },
+                                label = { Text(".${f.extension}") },
+                            )
+                        }
+                    }
+                    Text(
+                        text = stringResource(
+                            when (format) {
+                                OutputFormat.Cia -> R.string.format_desc_cia
+                                OutputFormat.Cci -> R.string.format_desc_cci
+                                OutputFormat.ThreeDs -> R.string.format_desc_3ds
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (showNdsRow) {
+                    if (bothRows) {
+                        Text(
+                            stringResource(R.string.format_label_nds),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = ndsFormat.extension == "nds",
+                            onClick = { ndsFormat = ndsFormat.withExtension("nds") },
+                            label = { Text(".nds") },
+                        )
+                        FilterChip(
+                            selected = ndsFormat.extension == "dsi",
+                            onClick = { ndsFormat = ndsFormat.withExtension("dsi") },
+                            label = { Text(".dsi") },
+                        )
+                        FilterChip(
+                            selected = ndsFormat.trimmed,
+                            onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
+                            label = { Text(stringResource(R.string.nds_trimmed)) },
+                        )
+                    }
+                    Text(
+                        text = stringResource(
+                            if (ndsFormat.trimmed) {
+                                R.string.format_desc_nds_trimmed
                             } else {
-                                resolvingOutputName = true
-                                val clickedNdsFormat = ndsFormat
-                                val clickedFormat = format
-                                val clickedUseNds = useNdsForAction
-                                val clickedGeneration = state.inputGeneration
-                                val template = outputTemplateState.value
-                                val baseName = when (inputMode) {
-                                    InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
-                                    InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
-                                    else -> null
-                                } ?: "decrypted"
-                                appScope.launch {
-                                    try {
-                                        val resolvedInfo = state.sniffNdsInfoForNaming(ctx, clickedGeneration)
-                                        if (state.inputGeneration != clickedGeneration) return@launch
-                                        val suggestedName = if (clickedUseNds || resolvedInfo != null) {
-                                            applyTemplate(template, baseName, clickedNdsFormat)
-                                        } else {
-                                            applyTemplate(template, baseName, clickedFormat)
-                                        }
-                                        pickOutputFile.launch(suggestedName)
-                                    } finally {
-                                        if (state.inputGeneration == clickedGeneration) {
-                                            resolvingOutputName = false
-                                        }
+                                R.string.format_desc_nds_decrypted
+                            },
+                            ndsFormat.extension,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
+                    Text(
+                        stringResource(R.string.batch_format_fallback_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (isBatch && inputMode == InputMode.Zip) {
+                    Text(stringResource(R.string.batch_zip_output_label))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = !zipGrouped,
+                            onClick = { zipGrouped = false },
+                            label = { Text(stringResource(R.string.batch_zip_flat)) },
+                        )
+                        FilterChip(
+                            selected = zipGrouped,
+                            onClick = { zipGrouped = true },
+                            label = { Text(stringResource(R.string.batch_zip_grouped)) },
+                        )
+                    }
+                    Text(
+                        text = if (zipGrouped)
+                            stringResource(R.string.batch_zip_grouped_help)
+                        else stringResource(R.string.batch_zip_flat_help),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                val canStart = !isRunning &&
+                    !resolvingOutputName &&
+                    (batchState?.value !is BatchState.Running) &&
+                    !zipScanning &&
+                    when (inputMode) {
+                        InputMode.SingleFile -> singleFileUri != null
+                        InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
+                        else -> false
+                    }
+                Button(
+                    enabled = canStart,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        if (isBatch) {
+                            pickOutputTree.launch(null)
+                        } else {
+                            resolvingOutputName = true
+                            val clickedNdsFormat = ndsFormat
+                            val clickedFormat = format
+                            val clickedUseNds = useNdsForAction
+                            val clickedGeneration = state.inputGeneration
+                            val template = outputTemplateState.value
+                            val baseName = when (inputMode) {
+                                InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
+                                InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
+                                else -> null
+                            } ?: "decrypted"
+                            appScope.launch {
+                                try {
+                                    val resolvedInfo = state.sniffNdsInfoForNaming(ctx, clickedGeneration)
+                                    if (state.inputGeneration != clickedGeneration) return@launch
+                                    val suggestedName = if (clickedUseNds || resolvedInfo != null) {
+                                        applyTemplate(template, baseName, clickedNdsFormat)
+                                    } else {
+                                        applyTemplate(template, baseName, clickedFormat)
+                                    }
+                                    pickOutputFile.launch(suggestedName)
+                                } finally {
+                                    if (state.inputGeneration == clickedGeneration) {
+                                        resolvingOutputName = false
                                     }
                                 }
                             }
-                        },
-                    ) {
-                        Text(
-                            when {
-                                isBatch && zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
-                                isBatch && !zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
-                                isBatch -> stringResource(R.string.batch_decrypt_all)
-                                useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
-                                else -> stringResource(R.string.single_save_as)
-                            }
-                        )
-                    }
-
-                    if (isRunning || batchState?.value is BatchState.Running) {
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                runCatching { Cia3ds.get(ctx).cancel() }
-                                runningJob?.cancel()
-                                service?.cancel()
-                            },
-                        ) { Text(stringResource(R.string.single_cancel)) }
-                    }
-
-                    FormatFallbackWarning(requested = format, metadata = metadata)
-
-                    if (!isBatch && lastResult is DecryptResult.Success && output != null) {
-                        val shareTitle = stringResource(R.string.single_share_decrypted)
-                        OutlinedButton(
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val send = Intent(Intent.ACTION_SEND).apply {
-                                    type = "application/octet-stream"
-                                    putExtra(Intent.EXTRA_STREAM, output)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                ctx.startActivity(Intent.createChooser(send, shareTitle))
-                            },
-                        ) { Text(stringResource(R.string.single_share)) }
-                    }
+                        }
+                    },
+                ) {
+                    Text(
+                        when {
+                            isBatch && zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
+                            isBatch && !zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
+                            isBatch -> stringResource(R.string.batch_decrypt_all)
+                            useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
+                            else -> stringResource(R.string.single_save_as)
+                        }
+                    )
                 }
 
-                Box(modifier = Modifier.fillMaxWidth())
-            }
-        }
+                if (isRunning || batchState?.value is BatchState.Running) {
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            runCatching { Cia3ds.get(ctx).cancel() }
+                            runningJob?.cancel()
+                            service?.cancel()
+                        },
+                    ) { Text(stringResource(R.string.single_cancel)) }
+                }
 
-        Column(
-            modifier = Modifier
-                .weight(1.4f)
-                .fillMaxHeight(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+                FormatFallbackWarning(requested = format, metadata = metadata)
+
+                if (!isBatch && lastResult is DecryptResult.Success && output != null) {
+                    val shareTitle = stringResource(R.string.single_share_decrypted)
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/octet-stream"
+                                putExtra(Intent.EXTRA_STREAM, output)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            ctx.startActivity(Intent.createChooser(send, shareTitle))
+                        },
+                    ) { Text(stringResource(R.string.single_share)) }
+                }
+            }
+
+            Box(modifier = Modifier.fillMaxWidth())
+        }
+        val statusLogContent: @Composable ColumnScope.() -> Unit = {
             if (isBatch) {
                 BatchStateBlock(
                     state = batchState?.value,
@@ -1018,6 +1001,74 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     },
                     onSave = { launchSaveLog() },
                 )
+            }
+        }
+        if (singleColumn) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        controlsContent()
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    statusLogContent()
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Card(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(top = 8.dp),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(12.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        controlsContent()
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    statusLogContent()
+                }
             }
         }
     }
@@ -1100,8 +1151,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     zipScanning = false
                 }
             }
-            lower.endsWith(".cia") || lower.endsWith(".3ds") ||
-                lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl") -> {
+            lower.isSupportedInputName() -> {
                 runCatching {
                     ctx.contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -1438,8 +1488,7 @@ private fun listZipEntries(ctx: Context, uri: Uri): List<String> {
                 var entry = zin.nextEntry
                 while (entry != null) {
                     val n = entry.name.lowercase()
-                    if (!entry.isDirectory && (n.endsWith(".cia") || n.endsWith(".3ds") ||
-                        n.endsWith(".nds") || n.endsWith(".dsi") || n.endsWith(".srl"))) {
+                    if (!entry.isDirectory && n.isSupportedInputName()) {
                         out.add(entry.name)
                     }
                     zin.closeEntry()
@@ -1680,8 +1729,7 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: B
         // copy and the output, so the peak is three copies, not two.
         return if (fromZip) NDS_ZIP_SPACE_HEADROOM_MULTIPLIER else NDS_SPACE_HEADROOM_MULTIPLIER
     }
-    val lower = name.lowercase()
-    return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
+    return if (name.isThreeDsRomName() && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER
     } else {
         SPACE_HEADROOM_MULTIPLIER
@@ -1689,8 +1737,8 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: B
 }
 
 private fun isThreeDsEntryName(name: String): Boolean {
-    val lower = name.substringAfterLast('/').lowercase()
-    return lower.endsWith(".cia") || lower.endsWith(".3ds")
+    return name.isThreeDsRomName() ||
+        name.substringAfterLast('/').lowercase().endsWith(".cia")
 }
 
 private fun isNdsEntryName(name: String): Boolean {

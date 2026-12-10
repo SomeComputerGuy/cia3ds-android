@@ -18,16 +18,16 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia, .3ds, .nds, .dsi, .srl, or .zip.</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 
     <string name="single_title">Decrypt one file</string>
-    <string name="single_pick">Choose a .cia, .3ds, .nds, .dsi or .srl file</string>
+    <string name="single_pick">Choose .cia/.3ds/.cci/.nds/.dsi/.srl</string>
     <string name="action_clear">Clear</string>
     <string name="single_pick_help">Decrypts one file.</string>
     <string name="single_pick_rejected_zip">That is a .zip. Use the "Choose a .zip file" button instead.</string>
-    <string name="single_pick_rejected_other">Pick a .cia, .3ds, .nds, .dsi or .srl file.</string>
+    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
     <string name="preview_reading">Reading game info…</string>
-    <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.nds/.dsi/.srl inside the zip.</string>
+    <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.cci/.nds/.dsi/.srl inside the zip.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
@@ -64,7 +64,7 @@
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
     <string name="batch_idle">No folder selected.</string>
-    <string name="batch_no_files">No .cia, .3ds, .nds, .dsi or .srl files found in this folder.</string>
+    <string name="batch_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this folder.</string>
     <string name="batch_zip_output_label">ZIP output</string>
     <string name="batch_zip_flat">No folder</string>
     <string name="batch_zip_grouped">Grouped</string>
@@ -80,7 +80,7 @@
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
+    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin maintained by ihavamac. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0), see COPYING: the vendored ndstool code is GPL-3.0. cia3ds-android\'s own code remains under the MIT License, see LICENSE.</string>
@@ -99,7 +99,7 @@
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz, libyaml: permissive (MIT-style)\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: community-maintained (ihavamac and contributors)</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
-    <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS.</string>
+    <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS/CCI.</string>
     <string name="error_unsupported">Unsupported file type.</string>
 
     <string name="notif_channel_id">decrypt</string>
