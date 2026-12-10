@@ -14,7 +14,6 @@ struct SniffedMetadata {
     // SRL, not an NCCH, so callers handle it through the NDS path.
     bool is_twl_cia = false;
     std::string content0_sha256;  // lowercase hex of TMD content 0's hash
-    uint64_t content0_size = 0;   // TMD content 0's unencrypted size
 };
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out);

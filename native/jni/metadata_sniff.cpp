@@ -96,9 +96,6 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
             // ESV1ContentMeta: id@0, index@4, type@6, size@8, hash@16.
             uint16_t type = rd_u16_be(cmd0 + 0x06);
             tmd_says_encrypted = (type & 0x1) != 0;
-            uint64_t sz = 0;
-            for (int i = 0; i < 8; ++i) sz = (sz << 8) | cmd0[0x08 + i];
-            out.content0_size = sz;
             char hbuf[65];
             for (int i = 0; i < 32; ++i)
                 snprintf(hbuf + i * 2, 3, "%02x", cmd0[0x10 + i]);
