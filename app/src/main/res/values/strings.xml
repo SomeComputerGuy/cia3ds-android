@@ -8,7 +8,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds). The extension is added automatically.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-enc/nds-trim/nds-enc-trim for NDS, srl-prefixed for DSi). The extension is added automatically.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -18,28 +18,46 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia, .3ds, or .zip.</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia, .3ds, .nds, .dsi, .srl, or .zip.</string>
 
     <string name="single_title">Decrypt one file</string>
-    <string name="single_pick">Choose a .cia or .3ds file</string>
+    <string name="single_pick">Choose a .cia, .3ds, .nds, .dsi or .srl file</string>
     <string name="action_clear">Clear</string>
     <string name="single_pick_help">Decrypts one file.</string>
     <string name="single_pick_rejected_zip">That is a .zip. Use the "Choose a .zip file" button instead.</string>
-    <string name="single_pick_rejected_other">Pick a .cia or .3ds file.</string>
+    <string name="single_pick_rejected_other">Pick a .cia, .3ds, .nds, .dsi or .srl file.</string>
     <string name="preview_reading">Reading game info…</string>
-    <string name="batch_pick_zip_help">Decrypts every .cia/.3ds inside the zip.</string>
+    <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.nds/.dsi/.srl inside the zip.</string>
     <string name="single_save_as">Decrypt and save…</string>
+    <string name="single_encrypt_save_as">Encrypt and save…</string>
+    <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
     <string name="single_idle">Pick a file to begin.</string>
     <string name="single_done">Done. Decrypted file ready.</string>
+    <string name="single_done_encrypted">Done. Encrypted file ready.</string>
+    <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
+    <string name="single_done_encrypted_trimmed">Done. Encrypted and trimmed file ready.</string>
+    <string name="single_share_decrypted">Share decrypted file</string>
+    <string name="single_share_encrypted">Share encrypted file</string>
     <string name="single_cancel">Cancel</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
 
     <string name="format_label">Output format</string>
+    <string name="format_label_3ds">3DS output</string>
+    <string name="format_label_nds">NDS output</string>
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
+    <string name="format_desc_nds_decrypted">.%1$s: secure area decrypted (DSi modcrypt decrypted where present). For emulators and editing.</string>
+    <string name="format_desc_nds_encrypted">.%1$s: secure area encrypted with Nintendo offsets (DSi modcrypt encrypted where present). Retail layout; the RSA signature is not restored.</string>
+    <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
+    <string name="format_desc_nds_encrypted_trimmed">.%1$s: encrypted and cut down to the used size. Retail layout; the RSA signature is not restored.</string>
+    <string name="nds_no_secure_hint">No secure area in this ROM, so encrypted output is not available.</string>
+    <string name="nds_badge_nds">NDS</string>
+    <string name="nds_badge_dsi_enhanced">DSi-enhanced</string>
+    <string name="nds_badge_dsi_only">DSi-only</string>
+    <string name="nds_preview_unknown_title">Unknown title</string>
 
     <string name="batch_title">Batch decrypt a folder</string>
     <string name="batch_pick_folder">Choose source folder</string>
@@ -49,8 +67,10 @@
     <string name="batch_output_picked">Output folder: %1$s</string>
     <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
+    <string name="batch_encrypt_all">Encrypt all</string>
+    <string name="batch_trim_all">Trim all</string>
     <string name="batch_idle">No folder selected.</string>
-    <string name="batch_no_files">No .cia, .3ds or .zip files found in this folder.</string>
+    <string name="batch_no_files">No .cia, .3ds, .nds, .dsi or .srl files found in this folder.</string>
     <string name="batch_zip_output_label">ZIP output</string>
     <string name="batch_zip_flat">No folder</string>
     <string name="batch_zip_grouped">Grouped</string>
@@ -66,7 +86,7 @@
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
-    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia and .3ds files.</string>
+    <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin maintained by ihavamac. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
     <string name="about_license_summary">cia3ds-android is released under the MIT License. You are free to use, copy, modify, merge, publish, distribute, sublicense, and sell copies of the Software, provided the copyright notice and this permission notice appear in all copies. The software is provided \"as is\" with no warranty.</string>

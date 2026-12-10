@@ -13,6 +13,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -64,9 +66,13 @@ import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptMetadata
-import io.github.cia3ds.jni.GamePreview
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
+import io.github.cia3ds.jni.GamePreview
+import io.github.cia3ds.jni.NdsAreaState
+import io.github.cia3ds.jni.NdsFamily
+import io.github.cia3ds.jni.NdsInfo
+import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.prefs.applyTemplate
@@ -76,6 +82,7 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.NCSD_SPACE_HEADROOM_MULTIPLIER
+import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.checkFreeSpace
@@ -84,6 +91,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -103,6 +111,8 @@ class DecryptUiState {
     var zipScanning by mutableStateOf(false)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
+    var ndsFormat by mutableStateOf(NdsOutputFormat.Decrypted)
+    var ndsInfo by mutableStateOf<NdsInfo?>(null)
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
@@ -138,6 +148,7 @@ class DecryptUiState {
         zipEntryNames = emptyList()
         zipScanning = false
         gamePreview = null
+        ndsInfo = null
         previewLoading = false
         resetRuntime()
     }
@@ -181,8 +192,26 @@ class DecryptUiState {
                     pendingTempFile = null
                 }
                 .getOrNull() ?: return@launch
+            val resolvedNdsInfo = ndsInfo ?: engine.ndsInfo(inUri)
+            var usedNdsFormat: NdsOutputFormat? = null
+            if (resolvedNdsInfo != null) {
+                ndsInfo = resolvedNdsInfo
+                val requestedNdsFormat = ndsFormat
+                ndsFormat = requestedNdsFormat.effectiveFor(resolvedNdsInfo)
+                usedNdsFormat = ndsFormat
+                val infoLine = "nds: family=${resolvedNdsInfo.family.token} secure=${resolvedNdsInfo.secure.token} " +
+                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${ndsFormat.token(resolvedNdsInfo.family)}"
+                logLines += infoLine
+                LogStream.append(infoLine)
+                if (ndsFormat != requestedNdsFormat) {
+                    val line = "Saved as ${ndsFormat.token(resolvedNdsInfo.family)} " +
+                        "(cannot save as ${requestedNdsFormat.token(resolvedNdsInfo.family)}: no secure area in this ROM)."
+                    logLines += line
+                    LogStream.append(line)
+                }
+            }
             val inputBytes = inputSizeForUri(ctx, inUri)
-            when (val space = checkFreeSpace(ctx, inputBytes, outUri, spaceHeadroomMultiplier(displayName, format))) {
+            when (val space = checkFreeSpace(ctx, inputBytes, outUri, spaceHeadroomMultiplier(displayName, format, resolvedNdsInfo != null))) {
                 is SpaceCheckResult.Low -> {
                     val err = lowSpaceLogLine(inputBytes, space.needed, space.available)
                     Log.e(TAG, err)
@@ -216,12 +245,22 @@ class DecryptUiState {
                 }
             }
             try {
-                engine.decryptAsFlow(
-                    input = inUri,
-                    output = outUri,
-                    format = format,
-                    originalName = displayName,
-                ).collectLatest { upd ->
+                val updates: Flow<DecryptUpdate> = if (resolvedNdsInfo != null) {
+                    engine.processNdsAsFlow(
+                        input = inUri,
+                        output = outUri,
+                        ops = ndsFormat.opsFor(resolvedNdsInfo),
+                        originalName = displayName,
+                    )
+                } else {
+                    engine.decryptAsFlow(
+                        input = inUri,
+                        output = outUri,
+                        format = format,
+                        originalName = displayName,
+                    )
+                }
+                updates.collectLatest { upd ->
                     when (upd) {
                         is DecryptUpdate.Progress -> {
                             percent = upd.percent
@@ -237,7 +276,14 @@ class DecryptUiState {
                             lastResult = upd.result
                             runningJob = null
                             status = when (val r = upd.result) {
-                                is DecryptResult.Success -> ctx.getString(R.string.single_done)
+                                is DecryptResult.Success -> ctx.getString(
+                                    when (usedNdsFormat) {
+                                        NdsOutputFormat.Encrypted -> R.string.single_done_encrypted
+                                        NdsOutputFormat.DecryptedTrimmed -> R.string.single_done_trimmed
+                                        NdsOutputFormat.EncryptedTrimmed -> R.string.single_done_encrypted_trimmed
+                                        NdsOutputFormat.Decrypted, null -> R.string.single_done
+                                    }
+                                )
                                 is DecryptResult.AlreadyDecrypted -> ctx.getString(R.string.error_already_decrypted)
                                 is DecryptResult.Failure -> ctx.getString(R.string.error_generic, r.message)
                             }
@@ -306,6 +352,12 @@ class DecryptUiState {
                         return@launch
                     }
                     val (extracted, displayName) = pair
+                    val extractedNdsInfo = runCatching {
+                        Cia3ds.get(ctx).ndsInfo(Uri.fromFile(extracted))
+                    }.getOrNull()
+                    if (extractedNdsInfo != null) {
+                        ndsInfo = extractedNdsInfo
+                    }
                     startSingleDecrypt(
                         ctx,
                         appScope,
@@ -332,6 +384,7 @@ class DecryptUiState {
         val zipName = pickedZipName ?: "archive.zip"
         val entryNamesSnapshot = zipEntryNames.toList()
         val capturedFormat = format
+        val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
         appScope.launch {
             val items = withContext(Dispatchers.IO) {
@@ -343,6 +396,7 @@ class DecryptUiState {
                     entryNames = entryNamesSnapshot,
                     outDir = outDir,
                     format = capturedFormat,
+                    ndsFormat = capturedNdsFormat,
                     zipGrouped = capturedGrouped,
                     template = template,
                 )
@@ -350,11 +404,12 @@ class DecryptUiState {
             if (items.isEmpty()) return@launch
             val intent = Intent(ctx, DecryptionService::class.java)
             ctx.startForegroundService(intent)
-            service?.startBatch(items, capturedFormat)
+            service?.startBatch(items, capturedFormat, capturedNdsFormat)
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     val ctx = LocalContext.current
@@ -373,6 +428,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var output by state::output
 
     var format by state::format
+    var ndsFormat by state::ndsFormat
+    var ndsInfo by state::ndsInfo
     var zipGrouped by state::zipGrouped
 
     var isRunning by state::isRunning
@@ -431,7 +488,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_zip)
                 return@rememberLauncherForActivityResult
             }
-            if (!lower.endsWith(".cia") && !lower.endsWith(".3ds")) {
+            if (!lower.endsWith(".cia") && !lower.endsWith(".3ds") &&
+                !lower.endsWith(".nds") && !lower.endsWith(".dsi") && !lower.endsWith(".srl")) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_other)
                 return@rememberLauncherForActivityResult
             }
@@ -490,7 +548,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 pickedZipUri,
                 zipEntryNames.firstOrNull(),
             )
-            val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(singleFileName ?: zipEntryNames.firstOrNull() ?: "input", format))
+            val spaceName = singleFileName ?: zipEntryNames.firstOrNull() ?: "input"
+            val spaceIsNds = ndsInfo != null || guessNdsFamily(spaceName) != null
+            val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(spaceName, format, spaceIsNds))
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
@@ -516,7 +576,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             }
             val zipUri = pickedZipUri ?: return@rememberLauncherForActivityResult
             val totalBytes = batchInputSizeBytes(ctx, zipUri, zipEntryNames)
-            val check = checkFreeSpace(ctx, totalBytes, uri)
+            val batchMultiplier = if (zipEntryNames.any { isNdsEntryName(it) } &&
+                zipEntryNames.none { isThreeDsEntryName(it) }) {
+                NDS_SPACE_HEADROOM_MULTIPLIER
+            } else {
+                SPACE_HEADROOM_MULTIPLIER
+            }
+            val check = checkFreeSpace(ctx, totalBytes, uri, batchMultiplier)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
@@ -553,7 +619,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Button(
-                            onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "*/*")) },
+                            onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "*/*")) },
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
@@ -631,30 +697,130 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
 
                 if (inputMode == InputMode.SingleFile) {
-                    GamePreviewCard(gamePreview, previewLoading)
+                    val info = ndsInfo
+                    if (info != null) {
+                        NdsPreviewCard(info)
+                    } else {
+                        GamePreviewCard(gamePreview, previewLoading)
+                    }
                 } else {
                     MetadataLine(metadata)
                 }
 
                 if (inputMode != InputMode.None) {
-                    Text(
-                        stringResource(R.string.format_label),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutputFormat.entries.forEach { f ->
-                            FilterChip(
-                                selected = format == f,
-                                onClick = { format = f },
-                                label = { Text(".${f.extension}") },
+                    val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
+                    val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
+                    val singleGuessFamily = guessNdsFamily(singleFileName)
+                    val zipGuessFamily = zipEntryNames.firstNotNullOfOrNull { guessNdsFamily(it) }
+                    val showThreeDsRow = when (inputMode) {
+                        InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
+                        InputMode.Zip -> zipHas3ds || !zipHasNds
+                        InputMode.None -> false
+                    }
+                    val showNdsRow = when (inputMode) {
+                        InputMode.SingleFile -> ndsInfo != null || singleGuessFamily != null
+                        InputMode.Zip -> zipHasNds
+                        InputMode.None -> false
+                    }
+                    val bothRows = showThreeDsRow && showNdsRow
+                    val chipFamily = ndsInfo?.family ?: singleGuessFamily ?: zipGuessFamily ?: NdsFamily.Nds
+                    val ndsExt = ndsFormat.extension(chipFamily)
+                    val useNdsForAction = when (inputMode) {
+                        InputMode.SingleFile -> showNdsRow
+                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true
+                        InputMode.None -> false
+                    }
+                    val namingNdsFamily = ndsInfo?.family ?: singleGuessFamily ?: zipGuessFamily
+                    if (!bothRows) {
+                        Text(
+                            stringResource(R.string.format_label),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    if (showThreeDsRow) {
+                        if (bothRows) {
+                            Text(
+                                stringResource(R.string.format_label_3ds),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutputFormat.entries.forEach { f ->
+                                FilterChip(
+                                    selected = format == f,
+                                    onClick = { format = f },
+                                    label = { Text(".${f.extension}") },
+                                )
+                            }
+                        }
+                        Text(
+                            text = stringResource(
+                                when (format) {
+                                    OutputFormat.Cia -> R.string.format_desc_cia
+                                    OutputFormat.Cci -> R.string.format_desc_cci
+                                    OutputFormat.ThreeDs -> R.string.format_desc_3ds
+                                }
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (showNdsRow) {
+                        if (bothRows) {
+                            Text(
+                                stringResource(R.string.format_label_nds),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            NdsOutputFormat.entries.forEach { f ->
+                                FilterChip(
+                                    selected = ndsFormat == f,
+                                    enabled = ndsInfo?.let { f.isEnabledFor(it) } ?: true,
+                                    onClick = { ndsFormat = f },
+                                    label = {
+                                        Text(
+                                            when (f) {
+                                                NdsOutputFormat.Decrypted -> ".$ndsExt"
+                                                NdsOutputFormat.Encrypted -> ".$ndsExt enc"
+                                                NdsOutputFormat.DecryptedTrimmed -> ".$ndsExt trim"
+                                                NdsOutputFormat.EncryptedTrimmed -> ".$ndsExt trim+enc"
+                                            }
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                        Text(
+                            text = stringResource(
+                                when (ndsFormat) {
+                                    NdsOutputFormat.Decrypted -> R.string.format_desc_nds_decrypted
+                                    NdsOutputFormat.Encrypted -> R.string.format_desc_nds_encrypted
+                                    NdsOutputFormat.DecryptedTrimmed -> R.string.format_desc_nds_trimmed
+                                    NdsOutputFormat.EncryptedTrimmed -> R.string.format_desc_nds_encrypted_trimmed
+                                },
+                                ndsExt,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (ndsInfo?.secure == NdsAreaState.None) {
+                            Text(
+                                stringResource(R.string.nds_no_secure_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary,
                             )
                         }
                     }
 
-                    if (isBatch && format != OutputFormat.Cia) {
+                    if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
                         Text(
                             stringResource(R.string.batch_format_fallback_warning),
                             style = MaterialTheme.typography.bodySmall,
@@ -706,14 +872,28 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                     else -> null
                                 } ?: "decrypted"
                                 pickOutputFile.launch(
-                                    applyTemplate(outputTemplateState.value, baseName, format)
+                                    if (useNdsForAction) {
+                                        val effectiveNdsFormat = ndsInfo?.let { ndsFormat.effectiveFor(it) } ?: ndsFormat
+                                        applyTemplate(outputTemplateState.value, baseName, effectiveNdsFormat, namingNdsFamily)
+                                    } else {
+                                        applyTemplate(outputTemplateState.value, baseName, format)
+                                    }
                                 )
                             }
                         },
                     ) {
                         Text(
-                            if (isBatch) stringResource(R.string.batch_decrypt_all)
-                            else stringResource(R.string.single_save_as)
+                            when {
+                                isBatch && !zipHas3ds && zipHasNds -> when {
+                                    ndsFormat.encrypted -> stringResource(R.string.batch_encrypt_all)
+                                    ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
+                                    else -> stringResource(R.string.batch_decrypt_all)
+                                }
+                                isBatch -> stringResource(R.string.batch_decrypt_all)
+                                useNdsForAction && ndsFormat.encrypted -> stringResource(R.string.single_encrypt_save_as)
+                                useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
+                                else -> stringResource(R.string.single_save_as)
+                            }
                         )
                     }
 
@@ -731,6 +911,14 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     FormatFallbackWarning(requested = format, metadata = metadata)
 
                     if (!isBatch && lastResult is DecryptResult.Success && output != null) {
+                        val effectiveShareFormat = ndsInfo?.let { ndsFormat.effectiveFor(it) } ?: ndsFormat
+                        val shareTitle = stringResource(
+                            if (useNdsForAction && effectiveShareFormat.encrypted) {
+                                R.string.single_share_encrypted
+                            } else {
+                                R.string.single_share_decrypted
+                            }
+                        )
                         OutlinedButton(
                             modifier = Modifier.fillMaxWidth(),
                             onClick = {
@@ -739,7 +927,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                     putExtra(Intent.EXTRA_STREAM, output)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                ctx.startActivity(Intent.createChooser(send, "Share decrypted file"))
+                                ctx.startActivity(Intent.createChooser(send, shareTitle))
                             },
                         ) { Text(stringResource(R.string.single_share)) }
                     }
@@ -827,13 +1015,20 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         val uri = singleFileUri
         if (uri == null || inputMode != InputMode.SingleFile) {
             gamePreview = null
+            ndsInfo = null
             previewLoading = false
             return@LaunchedEffect
         }
-        if (gamePreview != null) return@LaunchedEffect
         gamePreview = null
+        ndsInfo = null
         previewLoading = true
-        gamePreview = runCatching { Cia3ds.get(ctx).preview(uri) }.getOrNull()
+        val info = runCatching { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+        if (info != null) {
+            ndsInfo = info
+            ndsFormat = ndsFormat.effectiveFor(info)
+        } else {
+            gamePreview = runCatching { Cia3ds.get(ctx).preview(uri) }.getOrNull()
+        }
         previewLoading = false
     }
 
@@ -860,7 +1055,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     zipScanning = false
                 }
             }
-            lower.endsWith(".cia") || lower.endsWith(".3ds") -> {
+            lower.endsWith(".cia") || lower.endsWith(".3ds") ||
+                lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl") -> {
                 runCatching {
                     ctx.contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -883,6 +1079,16 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 @Composable
 private fun MetadataLine(metadata: DecryptMetadata) {
     val parts = buildList {
+        metadata.ndsFamily?.let { family ->
+            add(
+                when (family) {
+                    "dsi-enhanced" -> stringResource(R.string.nds_badge_dsi_enhanced)
+                    "dsi-only" -> stringResource(R.string.nds_badge_dsi_only)
+                    "nds" -> stringResource(R.string.nds_badge_nds)
+                    else -> family
+                }
+            )
+        }
         metadata.kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
         metadata.version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
         metadata.titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -952,6 +1158,59 @@ private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NdsPreviewCard(info: NdsInfo) {
+    val sub = buildList {
+        info.gamecode.takeIf { it.isNotBlank() }?.let { add(it) }
+        info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
+    }.joinToString("  ·  ")
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+        ) {
+            val title = info.bannerTitle.takeIf { it.isNotBlank() }
+                ?: info.title.takeIf { it.isNotBlank() }
+                ?: info.gamecode.takeIf { it.isNotBlank() }
+                ?: stringResource(R.string.nds_preview_unknown_title)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (sub.isNotEmpty()) {
+                Text(
+                    text = sub,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            val badge = when (info.family) {
+                NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
+                NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
+                NdsFamily.Nds -> null
+            }
+            if (badge != null) {
+                Text(
+                    text = badge,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1084,8 +1343,16 @@ private fun parseMetadata(log: List<String>): DecryptMetadata {
     return meta
 }
 
+@Composable
 private fun formatSubtitle(meta: DecryptMetadata): String {
+    val familyLabel = when (meta.ndsFamily) {
+        "dsi-enhanced" -> stringResource(R.string.nds_badge_dsi_enhanced)
+        "dsi-only" -> stringResource(R.string.nds_badge_dsi_only)
+        "nds" -> stringResource(R.string.nds_badge_nds)
+        else -> meta.ndsFamily
+    }
     val parts = buildList {
+        familyLabel?.let { add(it) }
         meta.kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
         meta.version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
         meta.titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
@@ -1101,7 +1368,8 @@ private fun listZipEntries(ctx: Context, uri: Uri): List<String> {
                 var entry = zin.nextEntry
                 while (entry != null) {
                     val n = entry.name.lowercase()
-                    if (!entry.isDirectory && (n.endsWith(".cia") || n.endsWith(".3ds"))) {
+                    if (!entry.isDirectory && (n.endsWith(".cia") || n.endsWith(".3ds") ||
+                        n.endsWith(".nds") || n.endsWith(".dsi") || n.endsWith(".srl"))) {
                         out.add(entry.name)
                     }
                     zin.closeEntry()
@@ -1143,13 +1411,23 @@ private fun extractZipEntryToTemp(
     }
 }
 
-private fun buildBatchItemsForZip(
+private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String): NdsInfo? {
+    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)?.first ?: return null
+    return try {
+        runCatching { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
+    } finally {
+        runCatching { tmp.delete() }
+    }
+}
+
+private suspend fun buildBatchItemsForZip(
     ctx: Context,
     zipUri: Uri,
     zipName: String,
     entryNames: List<String>,
     outDir: DocumentFile,
     format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
     zipGrouped: Boolean,
     template: String,
 ): List<BatchItem> {
@@ -1165,7 +1443,13 @@ private fun buildBatchItemsForZip(
     for (entryName in entryNames) {
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
-        val outName = applyTemplate(template, baseName, format)
+        val entryIsNds = isNdsEntryName(entryFileName)
+        val sniffedInfo = if (entryIsNds) sniffNdsEntry(ctx, zipUri, entryName) else null
+        val outName = if (sniffedInfo != null) {
+            applyTemplate(template, baseName, ndsFormat.effectiveFor(sniffedInfo), sniffedInfo.family)
+        } else {
+            applyTemplate(template, baseName, format)
+        }
         val outFile = targetDir.findFile(outName)?.also { it.delete() }
             .let { targetDir.createFile("application/octet-stream", outName) }
             ?: continue
@@ -1175,6 +1459,7 @@ private fun buildBatchItemsForZip(
                 output = outFile.uri,
                 displayName = "$zipName / $entryFileName",
                 inputSizeBytes = zipEntrySize(ctx, zipUri, entryName),
+                ndsFormat = if (sniffedInfo != null) ndsFormat else null,
             )
         )
     }
@@ -1257,7 +1542,8 @@ private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
     else -> DocumentFile.fromSingleUri(ctx, uri)?.length()?.takeIf { it > 0 } ?: 0L
 }
 
-private fun spaceHeadroomMultiplier(name: String, format: OutputFormat): Double {
+private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false): Double {
+    if (isNds) return NDS_SPACE_HEADROOM_MULTIPLIER
     val lower = name.lowercase()
     return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER
@@ -1266,6 +1552,24 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat): Double 
     }
 }
 
+private fun isThreeDsEntryName(name: String): Boolean {
+    val lower = name.substringAfterLast('/').lowercase()
+    return lower.endsWith(".cia") || lower.endsWith(".3ds")
+}
+
+private fun isNdsEntryName(name: String): Boolean {
+    val lower = name.substringAfterLast('/').lowercase()
+    return lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl")
+}
+
+private fun guessNdsFamily(name: String?): NdsFamily? {
+    val lower = name?.substringAfterLast('/')?.lowercase() ?: return null
+    return when {
+        lower.endsWith(".nds") -> NdsFamily.Nds
+        lower.endsWith(".dsi") || lower.endsWith(".srl") -> NdsFamily.DsiEnhanced
+        else -> null
+    }
+}
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
