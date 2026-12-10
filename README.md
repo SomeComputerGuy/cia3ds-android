@@ -36,8 +36,8 @@ are emulator/editing images, not for signature-checking hardware paths.
 
 Stable and feature-complete. The full pipeline (ctrtool extract, NCCH-flags
 patch, makerom rebuild) works for `.cia` and `.3ds` input across game, DLC,
-update, system, and DSiWare titles, and `.nds`/`.dsi`/`.srl` input is handled
-alongside it. New features land occasionally; see the
+update, and system titles. DSiWare `.cia` files and `.nds`/`.dsi`/`.srl` input
+go through the DS/DSi path and come out as decrypted `.nds` or `.dsi`. New features land occasionally; see the
 [releases](https://github.com/SomeComputerGuy/cia3dsnds-android/releases) for what's
 changed.
 
