@@ -47,6 +47,11 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 # unchanged, which is sufficient for makerom's only use of iconv (filename conversion).
 add_compile_definitions(CIA3DS_BUILD=1)
 add_compile_definitions(CIA3DS_HW_AES=1)
+# 64-bit off_t on armeabi-v7a too: without this bionic's off_t is 32-bit and
+# every explicit file offset past 2 GiB truncates (lseek/pread/fseeko in our
+# code and in the vendored ctrtool/makerom). Inert on 64-bit ABIs, and the
+# *64 symbols it selects were introduced in API 24, our minSdk.
+add_compile_definitions(_FILE_OFFSET_BITS=64)
 
 add_library(cia3ds_hw_aes_static STATIC ${CMAKE_CURRENT_SOURCE_DIR}/aes_armv8.c)
 target_include_directories(cia3ds_hw_aes_static PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
