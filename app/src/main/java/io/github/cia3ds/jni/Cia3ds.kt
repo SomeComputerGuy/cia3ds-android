@@ -46,6 +46,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeNdsIcon(inFd: Int): IntArray?
 
+    private external fun nativeIsTwlCia(prefix: ByteArray): Int
+
     private external fun nativeProcessNds(
         inFd: Int,
         outFd: Int,
@@ -132,6 +134,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
         decrypt(input, output, format, originalName, progressEmit, logEmit)
     }
+
+    // TWL test on a CIA's leading bytes: 1 = DSiWare (TWL) CIA,
+    // 0 = CIA but not TWL, -1 = too short / not a CIA.
+    fun isTwlCia(prefix: ByteArray): Int = nativeIsTwlCia(prefix)
 
     suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
         runCatching {

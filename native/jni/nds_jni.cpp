@@ -301,6 +301,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
 }
 
 extern "C" JNIEXPORT jint JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
+    /* TWL test on a CIA prefix (see sniff_cia_twl_prefix): lets the UI
+     * tell a DSiWare entry from a plain 3DS one without extracting the
+     * whole entry first. */
+    if (!jPrefix) return -1;
+    jsize len = env->GetArrayLength(jPrefix);
+    if (len <= 0) return -1;
+    jbyte *bytes = env->GetByteArrayElements(jPrefix, nullptr);
+    if (!bytes) return -1;
+    int rc = sniff_cia_twl_prefix((const uint8_t *)bytes, (size_t)len);
+    env->ReleaseByteArrayElements(jPrefix, bytes, JNI_ABORT);
+    return rc;
+}
+
+extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,

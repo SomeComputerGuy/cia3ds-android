@@ -94,6 +94,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.zip.ZipInputStream
@@ -1480,7 +1481,49 @@ private fun extractZipEntryToTemp(
     }
 }
 
+private fun readZipEntryPrefix(
+    ctx: Context,
+    zipUri: Uri,
+    entryName: String,
+    maxBytes: Int,
+): ByteArray? {
+    return runCatching {
+        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
+            ZipInputStream(input).use { zin ->
+                var entry = zin.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name == entryName) {
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var remaining = maxBytes
+                        while (remaining > 0) {
+                            val read = zin.read(buf, 0, minOf(buf.size, remaining))
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            remaining -= read
+                        }
+                        zin.closeEntry()
+                        return@runCatching out.toByteArray()
+                    }
+                    zin.closeEntry()
+                    entry = zin.nextEntry
+                }
+            }
+        }
+        null
+    }.getOrNull()
+}
+
 private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String): NdsInfo? {
+    // A .cia entry's DSiWare-ness is decided by its leading bytes alone
+    // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
+    // temp copy just to be sniffed. Only a TWL entry — or one the prefix
+    // does not settle — is extracted in full below.
+    if (entryName.substringAfterLast('/').lowercase().endsWith(".cia")) {
+        val prefix = readZipEntryPrefix(ctx, zipUri, entryName, CIA_PREFIX_BYTES)
+        val twl = prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+        if (twl == 0) return null
+    }
     val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)?.first ?: return null
     return try {
         runCatching { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
@@ -1668,4 +1711,8 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_LOG_LINES = 50000
+// Leading bytes of a .cia entry read for the DSiWare test: the CIA
+// header, cert chain and ticket plus the TMD title id fit well inside
+// this; a prefix that does not settle it falls back to the full sniff.
+private const val CIA_PREFIX_BYTES = 64 * 1024
 private const val TAG = "cia3ds-ui"
