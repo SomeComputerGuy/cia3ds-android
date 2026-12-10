@@ -4,6 +4,15 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+// Package the repo-root GPL text as an asset so the About screen can show
+// the full GPL-3.0 next to the MIT text. Releases ship only the APK, so a
+// "see COPYING" pointer in the app would reach nobody.
+val gplLicenseAssetsDir = layout.buildDirectory.dir("generated/assets/gplLicense").get()
+val copyGplLicense by tasks.registering(Copy::class) {
+    from(rootProject.file("COPYING"))
+    into(gplLicenseAssetsDir)
+}
+
 android {
     namespace = "io.github.cia3ds"
     compileSdk = 36
@@ -89,6 +98,12 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(gplLicenseAssetsDir)
+        }
+    }
+
     packaging {
         resources.excludes += setOf(
             "/META-INF/{AL2.0,LGPL2.1}",
@@ -96,6 +111,10 @@ android {
         )
         // libcia3ds.so contains the entire native engine; do not strip more than default.
     }
+}
+
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+    dependsOn(copyGplLicense)
 }
 
 dependencies {

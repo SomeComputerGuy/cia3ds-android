@@ -35,6 +35,15 @@ fun AboutScreen() {
     val ctx = LocalContext.current
     val engineVersion = remember { runCatching { Cia3ds.get(ctx).version() }.getOrDefault("?") }
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
+    val gplText = remember(fullLicenseShown) {
+        if (!fullLicenseShown) {
+            ""
+        } else {
+            runCatching {
+                String(ctx.assets.open("COPYING").use { it.readBytes() }, Charsets.UTF_8)
+            }.getOrDefault("")
+        }
+    }
     val scroll = rememberScrollState()
     val themePref = LocalThemePref.current
 
@@ -147,6 +156,13 @@ fun AboutScreen() {
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                     )
+                    if (gplText.isNotEmpty()) {
+                        Text(
+                            gplText.trim(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
             }
         }
