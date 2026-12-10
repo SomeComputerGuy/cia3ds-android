@@ -199,14 +199,14 @@ class DecryptUiState {
             if (resolvedNdsInfo != null) {
                 ndsInfo = resolvedNdsInfo
                 val requestedNdsFormat = ndsFormat
-                ndsFormat = requestedNdsFormat.effectiveFor(resolvedNdsInfo)
-                usedNdsFormat = ndsFormat
+                val effectiveNdsFormat = requestedNdsFormat.effectiveFor(resolvedNdsInfo)
+                usedNdsFormat = effectiveNdsFormat
                 val infoLine = "nds: family=${resolvedNdsInfo.family.token} secure=${resolvedNdsInfo.secure.token} " +
-                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${ndsFormat.token(resolvedNdsInfo.family)}"
+                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${effectiveNdsFormat.token(resolvedNdsInfo.family)}"
                 logLines += infoLine
                 LogStream.append(infoLine)
-                if (ndsFormat != requestedNdsFormat) {
-                    val line = "Saved as ${ndsFormat.token(resolvedNdsInfo.family)} " +
+                if (effectiveNdsFormat != requestedNdsFormat) {
+                    val line = "Saved as ${effectiveNdsFormat.token(resolvedNdsInfo.family)} " +
                         "(cannot save as ${requestedNdsFormat.token(resolvedNdsInfo.family)}: no secure area in this ROM)."
                     logLines += line
                     LogStream.append(line)
@@ -251,7 +251,7 @@ class DecryptUiState {
                     engine.processNdsAsFlow(
                         input = inUri,
                         output = outUri,
-                        ops = ndsFormat.opsFor(resolvedNdsInfo),
+                        ops = (usedNdsFormat ?: ndsFormat).opsFor(resolvedNdsInfo),
                         originalName = displayName,
                     )
                 } else {
@@ -849,6 +849,20 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                 color = MaterialTheme.colorScheme.tertiary,
                             )
                         }
+                        ndsInfo?.let { info ->
+                            val effectiveNdsFormat = ndsFormat.effectiveFor(info)
+                            if (effectiveNdsFormat != ndsFormat) {
+                                Text(
+                                    stringResource(
+                                        R.string.nds_no_secure_fallback,
+                                        effectiveNdsFormat.token(info.family),
+                                        ndsFormat.token(info.family),
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                )
+                            }
+                        }
                     }
 
                     if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
@@ -1076,7 +1090,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         val info = runCatching { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
         if (info != null) {
             ndsInfo = info
-            ndsFormat = ndsFormat.effectiveFor(info)
         } else {
             gamePreview = runCatching { Cia3ds.get(ctx).preview(uri) }.getOrNull()
         }

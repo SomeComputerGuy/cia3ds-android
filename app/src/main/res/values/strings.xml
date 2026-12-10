@@ -55,6 +55,7 @@
     <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
     <string name="format_desc_nds_encrypted_trimmed">.%1$s: encrypted and cut down to the used size. Retail layout; the RSA signature is not restored.</string>
     <string name="nds_no_secure_hint">No secure area in this ROM, so encrypted output is not available.</string>
+    <string name="nds_no_secure_fallback">Saved as %1$s (cannot save as %2$s: no secure area in this ROM).</string>
     <string name="nds_badge_nds">NDS</string>
     <string name="nds_badge_dsi_enhanced">DSi-enhanced</string>
     <string name="nds_badge_dsi_only">DSi-only</string>
