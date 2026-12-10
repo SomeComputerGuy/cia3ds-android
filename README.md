@@ -112,6 +112,20 @@ Shows up on the Android TV home screen and works with a D-pad. The file
 pickers are the standard Android ones, so a connected mouse or gamepad makes
 them easier to navigate with a TV remote.
 
+## Legal
+
+This project is not affiliated with, endorsed by, or sponsored by Nintendo.
+Nintendo 3DS, Nintendo DS, Nintendo DSi and related names are trademarks of
+Nintendo, used here only to describe the file formats the app reads.
+
+CIA/NDS Decryptor is meant for decrypting dumps you made yourself from games
+and consoles you own, so you can play your own backups in an emulator or keep
+a personal archive. The app and this repository do not include, download, or
+link to any games, BIOS, or firmware. Only use it with files you have the
+right to use.
+
+Requests for games, ROMs, or download links will be closed without a reply.
+
 ## License
 
 The combined app is distributed under GPL-3.0, see [COPYING](COPYING): the
