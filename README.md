@@ -50,7 +50,7 @@ Requirements:
 - JDK 17
 
 ```sh
-git clone --recurse-submodules https://github.com/Hinoaaaaaf212/cia3ds-android.git
+git clone --recurse-submodules -b release https://github.com/SomeComputerGuy/cia3ds-android.git
 cd cia3ds-android
 ./gradlew :app:assembleDebug
 ```
