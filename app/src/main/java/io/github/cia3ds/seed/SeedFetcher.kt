@@ -66,7 +66,7 @@ class SeedFetcher(private val appCtx: Context) {
                         connectTimeout = 5_000
                         readTimeout = 5_000
                         instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "cia3ds-android")
+                        setRequestProperty("User-Agent", "cia3dsnds-android")
                         requestMethod = "GET"
                         if (this is HttpsURLConnection) {
                             cdnSocketFactory()?.let { sslSocketFactory = it }

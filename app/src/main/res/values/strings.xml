@@ -94,7 +94,7 @@
     <string name="about_appearance_light">Light</string>
     <string name="about_appearance_dark">Dark</string>
     <string name="about_contributors_title">Contributors</string>
-    <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212)</string>
+    <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz, libyaml: permissive (MIT-style)\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: community-maintained (ihavamac and contributors)</string>
 
