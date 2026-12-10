@@ -103,6 +103,15 @@ class DecryptionService : Service() {
                         }
                     }
                     val ndsInfo = engine.ndsInfo(inputUri)
+                    val progressEmit: (Int, String) -> Unit = { pct, _ ->
+                        currentPercent = pct
+                        publish()
+                    }
+                    val logEmit: (String) -> Unit = { line ->
+                        currentLog += line
+                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
+                        publish()
+                    }
                     suspend fun runEngine(): DecryptResult {
                         val info = ndsInfo
                         return if (info != null) {
@@ -112,15 +121,8 @@ class DecryptionService : Service() {
                                 output = item.output,
                                 ops = requestedNdsFormat.opsFor(info),
                                 originalName = item.displayName,
-                                progressEmit = { pct, _ ->
-                                    currentPercent = pct
-                                    publish()
-                                },
-                                logEmit = { line ->
-                                    currentLog += line
-                                    if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                    publish()
-                                },
+                                progressEmit = progressEmit,
+                                logEmit = logEmit,
                             )
                         } else {
                             engine.decrypt(
@@ -128,15 +130,8 @@ class DecryptionService : Service() {
                                 output = item.output,
                                 format = format,
                                 originalName = item.displayName,
-                                progressEmit = { pct, _ ->
-                                    currentPercent = pct
-                                    publish()
-                                },
-                                logEmit = { line ->
-                                    currentLog += line
-                                    if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                    publish()
-                                },
+                                progressEmit = progressEmit,
+                                logEmit = logEmit,
                             )
                         }
                     }

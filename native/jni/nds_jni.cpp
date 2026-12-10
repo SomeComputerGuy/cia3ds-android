@@ -293,9 +293,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     auto core_progress = [&](int pct) {
         progress.post(40 + pct * 45 / 100, "Processing");
     };
-    NdsOutcome outcome;
     int rc = nds_process_staged(staged.c_str(), (int)ops,
-                                core_log, core_progress, cancelled, &outcome);
+                                core_log, core_progress, cancelled, nullptr);
     if (rc == 13) {
         sink.emit("Cancelled by user.");
         return 13;
@@ -305,9 +304,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     }
 
     sink.emitf("META: family=%s", info.family.c_str());
-    sink.emitf("META: secure=%s", outcome.secure.c_str());
-    sink.emitf("META: modcrypt=%s", outcome.modcrypt.c_str());
-    sink.emitf("META: trimmed=%d", outcome.trimmed ? 1 : 0);
 
     progress.post(85, "Saving output");
     auto saving_progress = [&](int pct) {

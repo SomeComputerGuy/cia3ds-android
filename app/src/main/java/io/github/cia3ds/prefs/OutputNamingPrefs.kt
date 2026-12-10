@@ -30,7 +30,7 @@ fun applyTemplate(template: String, name: String, format: OutputFormat): String 
 fun applyTemplate(template: String, name: String, format: NdsOutputFormat): String =
     applyTemplate(template, name, format.token(), format.extension)
 
-fun applyTemplate(template: String, name: String, token: String, extension: String): String {
+private fun applyTemplate(template: String, name: String, token: String, extension: String): String {
     val raw = template.takeIf { it.isNotBlank() } ?: DEFAULT_OUTPUT_TEMPLATE
     var body = raw
         .replace("{name}", name)

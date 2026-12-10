@@ -369,7 +369,7 @@ data class DecryptMetadata(
     val kind: TitleKind? = null,
     val version: String? = null,
     val actualFormat: ActualFormat? = null,
-    val ndsFamily: String? = null,
+    val ndsFamily: NdsFamily? = null,
 ) {
     fun mergedWith(line: String): DecryptMetadata {
         val m = META_RE.matchEntire(line.trim()) ?: return this
@@ -380,7 +380,7 @@ data class DecryptMetadata(
             "kind" -> copy(kind = TitleKind.fromNative(value))
             "version" -> copy(version = value.takeIf { it.isNotEmpty() })
             "format_actual" -> copy(actualFormat = ActualFormat.fromNative(value))
-            "family" -> copy(ndsFamily = value.takeIf { it.isNotEmpty() })
+            "family" -> copy(ndsFamily = NdsFamily.fromNative(value))
             else -> this
         }
     }
@@ -479,8 +479,8 @@ enum class NdsAreaState(val token: String) {
         fun fromNative(s: String): NdsAreaState = when (s) {
             "encrypted" -> Encrypted
             // DSi digests match neither form: areas toggle either way.
-            // Behaves like encrypted so the decrypt op is still set.
-            "unknown" -> Encrypted
+            // opsFor treats Unknown like Encrypted (not None/Decrypted).
+            "unknown" -> Unknown
             "decrypted" -> Decrypted
             "none" -> None
             else -> Unknown

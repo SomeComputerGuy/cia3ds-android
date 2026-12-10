@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.IBinder
 import android.util.Log
@@ -640,7 +641,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(spaceName, format, spaceIsNds, inputMode == InputMode.Zip))
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning(check.available, check.needed)
             } else {
                 startSingleAfterOutputPicked(uri)
             }
@@ -671,7 +672,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             val check = checkFreeSpace(ctx, totalBytes, uri, batchMultiplier)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning(check.available, check.needed)
             } else {
                 startBatchAfterTreePicked(uri)
             }
@@ -1070,6 +1071,22 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 )
             }
         }
+        val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
+            Card(
+                modifier = modifier,
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(12.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    controlsContent()
+                }
+            }
+        }
         if (singleColumn) {
             Column(
                 modifier = Modifier
@@ -1078,22 +1095,11 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Card(
-                    modifier = Modifier
+                controlsCard(
+                    Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(12.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        controlsContent()
-                    }
-                }
+                )
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1111,23 +1117,12 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Card(
-                    modifier = Modifier
+                controlsCard(
+                    Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .padding(top = 8.dp),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(12.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        controlsContent()
-                    }
-                }
+                )
                 Column(
                     modifier = Modifier
                         .weight(1.4f)
@@ -1246,37 +1241,25 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
 @Composable
 private fun MetadataLine(metadata: DecryptMetadata) {
-    val parts = buildList {
-        metadata.ndsFamily?.let { family ->
-            add(
-                when (family) {
-                    "dsi-enhanced" -> stringResource(R.string.nds_badge_dsi_enhanced)
-                    "dsi-only" -> stringResource(R.string.nds_badge_dsi_only)
-                    "nds" -> stringResource(R.string.nds_badge_nds)
-                    else -> family
-                }
-            )
-        }
-        metadata.kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
-        metadata.version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
-        metadata.titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
-    }
-    if (parts.isEmpty()) return
+    val subtitle = metadata.subtitleText()
+    if (subtitle.isEmpty()) return
     Text(
-        text = parts.joinToString("  ·  "),
+        text = subtitle,
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
 
 @Composable
-private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
-    if (preview == null && !loading) return
-    val sub = buildList {
-        preview?.kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
-        preview?.version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
-        preview?.titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
-    }.joinToString("  ·  ")
+private fun PreviewCard(
+    title: String,
+    subtitle: String,
+    icon: Bitmap?,
+    badge: String? = null,
+    loading: Boolean = false,
+    reserveIconSlot: Boolean = true,
+    iconFilterQuality: FilterQuality? = null,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -1287,93 +1270,43 @@ private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
             modifier = Modifier.padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(8.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                val icon = preview?.icon
-                if (icon != null) {
-                    Image(
-                        bitmap = icon.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else if (loading) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column {
-                val title = preview?.name
-                    ?: preview?.titleId?.takeIf { it.isNotBlank() }
-                    ?: stringResource(R.string.preview_reading)
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (sub.isNotEmpty()) {
-                    Text(
-                        text = sub,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun NdsPreviewCard(info: NdsInfo) {
-    val sub = buildList {
-        info.gamecode.takeIf { it.isNotBlank() }?.let { add(it) }
-        info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
-    }.joinToString("  ·  ")
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Same 48dp slot as the 3DS card's icon; absent when the
-            // ROM has no banner icon, and then the card is text-only
-            // as before. FilterQuality.None keeps the 32x32 pixels
-            // sharp (nearest-neighbour) at 48dp.
-            val icon = info.icon
-            if (icon != null) {
+            // The 3DS card always reserves the 48dp slot (spinner
+            // while reading, empty when there is no icon); the NDS
+            // card is text-only without a banner icon.
+            if (icon != null || reserveIconSlot) {
                 Box(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Image(
-                        bitmap = icon.asImageBitmap(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        filterQuality = FilterQuality.None,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    if (icon != null) {
+                        // Null keeps the default filtering (the 3DS
+                        // card); the NDS card passes None for sharp
+                        // 32x32 banner pixels.
+                        if (iconFilterQuality != null) {
+                            Image(
+                                bitmap = icon.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                filterQuality = iconFilterQuality,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Image(
+                                bitmap = icon.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    } else if (loading) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    }
                 }
                 Spacer(Modifier.width(12.dp))
             }
             Column {
-                val title = info.bannerTitle.takeIf { it.isNotBlank() }
-                    ?: info.title.takeIf { it.isNotBlank() }
-                    ?: info.gamecode.takeIf { it.isNotBlank() }
-                    ?: stringResource(R.string.nds_preview_unknown_title)
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
@@ -1381,19 +1314,14 @@ private fun NdsPreviewCard(info: NdsInfo) {
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (sub.isNotEmpty()) {
+                if (subtitle.isNotEmpty()) {
                     Text(
-                        text = sub,
+                        text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                }
-                val badge = when (info.family) {
-                    NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
-                    NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
-                    NdsFamily.Nds -> null
                 }
                 if (badge != null) {
                     Text(
@@ -1407,6 +1335,40 @@ private fun NdsPreviewCard(info: NdsInfo) {
             }
         }
     }
+}
+
+@Composable
+private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
+    if (preview == null && !loading) return
+    PreviewCard(
+        title = preview?.name
+            ?: preview?.titleId?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.preview_reading),
+        subtitle = titleSubtitleParts(preview?.kind, preview?.version, preview?.titleId)
+            .joinToString("  ·  "),
+        icon = preview?.icon,
+        loading = loading,
+    )
+}
+
+@Composable
+private fun NdsPreviewCard(info: NdsInfo) {
+    // FilterQuality.None keeps the 32x32 banner pixels sharp
+    // (nearest-neighbour) at 48dp.
+    PreviewCard(
+        title = info.bannerTitle.takeIf { it.isNotBlank() }
+            ?: info.title.takeIf { it.isNotBlank() }
+            ?: info.gamecode.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.nds_preview_unknown_title),
+        subtitle = buildList {
+            info.gamecode.takeIf { it.isNotBlank() }?.let { add(it) }
+            info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
+        }.joinToString("  ·  "),
+        icon = info.icon,
+        badge = ndsFamilyBadge(info.family),
+        reserveIconSlot = false,
+        iconFilterQuality = FilterQuality.None,
+    )
 }
 
 @Composable
@@ -1441,7 +1403,7 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
             )
             val runningMeta = parseMetadata(state.currentLog)
-            val runningSubtitle = formatSubtitle(runningMeta)
+            val runningSubtitle = runningMeta.subtitleText()
             if (runningSubtitle.isNotEmpty()) {
                 Text(
                     runningSubtitle,
@@ -1483,7 +1445,7 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 val meta = parseMetadata(r.log)
-                val subtitle = formatSubtitle(meta)
+                val subtitle = meta.subtitleText()
                 if (subtitle.isNotEmpty()) {
                     Text(
                         "    $subtitle",
@@ -1536,22 +1498,31 @@ private fun parseMetadata(log: List<String>): DecryptMetadata {
     return meta
 }
 
+// The one family-label map: every subtitle and preview badge uses it.
 @Composable
-private fun formatSubtitle(meta: DecryptMetadata): String {
-    val familyLabel = when (meta.ndsFamily) {
-        "dsi-enhanced" -> stringResource(R.string.nds_badge_dsi_enhanced)
-        "dsi-only" -> stringResource(R.string.nds_badge_dsi_only)
-        "nds" -> stringResource(R.string.nds_badge_nds)
-        else -> meta.ndsFamily
-    }
-    val parts = buildList {
-        familyLabel?.let { add(it) }
-        meta.kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
-        meta.version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
-        meta.titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
-    }
-    return parts.joinToString("  ·  ")
+private fun ndsFamilyBadge(family: NdsFamily?): String? = when (family) {
+    NdsFamily.Nds -> stringResource(R.string.nds_badge_nds)
+    NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
+    NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
+    null -> null
 }
+
+private fun titleSubtitleParts(
+    kind: TitleKind?,
+    version: String?,
+    titleId: String?,
+): List<String> = buildList {
+    kind?.takeIf { it != TitleKind.Unknown }?.let { add(it.display) }
+    version?.takeIf { it.isNotBlank() && it != "0" }?.let { add("v$it") }
+    titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
+}
+
+@Composable
+private fun DecryptMetadata.subtitleText(): String =
+    buildList {
+        ndsFamilyBadge(ndsFamily)?.let { add(it) }
+        addAll(titleSubtitleParts(kind, version, titleId))
+    }.joinToString("  ·  ")
 
 // runCatching for async callers: a CancellationException from the block
 // propagates instead of being swallowed, so a superseded launch/effect
@@ -1656,13 +1627,7 @@ private suspend fun buildBatchItemsForZip(
     return out
 }
 
-sealed interface PendingSpaceWarning {
-    val available: Long
-    val needed: Long
-
-    data class Single(val output: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
-    data class Batch(val tree: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
-}
+data class PendingSpaceWarning(val available: Long, val needed: Long)
 
 private fun singleInputSizeBytes(
     ctx: Context,
