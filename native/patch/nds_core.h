@@ -55,6 +55,15 @@ int nds_sniff_path(const char *path, NdsInfo &out);
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 
+/* Banner icon (GBATEK "DS Cartridge Icons/Title"): the bitmap at
+ * banner+0x20 (0x200 bytes, 32x32 4bpp in 8x8 tiles) with the palette
+ * at banner+0x220 (16 x BGR555; colour 0 transparent), banner itself
+ * at the header offset 0x68. On success out_argb holds 32*32
+ * ARGB8888 pixels, row-major, and the return is true; false when
+ * there is no banner icon wholly inside the file. */
+bool nds_banner_icon_fd(int fd, uint32_t *out_argb);
+bool nds_banner_icon_path(const char *path, uint32_t *out_argb);
+
 /* Applies ops to the file at path in place (secure-area decrypt
  * via the vendored ndstool code, modcrypt via patch/nds_modcrypt.c,
  * trim by truncation). log/progress/cancelled may be null (progress is

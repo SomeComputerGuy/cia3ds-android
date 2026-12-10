@@ -43,6 +43,14 @@ uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + (a - 1)) & ~(a - 1);
 }
 
+// Offset of the TMD in a CIA: header, cert chain and ticket, each
+// padded up to 64 bytes.
+uint64_t cia_tmd_offset(uint32_t cert_size, uint32_t ticket_size) {
+    const uint64_t kAlign = 64;
+    return align_up(0x2020, kAlign) + align_up(cert_size, kAlign)
+         + align_up(ticket_size, kAlign);
+}
+
 void format_title_id(uint64_t v, std::string &out) {
     char buf[17];
     snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)v);
@@ -68,12 +76,8 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     uint32_t tmd_size    = rd_u32_le(hdr + 0x10);
 
     const uint64_t kAlign = 64;
-    uint64_t cia_hdr_aligned = align_up(0x2020, kAlign);
-    uint64_t cert_aligned    = align_up(cert_size, kAlign);
-    uint64_t ticket_aligned  = align_up(ticket_size, kAlign);
-    uint64_t tmd_aligned     = align_up(tmd_size, kAlign);
-    uint64_t tmd_off = cia_hdr_aligned + cert_aligned + ticket_aligned;
-    uint64_t content_off = tmd_off + tmd_aligned;
+    uint64_t tmd_off = cia_tmd_offset(cert_size, ticket_size);
+    uint64_t content_off = tmd_off + align_up(tmd_size, kAlign);
 
     uint8_t sig_type_buf[4];
     if (!pread_full(fd, sig_type_buf, 4, (off_t)tmd_off)) return false;
@@ -93,8 +97,14 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
         uint64_t cmd_off = tmd_off + sig_sz + sizeof(tmd_hdr) + 0x920;
         uint8_t cmd0[48];
         if (pread_full(fd, cmd0, sizeof(cmd0), (off_t)cmd_off)) {
+            // ESV1ContentMeta: id@0, index@4, type@6, size@8, hash@16.
             uint16_t type = rd_u16_be(cmd0 + 0x06);
             tmd_says_encrypted = (type & 0x1) != 0;
+            char hbuf[65];
+            for (int i = 0; i < 32; ++i)
+                snprintf(hbuf + i * 2, 3, "%02x", cmd0[0x10 + i]);
+            hbuf[64] = '\0';
+            out.content0_sha256 = hbuf;
         }
     }
 
@@ -111,11 +121,17 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     }
 
     out.is_3ds = false;
+    // TWL titles carry bit 47 of the title id (DSiWare); their content
+    // is an SRL with no NCCH header, so the NCCH check below cannot
+    // tell a decrypted one apart. For TWL the TMD record decides.
+    out.is_twl_cia = ((title_id >> 47) & 1) == 1;
     format_title_id(title_id, out.title_id);
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)title_version);
     out.title_version = vbuf;
-    out.already_decrypted = !tmd_says_encrypted && !ncch_says_encrypted;
+    out.already_decrypted = out.is_twl_cia
+        ? !tmd_says_encrypted
+        : (!tmd_says_encrypted && !ncch_says_encrypted);
     out.valid = true;
     return true;
 }
@@ -166,4 +182,19 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out) {
     if (sniff_ncsd(fd, out)) return true;
     out = SniffedMetadata{};
     return false;
+}
+
+int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {
+    if (!data || len < 0x20) return -1;
+    if (rd_u32_le(data + 0x00) != 0x2020) return -1;
+    uint64_t tmd_off = cia_tmd_offset(rd_u32_le(data + 0x08),
+                                      rd_u32_le(data + 0x0C));
+    if ((uint64_t)len < tmd_off + 4) return -1;
+    uint64_t sig_sz = sig_section_size(rd_u32_be(data + (size_t)tmd_off));
+    if (sig_sz == 0) return -1;
+    uint64_t title_off = tmd_off + sig_sz + 0x0C;
+    if ((uint64_t)len < title_off + 8) return -1;
+    uint64_t title_id = rd_u64_be(data + (size_t)title_off);
+    // Same test as sniff_cia: TWL titles carry bit 47 of the title id.
+    return ((title_id >> 47) & 1) == 1 ? 1 : 0;
 }

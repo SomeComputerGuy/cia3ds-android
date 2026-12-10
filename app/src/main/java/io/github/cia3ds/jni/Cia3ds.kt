@@ -42,12 +42,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int): String
+    private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): String
+
+    private external fun nativeNdsIcon(inFd: Int): IntArray?
+
+    private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
     private external fun nativeProcessNds(
         inFd: Int,
         outFd: Int,
         tmpDir: String,
+        seedDbPath: String,
         originalName: String,
         ops: Int,
         progress: NativeProgressCallback?,
@@ -115,6 +120,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
                 8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
                 9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+                24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
                 else -> DecryptResult.Failure("Engine error code $rc")
             }
         }
@@ -129,11 +135,28 @@ class Cia3ds private constructor(private val appCtx: Context) {
         decrypt(input, output, format, originalName, progressEmit, logEmit)
     }
 
+    // TWL test on a CIA's leading bytes: 1 = DSiWare (TWL) CIA,
+    // 0 = CIA but not TWL, -1 = too short / not a CIA.
+    fun isTwlCia(prefix: ByteArray): Int = nativeIsTwlCia(prefix)
+
     suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
         runCatching {
+            ensureSeedDb()
+            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@runCatching null
-            pfd.use { NdsInfo.fromNative(nativeNdsInfo(it.fd)) }
+            pfd.use { pfd ->
+                val info = NdsInfo.fromNative(
+                    nativeNdsInfo(pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath)
+                ) ?: return@use null
+                val pixels = runCatching { nativeNdsIcon(pfd.fd) }.getOrNull()
+                val icon = pixels?.takeIf { it.size == 32 * 32 }?.let { px ->
+                    Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                        setPixels(px, 0, 32, 0, 0, 32, 32)
+                    }
+                }
+                if (icon != null) info.copy(icon = icon) else info
+            }
         }.getOrNull()
     }
 
@@ -145,6 +168,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult = withContext(Dispatchers.IO) {
+        ensureSeedDb()
         val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
         runNative(
             input = input,
@@ -157,6 +181,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     inFd,
                     outFd,
                     tmpDir,
+                    seedDbFile().absolutePath,
                     originalName,
                     ops,
                     pcb,
@@ -171,6 +196,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 21 -> DecryptResult.Failure("This operation does not apply to this ROM")
                 22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
                 23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
+                24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
                 else -> DecryptResult.Failure("Engine error code $rc")
             }
         }
@@ -455,6 +481,7 @@ data class NdsInfo(
     val bannerTitle: String = "",
     val secure: NdsAreaState = NdsAreaState.Unknown,
     val modcrypt: NdsAreaState = NdsAreaState.Unknown,
+    val icon: Bitmap? = null,
 ) {
     companion object {
         fun fromNative(raw: String?): NdsInfo? {

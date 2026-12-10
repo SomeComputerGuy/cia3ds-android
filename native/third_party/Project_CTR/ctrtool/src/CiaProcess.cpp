@@ -807,7 +807,15 @@ void ctrtool::CiaProcess::processContent()
 		}
 		else
 		{
-			throw tc::NotImplementedException(mModuleLabel, "TWL title processing not supported.");
+			// A TWL title has no NCCH to process. When contents were
+			// requested (--contents), extractCia() above has already
+			// written them out (titlekey-decrypted), so there is
+			// nothing left to do; keep failing only for callers that
+			// ask for NCCH regions of this content.
+			if (!mContentExtractPath.isSet())
+			{
+				throw tc::NotImplementedException(mModuleLabel, "TWL title processing not supported.");
+			}
 		}
 	}
 }

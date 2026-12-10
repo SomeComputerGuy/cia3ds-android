@@ -52,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -93,6 +94,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 import java.util.zip.ZipInputStream
@@ -389,7 +391,10 @@ class DecryptUiState {
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return null
                 val firstEntry = zipEntryNames.firstOrNull() ?: return null
-                if (!isNdsEntryName(firstEntry)) {
+                // A .cia entry can be a DSiWare title; sniffing it tells
+                // the save-as name to use the NDS format instead.
+                val firstIsCia = firstEntry.substringAfterLast('/').lowercase().endsWith(".cia")
+                if (!isNdsEntryName(firstEntry) && !firstIsCia) {
                     null
                 } else {
                     withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry) }
@@ -726,13 +731,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
+                val info = ndsInfo
                 if (inputMode == InputMode.SingleFile) {
-                    val info = ndsInfo
                     if (info != null) {
                         NdsPreviewCard(info)
                     } else {
                         GamePreviewCard(gamePreview, previewLoading)
                     }
+                } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
+                    // A single-entry zip sniffed as an NDS title gets
+                    // the card (banner icon included) instead.
+                    NdsPreviewCard(info)
                 } else {
                     MetadataLine(metadata)
                 }
@@ -741,20 +750,24 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
                     val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
                     val singleGuessFamily = guessNdsFamily(singleFileName)
+                    // A single-entry zip whose entry sniffed as an NDS
+                    // title (a DSiWare .cia) follows the NDS row even
+                    // though its name looks like a 3DS entry.
+                    val zipSingleNdsInfo = inputMode == InputMode.Zip && !isBatch && ndsInfo != null
                     val showThreeDsRow = when (inputMode) {
                         InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
-                        InputMode.Zip -> zipHas3ds || !zipHasNds
+                        InputMode.Zip -> (zipHas3ds || !zipHasNds) && !zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     val showNdsRow = when (inputMode) {
                         InputMode.SingleFile -> ndsInfo != null || singleGuessFamily != null
-                        InputMode.Zip -> zipHasNds
+                        InputMode.Zip -> zipHasNds || zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     val bothRows = showThreeDsRow && showNdsRow
                     val useNdsForAction = when (inputMode) {
                         InputMode.SingleFile -> showNdsRow
-                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true
+                        InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true || zipSingleNdsInfo
                         InputMode.None -> false
                     }
                     if (!bothRows) {
@@ -1050,6 +1063,20 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         previewLoading = false
     }
 
+    // A single-entry zip holding a .cia may be a DSiWare title; sniff
+    // its entry now so the format rows and save-as name follow the
+    // NDS side before the user taps save.
+    LaunchedEffect(pickedZipUri, zipEntryNames) {
+        if (inputMode != InputMode.Zip || zipEntryNames.size != 1) return@LaunchedEffect
+        val entry = zipEntryNames.first()
+        if (!entry.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
+        val zipUri = pickedZipUri ?: return@LaunchedEffect
+        val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
+        if (info != null && pickedZipUri == zipUri) {
+            ndsInfo = info
+        }
+    }
+
     LaunchedEffect(incomingUriState.value) {
         val uri = incomingUriState.value ?: return@LaunchedEffect
         val name = DocumentFile.fromSingleUri(ctx, uri)?.name
@@ -1193,42 +1220,67 @@ private fun NdsPreviewCard(info: NdsInfo) {
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
-        Column(
+        Row(
             modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val title = info.bannerTitle.takeIf { it.isNotBlank() }
-                ?: info.title.takeIf { it.isNotBlank() }
-                ?: info.gamecode.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.nds_preview_unknown_title)
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (sub.isNotEmpty()) {
+            // Same 48dp slot as the 3DS card's icon; absent when the
+            // ROM has no banner icon, and then the card is text-only
+            // as before. FilterQuality.None keeps the 32x32 pixels
+            // sharp (nearest-neighbour) at 48dp.
+            val icon = info.icon
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = icon.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        filterQuality = FilterQuality.None,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            Column {
+                val title = info.bannerTitle.takeIf { it.isNotBlank() }
+                    ?: info.title.takeIf { it.isNotBlank() }
+                    ?: info.gamecode.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.nds_preview_unknown_title)
                 Text(
-                    text = sub,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            val badge = when (info.family) {
-                NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
-                NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
-                NdsFamily.Nds -> null
-            }
-            if (badge != null) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (sub.isNotEmpty()) {
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val badge = when (info.family) {
+                    NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
+                    NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
+                    NdsFamily.Nds -> null
+                }
+                if (badge != null) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -1429,7 +1481,49 @@ private fun extractZipEntryToTemp(
     }
 }
 
+private fun readZipEntryPrefix(
+    ctx: Context,
+    zipUri: Uri,
+    entryName: String,
+    maxBytes: Int,
+): ByteArray? {
+    return runCatching {
+        ctx.contentResolver.openInputStream(zipUri)?.use { input ->
+            ZipInputStream(input).use { zin ->
+                var entry = zin.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && entry.name == entryName) {
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var remaining = maxBytes
+                        while (remaining > 0) {
+                            val read = zin.read(buf, 0, minOf(buf.size, remaining))
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            remaining -= read
+                        }
+                        zin.closeEntry()
+                        return@runCatching out.toByteArray()
+                    }
+                    zin.closeEntry()
+                    entry = zin.nextEntry
+                }
+            }
+        }
+        null
+    }.getOrNull()
+}
+
 private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String): NdsInfo? {
+    // A .cia entry's DSiWare-ness is decided by its leading bytes alone
+    // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
+    // temp copy just to be sniffed. Only a TWL entry — or one the prefix
+    // does not settle — is extracted in full below.
+    if (entryName.substringAfterLast('/').lowercase().endsWith(".cia")) {
+        val prefix = readZipEntryPrefix(ctx, zipUri, entryName, CIA_PREFIX_BYTES)
+        val twl = prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+        if (twl == 0) return null
+    }
     val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)?.first ?: return null
     return try {
         runCatching { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
@@ -1465,7 +1559,10 @@ private suspend fun buildBatchItemsForZip(
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
         val entryIsNds = isNdsEntryName(entryFileName)
-        val sniffedInfo = if (entryIsNds) sniffNdsEntry(ctx, zipUri, entryName) else null
+        // A .cia entry may be a DSiWare title; sniffing decides whether
+        // its output name (and per-item format) follows the NDS row.
+        val entryMayBeNds = entryIsNds || entryFileName.lowercase().endsWith(".cia")
+        val sniffedInfo = if (entryMayBeNds) sniffNdsEntry(ctx, zipUri, entryName) else null
         var outName = if (sniffedInfo != null) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
@@ -1614,4 +1711,8 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_LOG_LINES = 50000
+// Leading bytes of a .cia entry read for the DSiWare test: the CIA
+// header, cert chain and ticket plus the TMD title id fit well inside
+// this; a prefix that does not settle it falls back to the full sniff.
+private const val CIA_PREFIX_BYTES = 64 * 1024
 private const val TAG = "cia3ds-ui"
