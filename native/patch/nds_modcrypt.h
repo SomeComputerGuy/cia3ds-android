@@ -29,8 +29,9 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
                             uint64_t file_size, int secure_present);
 
-/* XORs every modcrypt region of f in place with its AES-CTR keystream.
- * Encryption and decryption are the same operation. f must be open
+/* XORs every modcrypt region of f in place with its AES-CTR keystream
+ * (the transform is its own inverse, so this decrypts the areas).
+ * f must be open
  * "r+b"; header is the file's 0x4000-byte cartridge header (only the
  * first 0x360 bytes are read) and file_size is used to validate the
  * region descriptors. progress, when non-NULL, is called with a

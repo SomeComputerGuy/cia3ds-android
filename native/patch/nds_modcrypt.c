@@ -1,7 +1,8 @@
 /* DSi modcrypt (GBATEK, "DSi Cartridge Header" / "Modcrypt (AES-CTR)").
  *
  * The regions described at header 0x220..0x22F are XORed with an AES-CTR
- * keystream; encrypting and decrypting are the same operation. The key
+ * keystream; the transform is its own inverse, so applying it decrypts
+ * the areas. The key
  * is derived from the header itself: for retail titles
  *   Key = ROL42((Key_X XOR Key_Y) + FFFEFB4E295902582A680F5F1A4F3E79)
  * with Key_X = "Nintendo" || gamecode || reversed(gamecode) and

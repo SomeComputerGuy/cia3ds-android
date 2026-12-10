@@ -8,7 +8,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-enc/nds-trim/nds-enc-trim for NDS, srl-prefixed for DSi). The extension is added automatically.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim for NDS, srl/srl-trim for DSi). The extension is added automatically.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -29,17 +29,12 @@
     <string name="preview_reading">Reading game info…</string>
     <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.nds/.dsi/.srl inside the zip.</string>
     <string name="single_save_as">Decrypt and save…</string>
-    <string name="single_encrypt_save_as">Encrypt and save…</string>
-    <string name="single_encrypt_trim_save_as">Encrypt, trim and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
     <string name="single_idle">Pick a file to begin.</string>
     <string name="single_done">Done. Decrypted file ready.</string>
-    <string name="single_done_encrypted">Done. Encrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
-    <string name="single_done_encrypted_trimmed">Done. Encrypted and trimmed file ready.</string>
     <string name="single_share_decrypted">Share decrypted file</string>
-    <string name="single_share_encrypted">Share encrypted file</string>
     <string name="single_cancel">Cancel</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
@@ -51,11 +46,7 @@
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
     <string name="format_desc_nds_decrypted">.%1$s: secure area decrypted (DSi modcrypt decrypted where present). For emulators and editing.</string>
-    <string name="format_desc_nds_encrypted">.%1$s: secure area encrypted with Nintendo offsets (DSi modcrypt encrypted where present). Retail layout; the RSA signature is not restored.</string>
     <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
-    <string name="format_desc_nds_encrypted_trimmed">.%1$s: encrypted and cut down to the used size. Retail layout; the RSA signature is not restored.</string>
-    <string name="nds_no_secure_hint">No secure area in this ROM, so encrypted output is not available.</string>
-    <string name="nds_no_secure_fallback">Saved as %1$s (cannot save as %2$s: no secure area in this ROM).</string>
     <string name="nds_badge_nds">NDS</string>
     <string name="nds_badge_dsi_enhanced">DSi-enhanced</string>
     <string name="nds_badge_dsi_only">DSi-only</string>
@@ -69,8 +60,6 @@
     <string name="batch_output_picked">Output folder: %1$s</string>
     <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
-    <string name="batch_encrypt_all">Encrypt all</string>
-    <string name="batch_encrypt_trim_all">Encrypt and trim all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
     <string name="batch_idle">No folder selected.</string>

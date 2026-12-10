@@ -271,10 +271,6 @@ const unsigned char encr_data[] =
 
 // cia3ds patch: file-scope state below is static; only this file uses it
 static u32 card_hash[0x412];
-static int cardheader_devicetype = 0;
-static u32 global3_x00, global3_x04;	// RTC value
-static u32 global3_rand1;
-static u32 global3_rand3;
 
 u32 lookup(u32 *magic, u32 v)
 {
@@ -379,15 +375,6 @@ void init1(u32 cardheader_gamecode)
 	init2(card_hash, arg2);
 }
 
-void init0(u32 cardheader_gamecode)
-{
-	init1(cardheader_gamecode);
-	encrypt(card_hash, (u32*)&global3_x04, (u32*)&global3_x00);
-	global3_rand1 = global3_x00 ^ global3_x04;		// more RTC
-	global3_rand3 = global3_x04 ^ 0x0380FEB2;
-	encrypt(card_hash, (u32*)&global3_rand3, (u32*)&global3_rand1);
-}
-
 // ARM9 decryption check values
 #define MAGIC30		0x72636E65
 #define MAGIC34		0x6A624F79
@@ -425,50 +412,13 @@ int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
 }
 
 /*
- * encrypt_arm9
- * (cia3ds patch: returns 1 instead of exit()ing when the marker pair is missing)
+ * DecryptSecureArea
+ * (cia3ds patch: the upstream encrypt direction is dropped -- the app
+ * never re-encrypts -- and it returns 0/1/-1 instead of exit()ing,
+ * prints nothing; any failed read/write/seek/flush of the staged
+ * file returns -1)
  */
-int encrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
-{
-	u32 *p = (u32*)data;
-	if (p[0] != 0xE7FFDEFF || p[1] != 0xE7FFDEFF)
-	{
-		return 1;	// cia3ds patch: no fprintf/exit
-	}
-	p += 2;
-
-	init1(cardheader_gamecode);
-
-	arg2[1] <<= 1;
-	arg2[2] >>= 1;
-	
-	init2(card_hash, arg2);
-
-	u32 size = 0x800 - 8;
-	while (size > 0)
-	{
-		encrypt(card_hash, p+1, p);
-		p += 2;
-		size -= 8;
-	}
-
-	// place header
-
-	p = (u32*)data;
-	p[0] = MAGIC30;
-	p[1] = MAGIC34;
-	encrypt(card_hash, p+1, p);
-	init1(cardheader_gamecode);
-	encrypt(card_hash, p+1, p);
-	return 0;	// cia3ds patch
-}
-
-/*
- * EnDecryptSecureArea
- * (cia3ds patch: returns 0/1/-1 instead of exit()ing, prints nothing;
- * any failed read/write/seek/flush of the staged file returns -1)
- */
-int EnDecryptSecureArea(char *ndsfilename, char endecrypt_option)
+int DecryptSecureArea(char *ndsfilename)
 {
 	fNDS = fopen(ndsfilename, "r+b");
 	if (!fNDS) return -1;	// cia3ds patch: no fprintf/exit
@@ -477,99 +427,27 @@ int EnDecryptSecureArea(char *ndsfilename, char endecrypt_option)
 	unsigned char data[0x4000];
 	if (fseek(fNDS, 0x4000, SEEK_SET) != 0 || fread(data, 1, 0x4000, fNDS) != 0x4000) { fclose(fNDS); return -1; }	// cia3ds patch
 
-	bool do_decrypt = (endecrypt_option == 'd');
-	bool do_encrypt = (endecrypt_option == 'e') || (endecrypt_option == 'E');
-	unsigned int rounds_offsets = (endecrypt_option == 'E') ? 0x2000 : 0x1600;
-	unsigned int sbox_offsets = (endecrypt_option == 'E') ? 0x2400 : 0x1c00;
-
-	// check if ROM is already encrypted
 	if (romType == ROMTYPE_NDSDUMPED)
 	{
-		if (do_decrypt)
-		{
-			// cia3ds patch: was printf("Already decrypted.\n")
-		}
-		else
-		{
-			if (encrypt_arm9(*(u32 *)header.gamecode, data)) { fclose(fNDS); return 1; }
-			header.secure_area_crc = CalcCrc16(data, 0x4000);
-			header.header_crc = CalcHeaderCRC(header);
-	
-			init0(*(u32 *)header.gamecode);
-			// cia3ds patch: srand() removed; the rand() filler below
-			// is commented out, so it only reseeded libc rand.
-
-			// clear data after header
-			if (fseek(fNDS, 0x200, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			for (unsigned int i=0x200; i<0x1000; i++) if (fputc(0, fNDS) == EOF) goto io_error;	// cia3ds patch
-
-/*			// random data
-			fseek(fNDS, 0x1000, SEEK_SET);
-			for (unsigned int i=0x1000; i<0x4000; i++) fputc(rand(), fNDS);
-*/
-			// rounds table
-			if (fseek(fNDS, rounds_offsets, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			if (fwrite(card_hash + 0, 4, 18, fNDS) != 18) goto io_error;	// cia3ds patch
-
-			// S-boxes
-			for (int i=0; i<4; i++)
-			{
-				if (fseek(fNDS, sbox_offsets + 4*256*i, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-				if (fwrite(card_hash + 18 + i*256, 4, 256, fNDS) != 256) goto io_error;	// cia3ds patch
-			}
-
-			// test patterns
-			if (fseek(fNDS, 0x3000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			for (int i=0x3000; i<0x3008; i++) if (fputc("\xFF\x00\xFF\x00\xAA\x55\xAA\x55"[i - 0x3000], fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3008; i<0x3200; i++) if (fputc((u8)i, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3200; i<0x3400; i++) if (fputc((u8)(0xFF-i), fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3400; i<0x3600; i++) if (fputc(0x00, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3600; i<0x3800; i++) if (fputc(0xFF, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3800; i<0x3A00; i++) if (fputc(0x0F, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3A00; i<0x3C00; i++) if (fputc(0xF0, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3C00; i<0x3E00; i++) if (fputc(0x55, fNDS) == EOF) goto io_error;	// cia3ds patch
-			for (int i=0x3E00; i<0x4000-1; i++) if (fputc(0xAA, fNDS) == EOF) goto io_error;	// cia3ds patch
-			if (fputc(0x00, fNDS) == EOF) goto io_error;	// cia3ds patch
-
-			// write secure 0x800
-			if (fseek(fNDS, 0x4000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			if (fwrite(data, 1, 0x800, fNDS) != 0x800) goto io_error;	// cia3ds patch
-
-			// calculate CRCs and write header
-			header.secure_area_crc = CalcSecureAreaCRC(false);
-			if (ferror(fNDS)) goto io_error;	// cia3ds patch: CalcSecureAreaCRC read failed
-			header.logo_crc = CalcLogoCRC(header);
-			header.header_crc = CalcHeaderCRC(header);
-			if (fseek(fNDS, 0, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			if (fwrite(&header, 512, 1, fNDS) != 1) goto io_error;	// cia3ds patch
-
-			// cia3ds patch: was printf("Encrypted.\n")
-		}
+		// cia3ds patch: already decrypted, was printf("Already decrypted.\n")
 	}
 	else if (romType >= ROMTYPE_ENCRSECURE)		// includes ROMTYPE_MASKROM
 	{
-		if (do_encrypt)
-		{
-			// cia3ds patch: was printf("Already encrypted.\n")
-		}
-		else
-		{
-			if (decrypt_arm9(*(u32 *)header.gamecode, data)) { fclose(fNDS); return 1; }
-	
-			// clear data after header
-			if (fseek(fNDS, 0x200, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			for (unsigned int i=0x200; i<0x4000; i++) if (fputc(0, fNDS) == EOF) goto io_error;	// cia3ds patch
+		if (decrypt_arm9(*(u32 *)header.gamecode, data)) { fclose(fNDS); return 1; }
 
-			// write secure 0x800
-			if (fseek(fNDS, 0x4000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			if (fwrite(data, 1, 0x800, fNDS) != 0x800) goto io_error;	// cia3ds patch
+		// clear data after header
+		if (fseek(fNDS, 0x200, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+		for (unsigned int i=0x200; i<0x4000; i++) if (fputc(0, fNDS) == EOF) goto io_error;	// cia3ds patch
 
-			// write header
-			if (fseek(fNDS, 0, SEEK_SET) != 0) goto io_error;	// cia3ds patch
-			if (fwrite(&header, 512, 1, fNDS) != 1) goto io_error;	// cia3ds patch
+		// write secure 0x800
+		if (fseek(fNDS, 0x4000, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+		if (fwrite(data, 1, 0x800, fNDS) != 0x800) goto io_error;	// cia3ds patch
 
-			// cia3ds patch: was printf("Decrypted.\n")
-		}
+		// write header
+		if (fseek(fNDS, 0, SEEK_SET) != 0) goto io_error;	// cia3ds patch
+		if (fwrite(&header, 512, 1, fNDS) != 1) goto io_error;	// cia3ds patch
+
+		// cia3ds patch: was printf("Decrypted.\n")
 	}
 	else
 	{

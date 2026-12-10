@@ -105,18 +105,10 @@ class DecryptionService : Service() {
                         val info = ndsInfo
                         return if (info != null) {
                             val requestedNdsFormat = item.ndsFormat ?: ndsFormat
-                            val effectiveNdsFormat = requestedNdsFormat.effectiveFor(info)
-                            if (effectiveNdsFormat != requestedNdsFormat) {
-                                val line = "Saved as ${effectiveNdsFormat.token(info.family)} " +
-                                    "(cannot save as ${requestedNdsFormat.token(info.family)}: no secure area in this ROM)."
-                                currentLog += line
-                                LogStream.append(line)
-                                publish()
-                            }
                             engine.processNds(
                                 input = inputUri,
                                 output = item.output,
-                                ops = effectiveNdsFormat.opsFor(info),
+                                ops = requestedNdsFormat.opsFor(info),
                                 originalName = item.displayName,
                                 progressEmit = { pct, _ ->
                                     currentPercent = pct

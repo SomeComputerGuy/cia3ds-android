@@ -18,8 +18,8 @@ Retroid Pocket and Odin. Output is a fully-decrypted `.cia` (or `.cci` for
 games) that installs in any 3DS emulator that accepts plaintext content
 (Citra, Lime3DS, [Azahar][azahar]). For NDS/DSi files the output is a
 `.nds` (or `.srl` for DSi titles), decrypted by default, for emulators
-(melonDS, DeSmuME, NooDS), flashcarts, and TWiLight Menu++. Decrypted and
-re-encrypted DSi images keep the original RSA signature, so they are
+(melonDS, DeSmuME, NooDS), flashcarts, and TWiLight Menu++. Decrypted
+DSi images keep the original RSA signature, so they are
 emulator/editing images, not for signature-checking hardware paths.
 
 ## Screenshots
@@ -70,9 +70,8 @@ The app has a single **Decrypt** tab that handles one file or many.
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
    latter two only apply to game titles; DLC, updates, and system titles
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
-   decrypted (the default), encrypted, decrypted and trimmed, or encrypted
-   and trimmed; NDS titles come out as `.nds` and DSi titles as `.srl`.
-   Formats that don't apply to the picked file are greyed out.
+   decrypted (the default), or decrypted and trimmed; NDS titles come out
+   as `.nds` and DSi titles as `.srl`.
 3. Tap *Decrypt and save*, choose a destination filename, and watch
    progress on the right pane.
 

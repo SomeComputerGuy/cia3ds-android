@@ -300,9 +300,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         private const val SEEDDB_ASSET = "seeddb.bin"
 
         const val NDS_OP_SECURE_DECRYPT = 1
-        const val NDS_OP_SECURE_ENCRYPT = 2
         const val NDS_OP_MODCRYPT_DECRYPT = 4
-        const val NDS_OP_MODCRYPT_ENCRYPT = 8
         const val NDS_OP_TRIM = 16
 
         @Volatile private var instance: Cia3ds? = null
@@ -440,7 +438,7 @@ enum class NdsAreaState(val token: String) {
         fun fromNative(s: String): NdsAreaState = when (s) {
             "encrypted" -> Encrypted
             // DSi digests match neither form: areas toggle either way.
-            // Behaves like encrypted for enabling the format chips.
+            // Behaves like encrypted so the decrypt op is still set.
             "unknown" -> Encrypted
             "decrypted" -> Decrypted
             "none" -> None
@@ -483,13 +481,10 @@ data class NdsInfo(
 
 enum class NdsOutputFormat(
     val tokenSuffix: String,
-    val encrypted: Boolean,
     val trimmed: Boolean,
 ) {
-    Decrypted("", false, false),
-    Encrypted("-enc", true, false),
-    DecryptedTrimmed("-trim", false, true),
-    EncryptedTrimmed("-enc-trim", true, true);
+    Decrypted("", false),
+    DecryptedTrimmed("-trim", true);
 
     fun extension(family: NdsFamily?): String =
         if (family?.isDsi == true) "srl" else "nds"
@@ -497,25 +492,13 @@ enum class NdsOutputFormat(
     fun token(family: NdsFamily?): String =
         (if (family?.isDsi == true) "srl" else "nds") + tokenSuffix
 
-    fun isEnabledFor(info: NdsInfo): Boolean =
-        !(info.secure == NdsAreaState.None && encrypted)
-
-    fun effectiveFor(info: NdsInfo): NdsOutputFormat =
-        if (isEnabledFor(info)) {
-            this
-        } else if (trimmed) {
-            DecryptedTrimmed
-        } else {
-            Decrypted
-        }
-
     fun opsFor(info: NdsInfo): Int {
         var ops = 0
         if (info.secure != NdsAreaState.None) {
-            ops = ops or if (encrypted) Cia3ds.NDS_OP_SECURE_ENCRYPT else Cia3ds.NDS_OP_SECURE_DECRYPT
+            ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
         if (info.family.isDsi && info.modcrypt != NdsAreaState.None) {
-            ops = ops or if (encrypted) Cia3ds.NDS_OP_MODCRYPT_ENCRYPT else Cia3ds.NDS_OP_MODCRYPT_DECRYPT
+            ops = ops or Cia3ds.NDS_OP_MODCRYPT_DECRYPT
         }
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM
         return ops

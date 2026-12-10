@@ -53,7 +53,7 @@ int nds_sniff_path(const char *path, NdsInfo &out);
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 
-/* Applies ops to the file at path in place (secure-area decrypt/encrypt
+/* Applies ops to the file at path in place (secure-area decrypt
  * via the vendored ndstool code, modcrypt via patch/nds_modcrypt.c,
  * trim by truncation). log/progress/cancelled may be null (progress is
  * reported 0..100 over this call). On success, outcome (when given)
@@ -82,11 +82,10 @@ bool nds_copy_path_to_fd(const char *path, int fd, uint64_t max_len,
                          const std::function<void(int)> &progress,
                          const std::function<bool()> &cancelled);
 
-/* Operation bits (same values as the Kotlin constants). */
+/* Operation bits (same values as the Kotlin constants). Bits 2 and 8
+ * are invalid: there is no re-encryption. */
 enum {
     NDS_OP_SECURE_DECRYPT = 1,
-    NDS_OP_SECURE_ENCRYPT = 2,
     NDS_OP_MODCRYPT_DECRYPT = 4,
-    NDS_OP_MODCRYPT_ENCRYPT = 8,
     NDS_OP_TRIM = 16,
 };

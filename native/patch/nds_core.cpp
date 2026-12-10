@@ -1,10 +1,10 @@
-/* Shared NDS/DSi core: header sniffing plus the in-place secure-area,
- * modcrypt and trim transforms on a staged ROM copy. The secure-area
- * Blowfish work is the vendored devkitPro ndstool code
+/* Shared NDS/DSi core: header sniffing plus the in-place secure-area
+ * decrypt, modcrypt and trim transforms on a staged ROM copy. The
+ * secure-area Blowfish work is the vendored devkitPro ndstool code
  * (native/third_party/ndstool); the header helpers below
- * (CalcHeaderCRC, CalcLogoCRC, DetectRomType, CalcSecureAreaCRC)
- * follow its header.cpp, and the `header`/`fNDS` globals it uses are
- * defined here and reset on every call.
+ * (CalcHeaderCRC, CalcLogoCRC, DetectRomType) follow its header.cpp,
+ * and the `header`/`fNDS` globals it uses are defined here and reset
+ * on every call.
  */
 #include "nds_core.h"
 
@@ -26,14 +26,14 @@
 #include "encryption.h"
 
 /* Globals shared with the vendored ndstool sources (declared in
- * ndstool.h). EnDecryptSecureArea fills `header` from the file itself
+ * ndstool.h). DecryptSecureArea fills `header` from the file itself
  * and opens `fNDS`; we zero both before every call. */
 Header header;
 FILE *fNDS = nullptr;
 
-/* The four header helpers encryption.cpp needs, following devkitPro
+/* The three header helpers encryption.cpp needs, following devkitPro
  * ndstool's header.cpp (CalcHeaderCRC :26, CalcLogoCRC :34,
- * DetectRomType :42, CalcSecureAreaCRC :59). */
+ * DetectRomType :42). */
 
 unsigned short CalcHeaderCRC(Header &h) {
     return CalcCrc16((unsigned char *)&h, 0x15E);
@@ -44,7 +44,7 @@ unsigned short CalcLogoCRC(Header &h) {
 }
 
 int DetectRomType() {
-    /* -1 on a failed read/seek: EnDecryptSecureArea treats anything
+    /* -1 on a failed read/seek: DecryptSecureArea treats anything
      * below ROMTYPE_ENCRSECURE as "no secure area" and returns -1,
      * which the caller maps to an IO error. */
     if (fseek(fNDS, 0x4000, SEEK_SET) != 0) return -1;
@@ -60,17 +60,6 @@ int DetectRomType() {
         if (c) return ROMTYPE_MASKROM;
     }
     return ROMTYPE_ENCRSECURE;
-}
-
-unsigned short CalcSecureAreaCRC(bool encrypt) {
-    if (fseek(fNDS, 0x4000, SEEK_SET) != 0) return 0;
-    unsigned char data[0x4000];
-    /* On a short read the CRC is meaningless; return 0 and leave the
-     * stream error indicator set so the caller (EnDecryptSecureArea)
-     * reports the IO error instead of writing the bogus CRC. */
-    if (fread(data, 1, 0x4000, fNDS) != 0x4000) return 0;
-    if (encrypt) encrypt_arm9(*(u32 *)header.gamecode, data);
-    return CalcCrc16(data, 0x4000);
 }
 
 namespace {
@@ -183,52 +172,26 @@ int modcrypt_progress(void *ctx, int percent) {
 }
 
 /* The vendored ndstool code keeps its state in process-wide globals
- * (`header`/`fNDS` above, `card_hash`/`arg2`/`global3_*` in
- * encryption.cpp) and reseeds libc rand, so concurrent secure ops
- * would interleave on that state and corrupt each other's output.
- * Serialize run_secure_op and verify_encrypted_secure (the only
- * entries into the vendored code); the app runs one job at a time
- * anyway. */
+ * (`header`/`fNDS` above, `card_hash`/`arg2` in encryption.cpp) and
+ * reseeds libc rand, so concurrent secure decrypts would interleave
+ * on that state and corrupt each other's output. Serialize
+ * run_secure_decrypt (the only entry into the vendored code); the
+ * app runs one job at a time anyway. */
 std::mutex secure_area_mutex;
 
-int run_secure_op(const char *path, char opt) {
+int run_secure_decrypt(const char *path) {
     std::lock_guard<std::mutex> lock(secure_area_mutex);
     memset(&header, 0, sizeof(header));
     fNDS = nullptr;
     std::string p = path;
-    int rc = EnDecryptSecureArea(p.data(), opt);
+    int rc = DecryptSecureArea(p.data());
     fNDS = nullptr;
     return rc;
 }
 
-/* Whether the secure area at 0x4000 really is an encrypted secure
- * area for this ROM's gamecode: decrypt a memory copy of its first
- * 0x800 bytes with the vendored decrypt_arm9, whose "encryObj"
- * magic check (encryption.cpp) fails on corrupt data. The staged
- * file is not touched. Returns 0 when verified, 1 on verification
- * failure, -1 on IO error. */
-int verify_encrypted_secure(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    uint8_t gamecode[4];
-    unsigned char data[0x800];
-    bool ok = pread_full(fd, gamecode, sizeof(gamecode), 0x0C) &&
-              pread_full(fd, data, sizeof(data), 0x4000);
-    close(fd);
-    if (!ok) return -1;
-    uint32_t gc;
-    memcpy(&gc, gamecode, sizeof(gc));
-    { /* decrypt_arm9 reseeds the vendored card_hash/arg2 globals;
-         hold the same mutex as run_secure_op so a concurrent secure
-         op cannot interleave init2 state into this verification. */
-        std::lock_guard<std::mutex> lock(secure_area_mutex);
-        return decrypt_arm9(gc, data);
-    }
-}
-
 /* Recomputes the stored header CRC (0x15E) from the file's current
  * header bytes when it does not check out; a no-op when it already
- * matches (e.g. after the encrypt path recomputed it). */
+ * matches. */
 bool fix_header_crc(const char *path) {
     int fd = open(path, O_RDWR);
     if (fd < 0) return false;
@@ -275,9 +238,9 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     /* Header CRC (0x15E, over 0x000..0x15D): recorded for process,
      * which warns and recomputes it in the output. Unlike the logo
      * CRC it is not a rejection sanity check: ndstool reports a bad
-     * header CRC as INVALID but still decrypts/encrypts the ROM (its
+     * header CRC as INVALID but still decrypts the ROM (its
      * ShowHeaderInfo only prints the verdict, and
-     * EnDecryptSecureArea never compares it), so dumps with a bad
+     * DecryptSecureArea never compares it), so dumps with a bad
      * stored CRC must stay processable. */
     out.header_crc_ok =
         CalcCrc16(hdr, 0x15E) == rd_u16_le(hdr + 0x15E);
@@ -305,7 +268,7 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
             out.secure = "decrypted";
         } else if (w0 == 0 && w1 == 0) {
-            out.secure = "none";   // multiboot stub, nothing to encrypt
+            out.secure = "none";   // multiboot stub, no secure area
         } else {
             out.secure = "encrypted";
         }
@@ -401,12 +364,10 @@ int nds_process_staged(const char *path, int ops,
 
     /* Validate the flag combination before anything file-dependent:
      * an invalid combination is 21 even on a short file, so the
-     * caller can tell a programming error from a truncated dump. */
-    if ((ops & ~(NDS_OP_SECURE_DECRYPT | NDS_OP_SECURE_ENCRYPT |
-                 NDS_OP_MODCRYPT_DECRYPT | NDS_OP_MODCRYPT_ENCRYPT |
-                 NDS_OP_TRIM)) != 0 ||
-        ((ops & NDS_OP_SECURE_DECRYPT) && (ops & NDS_OP_SECURE_ENCRYPT)) ||
-        ((ops & NDS_OP_MODCRYPT_DECRYPT) && (ops & NDS_OP_MODCRYPT_ENCRYPT))) {
+     * caller can tell a programming error from a truncated dump.
+     * Bits 2 and 8 are invalid: there is no re-encryption. */
+    if ((ops & ~(NDS_OP_SECURE_DECRYPT | NDS_OP_MODCRYPT_DECRYPT |
+                 NDS_OP_TRIM)) != 0) {
         emit("ERR: invalid operation combination");
         return 21;
     }
@@ -422,18 +383,15 @@ int nds_process_staged(const char *path, int ops,
     }
 
     /* Validate the rest before mutating anything. */
-    if ((ops & (NDS_OP_SECURE_DECRYPT | NDS_OP_SECURE_ENCRYPT)) &&
-        info.secure == "none") {
-        emit("ERR: this ROM has no secure area to encrypt or decrypt");
+    if ((ops & NDS_OP_SECURE_DECRYPT) && info.secure == "none") {
+        emit("ERR: this ROM has no secure area to decrypt");
         return 21;
     }
-    if ((ops & (NDS_OP_SECURE_DECRYPT | NDS_OP_SECURE_ENCRYPT)) &&
-        info.file_size < 0x8000) {
+    if ((ops & NDS_OP_SECURE_DECRYPT) && info.file_size < 0x8000) {
         emit("ERR: file is truncated inside the secure area");
         return 22;
     }
-    if ((ops & (NDS_OP_MODCRYPT_DECRYPT | NDS_OP_MODCRYPT_ENCRYPT)) &&
-        !info.modcrypt_present) {
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) && !info.modcrypt_present) {
         emit("ERR: this ROM has no modcrypt areas");
         return 21;
     }
@@ -443,7 +401,7 @@ int nds_process_staged(const char *path, int ops,
      * output formats still produce a copy. */
 
     uint8_t hdr[0x4000];
-    if (ops & (NDS_OP_MODCRYPT_DECRYPT | NDS_OP_MODCRYPT_ENCRYPT)) {
+    if (ops & NDS_OP_MODCRYPT_DECRYPT) {
         int fd = open(path, O_RDONLY);
         if (fd < 0 || !pread_full(fd, hdr, sizeof(hdr), 0)) {
             if (fd >= 0) close(fd);
@@ -464,21 +422,17 @@ int nds_process_staged(const char *path, int ops,
 
     if (cancelled_now()) return 13;
 
-    /* Secure area, via the vendored ndstool code. Encrypting also
-     * writes the card encryption tables and recomputes the secure-area
-     * and header CRCs; decrypting zeroes the static area. Both exactly
-     * as ndstool -se/-sd do, except on DSi titles: ndstool zeroes
-     * 0x200..0x1000 (encrypt) resp. 0x200..0x4000 (decrypt) as part of
-     * the NDS static area, which on a DSi ROM holds the DSi header
-     * extension (modcrypt descriptors, HMACs, RSA signature). Those
-     * bytes are saved before the op and restored after it, so a DSi
-     * title keeps its extension; see the extended-header layout in
-     * ndstool's header.h. Modcrypt below reads the preserved fields. */
+    /* Secure area, via the vendored ndstool code. Decrypting zeroes
+     * the static area, exactly as ndstool -sd does, except on DSi
+     * titles: ndstool zeroes 0x200..0x4000 as part of the NDS static
+     * area, which on a DSi ROM holds the DSi header extension
+     * (modcrypt descriptors, HMACs, RSA signature). Those bytes are
+     * saved before the op and restored after it, so a DSi title keeps
+     * its extension; see the extended-header layout in ndstool's
+     * header.h. Modcrypt below reads the preserved fields. */
     std::vector<uint8_t> dsi_ext;
-    if ((info.unitcode & 2) &&
-        (ops & (NDS_OP_SECURE_DECRYPT | NDS_OP_SECURE_ENCRYPT)) &&
-        !((ops & NDS_OP_SECURE_DECRYPT) && info.secure == "decrypted") &&
-        !((ops & NDS_OP_SECURE_ENCRYPT) && info.secure == "encrypted")) {
+    if ((info.unitcode & 2) && (ops & NDS_OP_SECURE_DECRYPT) &&
+        info.secure != "decrypted") {
         int fd = open(path, O_RDONLY);
         dsi_ext.resize(0xE00);
         if (fd < 0 || !pread_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200)) {
@@ -503,7 +457,7 @@ int nds_process_staged(const char *path, int ops,
             emit("decrypting secure area");
             if (cancelled_now()) return 13;
             if (progress) progress(10);
-            int src = run_secure_op(path, 'd');
+            int src = run_secure_decrypt(path);
             if (src == 1) {
                 emit("ERR: secure-area decryption failed verification "
                      "(bad or corrupt secure area)");
@@ -522,55 +476,13 @@ int nds_process_staged(const char *path, int ops,
         }
         if (outcome) outcome->secure = "decrypted";
     }
-    if (ops & NDS_OP_SECURE_ENCRYPT) {
-        if (info.secure == "encrypted") {
-            /* "Encrypted" here is by elimination (anything but the
-             * decrypted marker pair or a zero multiboot stub), so
-             * corrupt and half-marker areas land here too. Only
-             * no-op when the area really decrypts; otherwise fail
-             * verification like the decrypt op does. */
-            int vrc = verify_encrypted_secure(path);
-            if (vrc == 1) {
-                emit("ERR: secure-area encryption failed verification "
-                     "(bad or corrupt secure area)");
-                return 23;
-            }
-            if (vrc != 0) {
-                emit("ERR: secure-area encryption failed (IO error)");
-                return 22;
-            }
-            emit("secure area already encrypted; nothing to do");
-        } else {
-            emit("encrypting secure area");
-            if (cancelled_now()) return 13;
-            if (progress) progress(10);
-            int src = run_secure_op(path, 'e');
-            if (src == 1) {
-                emit("ERR: secure-area encryption failed verification");
-                return 23;
-            }
-            if (src != 0) {
-                emit("ERR: secure-area encryption failed (IO error)");
-                return 22;
-            }
-            if (!restore_dsi_ext()) {
-                emit("ERR: restoring the DSi header extension failed");
-                return 22;
-            }
-            if (progress) progress(20);
-            emit("secure area encrypted");
-        }
-        if (outcome) outcome->secure = "encrypted";
-    }
-
     if (cancelled_now()) return 13;
 
     /* Header CRC: a bad stored value never refuses the ROM (ndstool
-     * decrypts/encrypts regardless and preserves it on decrypt,
-     * leaving the output's header CRC wrong). Recompute it here
-     * whenever the sniff found it bad, so a successful process
-     * writes a header CRC that checks out; the encrypt path already
-     * recomputed it, in which case this finds nothing to do. */
+     * decrypts regardless and preserves it on decrypt, leaving the
+     * output's header CRC wrong). Recompute it here whenever the
+     * sniff found it bad, so a successful process writes a header
+     * CRC that checks out. */
     if (!info.header_crc_ok) {
         emit("WARNING: header CRC mismatch; the ROM will still be "
              "processed and the header CRC recomputed in the output");
@@ -581,27 +493,23 @@ int nds_process_staged(const char *path, int ops,
         emit("header CRC fixed");
     }
 
-    /* Modcrypt: AES-CTR, so decrypt and encrypt are the same XOR pass.
-     * The state detected from the header digests (see nds_sniff_fd)
-     * makes an already-satisfied request a logged no-op; when the
-     * digests match neither form (unknown, e.g. homebrew with zeroed
-     * digests) the transform always toggles, with a warning. The
-     * header fields it reads (0x300, 0x314, 0x350) sit in the
-     * preserved DSi extension. */
-    if (ops & (NDS_OP_MODCRYPT_DECRYPT | NDS_OP_MODCRYPT_ENCRYPT)) {
-        bool want_decrypt = (ops & NDS_OP_MODCRYPT_DECRYPT) != 0;
-        if (want_decrypt && info.modcrypt == "decrypted") {
+    /* Modcrypt: AES-CTR, so the transform is its own inverse. The
+     * state detected from the header digests (see nds_sniff_fd) makes
+     * an already-decrypted request a logged no-op; when the digests
+     * match neither form (unknown, e.g. homebrew with zeroed digests)
+     * the transform is applied anyway, with a warning. The header
+     * fields it reads (0x300, 0x314, 0x350) sit in the preserved DSi
+     * extension. */
+    if (ops & NDS_OP_MODCRYPT_DECRYPT) {
+        if (info.modcrypt == "decrypted") {
             emit("modcrypt areas already decrypted; nothing to do");
-        } else if (!want_decrypt && info.modcrypt == "encrypted") {
-            emit("modcrypt areas already encrypted; nothing to do");
         } else {
             if (info.modcrypt == "unknown") {
                 emit("WARNING: modcrypt state unknown (header digests do "
-                     "not verify); the requested transform will toggle "
+                     "not verify); the decrypt transform will toggle "
                      "the modcrypt areas");
             }
-            emit(want_decrypt ? "decrypting modcrypt areas"
-                              : "encrypting modcrypt areas");
+            emit("decrypting modcrypt areas");
             FILE *f = fopen(path, "r+b");
             if (!f) {
                 emit("ERR: cannot open the staged file for modcrypt");
@@ -618,7 +526,7 @@ int nds_process_staged(const char *path, int ops,
             }
             emit("modcrypt areas done");
             if (outcome && info.modcrypt != "unknown") {
-                outcome->modcrypt = want_decrypt ? "decrypted" : "encrypted";
+                outcome->modcrypt = "decrypted";
             }
         }
     }
