@@ -42,12 +42,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int): String
+    private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): String
 
     private external fun nativeProcessNds(
         inFd: Int,
         outFd: Int,
         tmpDir: String,
+        seedDbPath: String,
         originalName: String,
         ops: Int,
         progress: NativeProgressCallback?,
@@ -115,6 +116,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
                 8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
                 9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+                24 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
                 else -> DecryptResult.Failure("Engine error code $rc")
             }
         }
@@ -131,9 +133,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
         runCatching {
+            ensureSeedDb()
+            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@runCatching null
-            pfd.use { NdsInfo.fromNative(nativeNdsInfo(it.fd)) }
+            pfd.use {
+                NdsInfo.fromNative(
+                    nativeNdsInfo(it.fd, seedDbFile().absolutePath, tmpDir.absolutePath)
+                )
+            }
         }.getOrNull()
     }
 
@@ -145,6 +153,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult = withContext(Dispatchers.IO) {
+        ensureSeedDb()
         val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
         runNative(
             input = input,
@@ -157,6 +166,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     inFd,
                     outFd,
                     tmpDir,
+                    seedDbFile().absolutePath,
                     originalName,
                     ops,
                     pcb,
@@ -171,6 +181,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 21 -> DecryptResult.Failure("This operation does not apply to this ROM")
                 22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
                 23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
+                24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
                 else -> DecryptResult.Failure("Engine error code $rc")
             }
         }
