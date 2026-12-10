@@ -122,6 +122,7 @@ class DecryptUiState {
     var metadata by mutableStateOf(DecryptMetadata())
     var gamePreview by mutableStateOf<GamePreview?>(null)
     var previewLoading by mutableStateOf(false)
+    var resolvingOutputName by mutableStateOf(false)
     var pendingTempFile by mutableStateOf<File?>(null)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
@@ -129,6 +130,7 @@ class DecryptUiState {
 
     fun resetRuntime() {
         isRunning = false
+        resolvingOutputName = false
         runningJob = null
         percent = 0
         status = ""
@@ -373,6 +375,34 @@ class DecryptUiState {
         }
     }
 
+    // Sniff the single input for output naming. The preview effect only covers
+    // SingleFile, and a Zip entry is only sniffed after the output is picked,
+    // so the save-as name must wait for this instead of trusting the file-name
+    // guess. Returns the cached info when the preview sniff already finished.
+    suspend fun sniffNdsInfoForNaming(ctx: Context): NdsInfo? {
+        ndsInfo?.let { return it }
+        val info = when (inputMode) {
+            InputMode.SingleFile -> {
+                val uri = singleFileUri ?: return null
+                runCatching { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+            }
+            InputMode.Zip -> {
+                val zipUri = pickedZipUri ?: return null
+                val firstEntry = zipEntryNames.firstOrNull() ?: return null
+                if (!isNdsEntryName(firstEntry)) {
+                    null
+                } else {
+                    withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry) }
+                }
+            }
+            else -> null
+        }
+        if (info != null) {
+            ndsInfo = info
+        }
+        return info
+    }
+
     fun startBatch(
         ctx: Context,
         appScope: CoroutineScope,
@@ -440,6 +470,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var metadata by state::metadata
     var gamePreview by state::gamePreview
     var previewLoading by state::previewLoading
+    var resolvingOutputName by state::resolvingOutputName
     val logLines = state.logLines
     var pendingTempFile by state::pendingTempFile
 
@@ -852,6 +883,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     }
 
                     val canStart = !isRunning &&
+                        !resolvingOutputName &&
                         (batchState?.value !is BatchState.Running) &&
                         !zipScanning &&
                         when (inputMode) {
@@ -866,19 +898,36 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                             if (isBatch) {
                                 pickOutputTree.launch(null)
                             } else {
+                                resolvingOutputName = true
+                                val clickedNdsFormat = ndsFormat
+                                val clickedFormat = format
+                                val clickedUseNds = useNdsForAction
+                                val clickedNamingFamily = namingNdsFamily
+                                val template = outputTemplateState.value
                                 val baseName = when (inputMode) {
                                     InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
                                     InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
                                     else -> null
                                 } ?: "decrypted"
-                                pickOutputFile.launch(
-                                    if (useNdsForAction) {
-                                        val effectiveNdsFormat = ndsInfo?.let { ndsFormat.effectiveFor(it) } ?: ndsFormat
-                                        applyTemplate(outputTemplateState.value, baseName, effectiveNdsFormat, namingNdsFamily)
-                                    } else {
-                                        applyTemplate(outputTemplateState.value, baseName, format)
+                                appScope.launch {
+                                    try {
+                                        val resolvedInfo = state.sniffNdsInfoForNaming(ctx)
+                                        val suggestedName = if (clickedUseNds || resolvedInfo != null) {
+                                            val effectiveNdsFormat = resolvedInfo?.let {
+                                                clickedNdsFormat.effectiveFor(it)
+                                            } ?: clickedNdsFormat
+                                            applyTemplate(
+                                                template, baseName, effectiveNdsFormat,
+                                                resolvedInfo?.family ?: clickedNamingFamily,
+                                            )
+                                        } else {
+                                            applyTemplate(template, baseName, clickedFormat)
+                                        }
+                                        pickOutputFile.launch(suggestedName)
+                                    } finally {
+                                        resolvingOutputName = false
                                     }
-                                )
+                                }
                             }
                         },
                     ) {
