@@ -24,9 +24,12 @@ The closed-source decrypt.exe shipped with the original Redux distribution
 has been replaced in this port by an open-source NCCH-flags patcher
 (native/patch/ncch_flags.c, MIT License).
 
-The DSi modcrypt code in this port was written for cia3ds-android from the
-GBATEK documentation (https://problemkaputt.de/gbatek.htm), using the
-bundled mbedTLS AES implementation above. It is cia3ds-android's own code,
-under the MIT License in LICENSE; only the vendored ndstool secure-area
-crypto above is GPL-licensed. The combined app is therefore distributed
-under GPL-3.0 (see COPYING), while the project's own code remains MIT.
+The DSi modcrypt AES-CTR transform in this port was written for
+cia3ds-android from the GBATEK documentation
+(https://problemkaputt.de/gbatek.htm), using the bundled mbedTLS AES
+implementation above. The SHA1-HMAC key and construction used for
+modcrypt state detection are taken from devkitPro ndstool
+(source/ndscreate.cpp, GPL-3.0), the same project as the vendored
+secure-area crypto above. The combined app is therefore distributed
+under GPL-3.0 (see COPYING), while cia3ds-android's own code remains
+MIT under LICENSE.
