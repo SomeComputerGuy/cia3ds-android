@@ -10,6 +10,10 @@ This product includes software developed by:
   licenses
 - mbedTLS 2.x (3DSGuy fork, vendored under ctrtool/deps/libmbedtls and
   makerom/deps/libmbedtls), Apache License 2.0
+- ndstool (https://github.com/devkitPro/ndstool), GNU GPL v3
+  Copyright (c) devkitPro contributors (vendored under
+  native/third_party/ndstool/; see the vendored sources for individual
+  authors)
 
 The bundled seeddb.bin is a community-maintained encryption-seed database
 maintained by ihavamac and contributors. The original Windows tool that
@@ -19,3 +23,10 @@ inspired this port is "Batch CIA 3DS Decryptor" by matiffeder, with the
 The closed-source decrypt.exe shipped with the original Redux distribution
 has been replaced in this port by an open-source NCCH-flags patcher
 (native/patch/ncch_flags.c, MIT License).
+
+The DSi modcrypt code in this port was written for cia3ds-android from the
+GBATEK documentation (https://problemkaputt.de/gbatek.htm), using the
+bundled mbedTLS AES implementation above. It is cia3ds-android's own code,
+under the MIT License in LICENSE; only the vendored ndstool secure-area
+crypto above is GPL-licensed. The combined app is therefore distributed
+under GPL-3.0 (see COPYING), while the project's own code remains MIT.

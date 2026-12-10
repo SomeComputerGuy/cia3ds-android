@@ -4,17 +4,23 @@
 [<img src="https://img.shields.io/github/v/release/Hinoaaaaaf212/cia3ds-android?style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/Hinoaaaaaf212/cia3ds-android/releases/latest)
 [<img src="https://img.shields.io/github/downloads/Hinoaaaaaf212/cia3ds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/Hinoaaaaaf212/cia3ds-android/releases)
 
-On-device decryption of Nintendo 3DS `.cia` and `.3ds` files. Inspired by the
+On-device decryption of Nintendo 3DS `.cia` and `.3ds` files and Nintendo
+DS/DSi `.nds`, `.dsi`, and `.srl` files. Inspired by the
 Windows-only [Batch CIA 3DS Decryptor Redux][inspiration], but a separate
 implementation: cia3ds-android wraps the same upstream `ctrtool` and `makerom`
 ([3DSGuy/Project_CTR][ctr]) in a native Android library, with its own Kotlin
 UI and an open-source replacement for the closed `decrypt.exe` the Windows
-tool depended on.
+tool depended on. NDS/DSi secure-area crypto uses the vendored `ndstool`
+sources (see License); DSi modcrypt is this app's own code.
 
 Targets phones, tablets, Android TV, and ARM-handheld devices like the
 Retroid Pocket and Odin. Output is a fully-decrypted `.cia` (or `.cci` for
 games) that installs in any 3DS emulator that accepts plaintext content
-(Citra, Lime3DS, [Azahar][azahar]).
+(Citra, Lime3DS, [Azahar][azahar]). For NDS/DSi files the output is a
+`.nds` (or `.srl` for DSi titles), decrypted by default, for emulators
+(melonDS, DeSmuME, NooDS), flashcarts, and TWiLight Menu++. Decrypted and
+re-encrypted DSi images keep the original RSA signature, so they are
+emulator/editing images, not for signature-checking hardware paths.
 
 ## Screenshots
 
@@ -26,7 +32,8 @@ games) that installs in any 3DS emulator that accepts plaintext content
 
 Stable and feature-complete. The full pipeline (ctrtool extract, NCCH-flags
 patch, makerom rebuild) works for `.cia` and `.3ds` input across game, DLC,
-update, system, and DSiWare titles. New features land occasionally; see the
+update, system, and DSiWare titles, and `.nds`/`.dsi`/`.srl` input is handled
+alongside it. New features land occasionally; see the
 [releases](https://github.com/Hinoaaaaaf212/cia3ds-android/releases) for what's
 changed.
 
@@ -46,7 +53,8 @@ cd cia3ds-android
 
 The first build pulls and compiles `ctrtool`, `makerom`, mbedTLS, libfmt,
 libyaml, libblz, libtoolchain, libnintendo-n3ds, and libbroadon-es from
-vendored sources under `native/third_party/Project_CTR/`. Expect 5–10
+vendored sources under `native/third_party/Project_CTR/`, plus ndstool from
+`native/third_party/ndstool/`. Expect 5–10
 minutes on first build per ABI; subsequent builds are incremental.
 
 The output APK is at `app/build/outputs/apk/debug/app-debug.apk`. Sideload
@@ -58,19 +66,25 @@ The app has a single **Decrypt** tab that handles one file or many.
 
 ### Single file
 
-1. Tap *Choose a .cia or .3ds file* and pick the file.
-2. Pick the output format: `.cia`, `.cci`, or `.3ds` (the latter two only
-   apply to game titles; DLC, updates, and system titles fall back to `.cia`
-   automatically with a warning).
+1. Tap *Choose a .cia, .3ds, .nds, .dsi, or .srl file* and pick the file.
+2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
+   latter two only apply to game titles; DLC, updates, and system titles
+   fall back to `.cia` automatically with a warning). For NDS/DSi files:
+   decrypted (the default), encrypted, decrypted and trimmed, or encrypted
+   and trimmed; NDS titles come out as `.nds` and DSi titles as `.srl`.
+   Formats that don't apply to the picked file are greyed out.
 3. Tap *Decrypt and save*, choose a destination filename, and watch
    progress on the right pane.
 
 ### Multiple files (zip)
 
 1. Tap *Choose a .zip file* and pick a zip containing one or more
-   `.cia`/`.3ds` files.
+   `.cia`/`.3ds`/`.nds`/`.dsi`/`.srl` files.
    - If the zip has one entry inside, it acts like a single file (save-as).
    - If it has multiple entries, the app switches to batch mode.
+   - A zip can mix 3DS and NDS/DSi entries: each entry is handled with its
+     own family's selected output format, and both selectors are shown when
+     a zip holds both.
 2. Pick the output format and the output structure:
    - *No folder*: outputs go directly into the folder you pick.
    - *Grouped*: outputs go into a new subfolder named after the zip.
@@ -94,7 +108,10 @@ them easier to navigate with a TV remote.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Third-party attributions in [NOTICE](NOTICE).
+The combined app is distributed under GPL-3.0, see [COPYING](COPYING): the
+vendored ndstool code is GPL-3.0. cia3ds-android's own existing code remains
+under the MIT License, see [LICENSE](LICENSE). Third-party attributions in
+[NOTICE](NOTICE).
 
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux
 [ctr]: https://github.com/3DSGuy/Project_CTR
