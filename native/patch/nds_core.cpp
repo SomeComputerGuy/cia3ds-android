@@ -174,7 +174,9 @@ int modcrypt_progress(void *ctx, int percent) {
  * (`header`/`fNDS` above, `card_hash`/`arg2`/`global3_*` in
  * encryption.cpp) and reseeds libc rand, so concurrent secure ops
  * would interleave on that state and corrupt each other's output.
- * Serialize run_secure_op; the app runs one job at a time anyway. */
+ * Serialize run_secure_op and verify_encrypted_secure (the only
+ * entries into the vendored code); the app runs one job at a time
+ * anyway. */
 std::mutex secure_area_mutex;
 
 int run_secure_op(const char *path, char opt) {
@@ -204,7 +206,12 @@ int verify_encrypted_secure(const char *path) {
     if (!ok) return -1;
     uint32_t gc;
     memcpy(&gc, gamecode, sizeof(gc));
-    return decrypt_arm9(gc, data);
+    { /* decrypt_arm9 reseeds the vendored card_hash/arg2 globals;
+         hold the same mutex as run_secure_op so a concurrent secure
+         op cannot interleave init2 state into this verification. */
+        std::lock_guard<std::mutex> lock(secure_area_mutex);
+        return decrypt_arm9(gc, data);
+    }
 }
 
 /* Recomputes the stored header CRC (0x15E) from the file's current
