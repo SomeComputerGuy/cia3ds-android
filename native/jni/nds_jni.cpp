@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "cancel_flag.h"
+#include "copy_file.h"
 #include "metadata_sniff.h"
 #include "nds_core.h"
 #include "twl_cia.h"
@@ -226,9 +227,12 @@ int extract_twl_srl(int fd, const std::string &seeddb_path,
     auto stage_progress = [&](int pct) {
         if (progress) progress(pct * 40 / 100);
     };
-    if (!nds_copy_fd_to_path(fd, (work + "/input.cia").c_str(),
-                             stage_progress, cancelled)) {
-        return (cancelled && cancelled()) ? 13 : 22;
+    CopyOutcome stage_out;
+    CopyOptions stage_opts;
+    stage_opts.progress = stage_progress;
+    stage_opts.cancelled = cancelled;
+    if (!copy_fd_to_path(fd, work + "/input.cia", stage_out, stage_opts)) {
+        return stage_out.cancelled ? 13 : 22;
     }
     if (progress) progress(40);
     int rc = twl_cia_extract_srl(work + "/input.cia", seeddb_path, work,
@@ -446,13 +450,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         auto staging_progress = [&](int pct) {
             progress.post(5 + pct * 35 / 100, "Staging input");
         };
-        if (!nds_copy_fd_to_path((int)inFd, staged.c_str(),
-                                 staging_progress, cancelled)) {
-            if (cancelled()) {
+        CopyOutcome stage_out;
+        CopyOptions stage_opts;
+        stage_opts.progress = staging_progress;
+        stage_opts.cancelled = cancelled;
+        if (!copy_fd_to_path((int)inFd, staged, stage_out, stage_opts)) {
+            if (stage_out.cancelled) {
                 sink.emit("Cancelled by user.");
                 return 13;
             }
-            sink.emit("ERR: failed to stage input (out of storage?)");
+            emit_copy_error(sink, "staging input to the working file",
+                            stage_out, false);
             return 22;
         }
     }
@@ -481,13 +489,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     auto saving_progress = [&](int pct) {
         progress.post(85 + pct * 15 / 100, "Saving output");
     };
-    if (!nds_copy_path_to_fd(staged.c_str(), (int)outFd, 0,
-                             saving_progress, cancelled)) {
-        if (cancelled()) {
+    CopyOutcome save_out;
+    CopyOptions save_opts;
+    save_opts.flush = true;
+    save_opts.progress = saving_progress;
+    save_opts.cancelled = cancelled;
+    if (!copy_path_to_fd(staged, (int)outFd, save_out, save_opts)) {
+        if (save_out.cancelled) {
             sink.emit("Cancelled by user.");
             return 13;
         }
-        sink.emit("ERR: writing the output failed (out of storage?)");
+        emit_copy_error(sink, "writing the output", save_out, true);
         return 22;
     }
 

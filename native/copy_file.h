@@ -1,0 +1,338 @@
+#pragma once
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+/* The one streaming-copy implementation for the whole native layer:
+ * the 3DS and NDS pipelines stage and write their files through here,
+ * and the .cci rebuild in cia3ds_jni.cpp streams its segments through
+ * the range variant. Everything is header-only and JNI-free so that
+ * patch/nds_core.cpp's neighbours in jni/ can share it.
+ *
+ * Offset contract (the same for every caller):
+ *  - Whole-file copies read their source sequentially from its
+ *    current offset and write their destination sequentially at its
+ *    current offset. They never seek either fd and never truncate
+ *    the destination: the caller positions the source (Kotlin opens
+ *    the input at offset 0 and the pread-based sniffs leave it
+ *    there) and opens the output truncated ("rwt"). A pipe-backed
+ *    SAF fd therefore works as a source or a destination exactly
+ *    like a regular file.
+ *  - Range copies are the one exception on the source side: they
+ *    pread an explicit [start, start+len) range and leave the
+ *    source offset alone, so they need a seekable source. They are
+ *    only used on regular files the caller opened itself (the NCSD
+ *    being rebuilt and its carved partitions). The destination is
+ *    still written sequentially at its current offset.
+ *
+ * Copies retry EINTR, handle short writes, and verify the byte
+ * count: a regular-file source (or a range) that delivers fewer
+ * bytes than it holds fails as a read error instead of silently
+ * truncating the destination. `flush` in CopyOptions asks for an
+ * fdatasync of a regular destination before success is reported, so
+ * delayed writeback errors from FUSE/SAF providers (out of space,
+ * filesystem file-size limits) surface here instead of at the
+ * caller's close; only final-output copies set it -- scratch
+ * staging copies in the app cache are deleted when the job ends and
+ * must not pay for a multi-gigabyte flush. Destination files opened
+ * here are also close-checked (a failed close is a flush-phase
+ * error). The helpers never close a caller-owned fd.
+ *
+ * On failure `error` is the errno that stopped the copy, `phase`
+ * says where (open/read/write/flush; a destination close failure
+ * counts as flush), and `copied`/`total` say how far it got (total
+ * is the source size when the source is a regular file, else 0;
+ * range copies accumulate into an outcome the caller presets).
+ * Callers turn this into the log line and user message with
+ * emit_copy_error; the copy helpers themselves stay quiet. */
+
+enum class CopyPhase { None, Open, Read, Write, Flush };
+
+struct CopyOutcome {
+    bool ok = false;
+    bool cancelled = false;
+    int error = 0;
+    CopyPhase phase = CopyPhase::None;
+    uint64_t copied = 0;
+    uint64_t total = 0;
+};
+
+/* Optional hooks, all off by default: `flush` fdatasyncs a regular
+ * destination at the end (final-output copies only), `progress`
+ * receives 0..100 over the bytes copied (only when the total is
+ * known), `cancelled` aborts the copy between chunks. */
+struct CopyOptions {
+    bool flush = false;
+    std::function<void(int)> progress;
+    std::function<bool()> cancelled;
+};
+
+namespace copy_file_detail {
+
+inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
+    size_t written = 0;
+    while (written < size) {
+        ssize_t n = write(fd, buf + written, size - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) { out.error = EIO; out.phase = CopyPhase::Write; return false; }
+        if (n < 0) { out.error = errno; out.phase = CopyPhase::Write; return false; }
+        written += (size_t)n;
+        out.copied += (uint64_t)n;
+    }
+    return true;
+}
+
+/* Regular destination fds get an fdatasync so delayed errors surface
+ * here. Pipes and other non-regular fds have nothing to flush. A
+ * provider that cannot fdatasync a regular file has nothing to
+ * flush either; real delayed errors (ENOSPC, EFBIG, EIO) still fail. */
+inline bool flush_dest(int fd, CopyOutcome &out) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return true;
+    if (!S_ISREG(st.st_mode)) return true;
+    while (fdatasync(fd) != 0) {
+        if (errno == EINTR) continue;
+        if (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS) return true;
+        out.error = errno;
+        out.phase = CopyPhase::Flush;
+        return false;
+    }
+    return true;
+}
+
+/* Appends to out.copied. With use_pread, reads exactly `expected`
+ * bytes from range_start on; otherwise reads to EOF and, when
+ * expected (the caller's recorded source size) is non-zero, checks
+ * that many bytes arrived. */
+inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
+                      const CopyOptions &opts, uint64_t expected,
+                      bool use_pread, uint64_t range_start) {
+    constexpr size_t kBuf = 256 * 1024;
+    std::unique_ptr<char[]> buf(new char[kBuf]);
+    const uint64_t start_copied = out.copied;
+    for (;;) {
+        if (opts.cancelled && opts.cancelled()) {
+            out.cancelled = true;
+            out.error = ECANCELED;
+            return false;
+        }
+        size_t want = kBuf;
+        uint64_t range_off = out.copied - start_copied;
+        if (use_pread) {
+            if (range_off >= expected) break;
+            want = (size_t)std::min<uint64_t>(kBuf, expected - range_off);
+        }
+        ssize_t n;
+        do {
+            n = use_pread ? pread(in_fd, buf.get(), want,
+                                  (off_t)(range_start + range_off))
+                          : read(in_fd, buf.get(), want);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
+        if (n == 0) break;
+        if (!write_all(out_fd, buf.get(), (size_t)n, out)) return false;
+        if (opts.progress && out.total > 0) {
+            opts.progress((int)(out.copied * 100 / out.total));
+        }
+    }
+    if (expected > 0 && out.copied - start_copied != expected) {
+        out.error = EIO;
+        out.phase = CopyPhase::Read;
+        return false;
+    }
+    return true;
+}
+
+inline uint64_t regular_size(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    return (uint64_t)st.st_size;
+}
+
+inline int open_dest(const std::string &path, CopyOutcome &out) {
+    int dest = open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE | O_CLOEXEC, 0600);
+    if (dest < 0) { out.error = errno; out.phase = CopyPhase::Open; }
+    return dest;
+}
+
+/* Closes a destination file opened here; a close failure after a
+ * clean copy is a flush-phase error (buffered writeback can fail
+ * there). An earlier copy failure keeps its own error. */
+inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
+    if (close(dest) == 0) return ok;
+    if (ok) {
+        out.error = errno;
+        out.phase = CopyPhase::Flush;
+        return false;
+    }
+    return false;
+}
+
+} // namespace copy_file_detail
+
+inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
+                            const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    if (fd < 0) { out.error = EBADF; return false; }
+    out.total = copy_file_detail::regular_size(fd);
+    int dest = copy_file_detail::open_dest(path, out);
+    if (dest < 0) return false;
+    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, out.total, false, 0);
+    if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
+    out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
+    return out.ok;
+}
+
+inline bool copy_fd_to_fd(int in_fd, int out_fd, CopyOutcome &out,
+                          const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    if (in_fd < 0 || out_fd < 0) { out.error = EBADF; return false; }
+    out.total = copy_file_detail::regular_size(in_fd);
+    bool ok = copy_file_detail::copy_loop(in_fd, out_fd, out, opts, out.total,
+                                          false, 0);
+    if (ok && opts.flush) ok = copy_file_detail::flush_dest(out_fd, out);
+    out.ok = ok;
+    return ok;
+}
+
+inline bool copy_path_to_fd(const std::string &path, int fd, CopyOutcome &out,
+                            const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    if (fd < 0) { out.error = EBADF; return false; }
+    int in = open(path.c_str(), O_RDONLY | O_LARGEFILE | O_CLOEXEC);
+    if (in < 0) { out.error = errno; out.phase = CopyPhase::Open; return false; }
+    out.total = copy_file_detail::regular_size(in);
+    bool ok = copy_file_detail::copy_loop(in, fd, out, opts, out.total, false, 0);
+    if (ok && opts.flush) ok = copy_file_detail::flush_dest(fd, out);
+    close(in);
+    out.ok = ok;
+    return ok;
+}
+
+/* Appends [start, start+len) of src_fd (pread; the source offset is
+ * left alone) to out_fd sequentially. Accumulates into `out` instead
+ * of resetting it: the caller zeroes it, presets out.total for
+ * progress and the final byte count, calls this once per segment,
+ * and finishes a regular final output with copy_flush_fd. Never
+ * flushes itself. */
+inline bool copy_range_to_fd(int src_fd, uint64_t start, uint64_t len,
+                             int out_fd, CopyOutcome &out,
+                             const CopyOptions &opts = {}) {
+    if (src_fd < 0 || out_fd < 0) { out.error = EBADF; return false; }
+    return copy_file_detail::copy_loop(src_fd, out_fd, out, opts, len, true, start);
+}
+
+inline bool copy_range_to_path(int src_fd, uint64_t start, uint64_t len,
+                               const std::string &path, CopyOutcome &out,
+                               const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    if (src_fd < 0) { out.error = EBADF; return false; }
+    out.total = len;
+    int dest = copy_file_detail::open_dest(path, out);
+    if (dest < 0) return false;
+    bool ok = copy_file_detail::copy_loop(src_fd, dest, out, opts, len, true, start);
+    if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
+    out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
+    return out.ok;
+}
+
+/* Flushes a finished final-output fd: fdatasync on a regular file,
+ * nothing to do for a pipe. */
+inline bool copy_flush_fd(int fd, CopyOutcome &out) {
+    if (fd < 0) { out.error = EBADF; out.phase = CopyPhase::Flush; return false; }
+    out.ok = copy_file_detail::flush_dest(fd, out);
+    return out.ok;
+}
+
+/* One accurate line for a failed copy -- what stopped it, in which
+ * phase, how far it got -- plus the remedy that matches that errno
+ * in that phase. `dest_is_output` says whether the destination was
+ * the caller's picked output (true) or a scratch staging file in
+ * the app cache (false); read failures always blame the source,
+ * never the destination. `sink` needs emit(const std::string &) and
+ * emitf(const char *, ...) (both JNI LogSinks qualify). */
+template <typename Sink>
+void emit_copy_error(const Sink &sink, const char *what, const CopyOutcome &out,
+                     bool dest_is_output) {
+    const char *phase = "copy";
+    switch (out.phase) {
+        case CopyPhase::Open: phase = "open"; break;
+        case CopyPhase::Read: phase = "read"; break;
+        case CopyPhase::Write: phase = "write"; break;
+        case CopyPhase::Flush: phase = "flush"; break;
+        case CopyPhase::None: break;
+    }
+    sink.emitf("ERR: %s failed during %s after %lld of %lld bytes: %s (errno %d).",
+               what, phase, (long long)out.copied, (long long)out.total,
+               strerror(out.error), out.error);
+    if (out.phase == CopyPhase::Read) {
+        sink.emit("The source could not be read in full (it changed, was "
+                  "truncated, or became unreachable). Re-pick the input "
+                  "file and try again.");
+        return;
+    }
+    if (out.phase == CopyPhase::Flush) {
+        sink.emit("The data was copied but could not be flushed to the "
+                  "destination, so it may not have reached the storage.");
+    }
+    const std::string dest = dest_is_output
+        ? "The output you picked"
+        : "The app's internal storage (the working copy kept there)";
+    switch (out.error) {
+        case ENOSPC:
+            sink.emit(dest + " ran out of free storage. Free up space" +
+                      std::string(dest_is_output
+                          ? ", or pick an output on a drive with more room."
+                          : " on internal storage (or clear the app cache) "
+                            "and try again. The output you picked was not "
+                            "written to yet."));
+            break;
+        case EFBIG:
+            if (dest_is_output) {
+                sink.emit(dest + " refused the file size (FAT32 cards cannot "
+                        "hold files of 4 GiB or more). Pick internal storage "
+                        "or an exFAT card instead.");
+            } else {
+                sink.emit(dest + " refused the file size. Free up space on "
+                        "internal storage and try again.");
+            }
+            break;
+        case EACCES:
+        case EPERM:
+            sink.emit(dest + " is no longer writable. " +
+                      std::string(dest_is_output
+                          ? "Pick the output again and allow write access."
+                          : "Try again; if it keeps failing, clear the app "
+                            "cache from Android settings and retry."));
+            break;
+        case EIO:
+            sink.emit(dest + " reported an I/O error. " +
+                      std::string(dest_is_output
+                          ? "Reconnect the storage (card removed, unplugged, "
+                            "or failing) and try again."
+                          : "Free up space and try again."));
+            break;
+        default:
+            sink.emit(dest_is_output
+                      ? "Free up space and pick the output again."
+                      : "Free up space and try again.");
+            break;
+    }
+}

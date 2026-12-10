@@ -77,21 +77,6 @@ int nds_process_staged(const char *path, int ops,
                        const std::function<bool()> &cancelled,
                        NdsOutcome *outcome);
 
-/* Streaming copies used for staging and for writing the result out.
- * Both need seekable fds and fail (false) on ones that are not:
- * fd_to_path reads fd from offset 0 and leaves its position where
- * it was; path_to_fd truncates fd and rewrites it from 0.
- * progress, when set, receives 0..100 of the bytes copied; cancelled,
- * when set, aborts the copy (the partial file is left behind for the
- * caller to remove). path_to_fd stops after max_len bytes when
- * max_len != 0. */
-bool nds_copy_fd_to_path(int fd, const char *path,
-                         const std::function<void(int)> &progress,
-                         const std::function<bool()> &cancelled);
-bool nds_copy_path_to_fd(const char *path, int fd, uint64_t max_len,
-                         const std::function<void(int)> &progress,
-                         const std::function<bool()> &cancelled);
-
 /* Operation bits (same values as the Kotlin constants). Bits 2 and 8
  * are invalid: there is no re-encryption. */
 enum {

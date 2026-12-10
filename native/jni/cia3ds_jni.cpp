@@ -205,37 +205,6 @@ bool rmtree(const std::string &path) {
     return ok;
 }
 
-/* One accurate line for a failed copy: what errno stopped it and how far
- * it got, plus the remedy that actually matches that errno. */
-void emit_copy_error(const LogSink &sink, const char *what, const CopyOutcome &out) {
-    sink.emitf("ERR: %s failed after %lld of %lld bytes: %s (errno %d).",
-               what, (long long)out.copied, (long long)out.total,
-               strerror(out.error), out.error);
-    switch (out.error) {
-        case ENOSPC:
-            sink.emit("The destination ran out of free storage. Free up space, "
-                      "or pick an output on a drive with more room.");
-            break;
-        case EFBIG:
-            sink.emit("The destination filesystem refused the file size "
-                      "(FAT32 cards cannot hold files of 4 GiB or more). "
-                      "Pick internal storage or an exFAT card instead.");
-            break;
-        case EACCES:
-        case EPERM:
-            sink.emit("The destination folder is no longer writable. "
-                      "Pick the output again and allow write access.");
-            break;
-        case EIO:
-            sink.emit("The destination reported an I/O error (card removed, "
-                      "unplugged, or failing storage). Reconnect it and try again.");
-            break;
-        default:
-            sink.emit("Free up space and pick the output again.");
-            break;
-    }
-}
-
 std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
     if (inFd < 0) return "";
@@ -347,36 +316,6 @@ uint32_t rd_u32_le_at(const uint8_t *p) {
          | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-bool copy_file_range_to_path(int fd, uint64_t start, uint64_t len,
-                             const std::string &path) {
-    int out = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
-    if (out < 0) {
-        LOGE("open %s for write: %s", path.c_str(), strerror(errno));
-        return false;
-    }
-    constexpr size_t kBuf = 256 * 1024;
-    std::unique_ptr<char[]> buf(new char[kBuf]);
-    uint64_t done = 0;
-    bool ok = true;
-    while (done < len) {
-        size_t want = (size_t)std::min<uint64_t>(kBuf, len - done);
-        ssize_t r = pread(fd, buf.get(), want, (off_t)(start + done));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { ok = false; break; }
-        ssize_t w = 0;
-        while (w < r) {
-            ssize_t k = write(out, buf.get() + w, (size_t)(r - w));
-            if (k < 0 && errno == EINTR) continue;
-            if (k <= 0) { ok = false; break; }
-            w += k;
-        }
-        if (!ok) break;
-        done += (uint64_t)r;
-    }
-    close(out);
-    return ok && done == len;
-}
-
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
                            std::vector<Partition> &out) {
@@ -397,7 +336,8 @@ bool carve_ncsd_partitions(const std::string &input_path,
         char name[32];
         snprintf(name, sizeof(name), "c.%04x.%08x", i, i);
         std::string dst = contents_dir + "/" + name;
-        if (!copy_file_range_to_path(fd, off, len, dst)) { failed = true; break; }
+        CopyOutcome copy_out;
+        if (!copy_range_to_path(fd, off, len, dst, copy_out)) { failed = true; break; }
         Partition p;
         p.path = dst;
         p.slot = i;
@@ -409,69 +349,40 @@ bool carve_ncsd_partitions(const std::string &input_path,
     return any && !failed;
 }
 
-bool write_all(int fd, const void *data, size_t size) {
-    const uint8_t *p = static_cast<const uint8_t *>(data);
-    size_t written = 0;
-    while (written < size) {
-        ssize_t n = write(fd, p + written, size - written);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        written += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-bool copy_range_to_fd(int src_fd, uint64_t start, uint64_t len, int out_fd) {
-    constexpr size_t kBuf = 256 * 1024;
-    std::unique_ptr<uint8_t[]> buf(new uint8_t[kBuf]);
-    uint64_t copied = 0;
-    while (copied < len) {
-        size_t want = static_cast<size_t>(
-            std::min<uint64_t>(kBuf, len - copied));
-        ssize_t n = pread(src_fd, buf.get(), want,
-                          static_cast<off_t>(start + copied));
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || !write_all(out_fd, buf.get(), static_cast<size_t>(n))) {
-            return false;
-        }
-        copied += static_cast<uint64_t>(n);
-    }
-    return true;
-}
-
-bool copy_file_to_fd_exact(const std::string &path, uint64_t expected_size,
-                           int out_fd) {
-    int fd = open(path.c_str(), O_RDONLY | O_LARGEFILE);
-    if (fd < 0) return false;
-    struct stat st{};
-    bool ok = fstat(fd, &st) == 0
-           && static_cast<uint64_t>(st.st_size) == expected_size
-           && copy_range_to_fd(fd, 0, expected_size, out_fd);
-    close(fd);
-    return ok;
-}
-
 // Rebuilding an NCSD via makerom first creates a CIA and then loads that whole
 // multi-gigabyte file into memory for CIA-to-CCI conversion. That is not viable
 // on Android. The decrypted partitions have exactly the same sizes as the
 // originals, so preserve the source NCSD byte-for-byte and stream each updated
-// partition back into its original slot instead.
+// partition back into its original slot instead. Segments go through the
+// shared copy helper's range copy (pread from the source files opened here,
+// sequential writes to the caller's fd, which is never seeked or truncated
+// here so a pipe-backed SAF output works), accumulate into `out` (total preset
+// to the NCSD size), and the finished final output is flushed once at the end.
 bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
                                const std::vector<Partition> &partitions,
-                               int out_fd) {
-    int src_fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
-    if (src_fd < 0) return false;
+                               int out_fd, CopyOutcome &out,
+                               const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    int src_fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE | O_CLOEXEC);
+    if (src_fd < 0) {
+        out.error = errno;
+        out.phase = CopyPhase::Open;
+        return false;
+    }
 
     struct stat src_st{};
     uint8_t hdr[0x100];
-    bool ok = fstat(src_fd, &src_st) == 0
-           && src_st.st_size >= 0x200
-           && pread_full_at(src_fd, hdr, sizeof(hdr), 0x100)
-           && memcmp(hdr, "NCSD", 4) == 0;
-    if (!ok) {
+    bool header_ok = fstat(src_fd, &src_st) == 0
+                  && src_st.st_size >= 0x200
+                  && pread_full_at(src_fd, hdr, sizeof(hdr), 0x100)
+                  && memcmp(hdr, "NCSD", 4) == 0;
+    if (!header_ok) {
+        out.error = EIO;
+        out.phase = CopyPhase::Read;
         close(src_fd);
         return false;
     }
+    out.total = (uint64_t)src_st.st_size;
 
     struct Region {
         uint64_t offset;
@@ -481,17 +392,17 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
     std::vector<Region> regions;
     uint32_t block_size = static_cast<uint32_t>(0x200u) << hdr[0x8E];
     for (const auto &partition : partitions) {
-        if (partition.slot < 0 || partition.slot >= 8) {
-            close(src_fd);
-            return false;
+        const uint8_t *entry = nullptr;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        if (partition.slot >= 0 && partition.slot < 8) {
+            entry = hdr + 0x20 + partition.slot * 8;
+            offset = static_cast<uint64_t>(rd_u32_le_at(entry)) * block_size;
+            size = static_cast<uint64_t>(rd_u32_le_at(entry + 4)) * block_size;
         }
-        const uint8_t *entry = hdr + 0x20 + partition.slot * 8;
-        uint64_t offset = static_cast<uint64_t>(rd_u32_le_at(entry))
-                        * block_size;
-        uint64_t size = static_cast<uint64_t>(rd_u32_le_at(entry + 4))
-                      * block_size;
-        if (size == 0 || offset > static_cast<uint64_t>(src_st.st_size)
-            || size > static_cast<uint64_t>(src_st.st_size) - offset) {
+        if (!entry || size == 0 || offset > out.total || size > out.total - offset) {
+            out.error = EIO;
+            out.phase = CopyPhase::Read;
             close(src_fd);
             return false;
         }
@@ -502,59 +413,73 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
                   return a.offset < b.offset;
               });
 
-    if (lseek(out_fd, 0, SEEK_SET) == static_cast<off_t>(-1)) {
-        close(src_fd);
-        return false;
-    }
-    // File-picker destinations are normally already truncated. This also
-    // handles replacing an existing larger file when the provider supports it.
-    (void)ftruncate(out_fd, 0);
-
     uint64_t cursor = 0;
+    bool ok = true;
     for (const auto &region : regions) {
-        if (region.offset < cursor
-            || !copy_range_to_fd(src_fd, cursor, region.offset - cursor, out_fd)
-            || !copy_file_to_fd_exact(region.partition->path, region.size,
-                                      out_fd)) {
+        if (region.offset < cursor) {
+            out.error = EIO;
+            out.phase = CopyPhase::Read;
             ok = false;
             break;
         }
+        ok = copy_range_to_fd(src_fd, cursor, region.offset - cursor, out_fd,
+                              out, opts);
+        if (!ok) break;
+        int part_fd = open(region.partition->path.c_str(),
+                           O_RDONLY | O_LARGEFILE | O_CLOEXEC);
+        if (part_fd < 0) {
+            out.error = errno;
+            out.phase = CopyPhase::Open;
+            ok = false;
+            break;
+        }
+        struct stat part_st{};
+        if (fstat(part_fd, &part_st) != 0
+            || (uint64_t)part_st.st_size != region.size) {
+            out.error = EIO;
+            out.phase = CopyPhase::Read;
+            close(part_fd);
+            ok = false;
+            break;
+        }
+        ok = copy_range_to_fd(part_fd, 0, region.size, out_fd, out, opts);
+        close(part_fd);
+        if (!ok) break;
         cursor = region.offset + region.size;
     }
-    uint64_t input_size = static_cast<uint64_t>(src_st.st_size);
-    if (ok) ok = copy_range_to_fd(src_fd, cursor, input_size - cursor, out_fd);
+    if (ok) {
+        ok = copy_range_to_fd(src_fd, cursor, out.total - cursor, out_fd, out, opts);
+    }
     close(src_fd);
-    return ok;
+    if (!ok) {
+        out.ok = false;
+        return false;
+    }
+    if (out.copied != out.total) {
+        out.error = EIO;
+        out.phase = CopyPhase::Read;
+        out.ok = false;
+        return false;
+    }
+    return copy_flush_fd(out_fd, out);
 }
 
 bool splice_region(const std::string &part_path,
                    uint64_t dst_offset,
                    const std::string &src_path) {
-    int src = open(src_path.c_str(), O_RDONLY | O_LARGEFILE);
+    int src = open(src_path.c_str(), O_RDONLY | O_LARGEFILE | O_CLOEXEC);
     if (src < 0) return false;
-    int dst = open(part_path.c_str(), O_WRONLY | O_LARGEFILE);
+    int dst = open(part_path.c_str(), O_WRONLY | O_LARGEFILE | O_CLOEXEC);
     if (dst < 0) { close(src); return false; }
+    /* Scratch partition file we own: position it at the splice offset,
+     * then stream sequentially (the shared helper never seeks its
+     * destination). No flush: the file lives in the work dir and is
+     * deleted with it. */
     if (lseek(dst, (off_t)dst_offset, SEEK_SET) == (off_t)-1) {
         close(src); close(dst); return false;
     }
-    constexpr size_t kBuf = 256 * 1024;
-    std::vector<char> buf(kBuf);
-    ssize_t n;
-    bool ok = true;
-    for (;;) {
-        n = read(src, buf.data(), kBuf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        ssize_t w = 0;
-        while (w < n) {
-            ssize_t k = write(dst, buf.data() + w, (size_t)(n - w));
-            if (k < 0 && errno == EINTR) continue;
-            if (k <= 0) { ok = false; break; }
-            w += k;
-        }
-        if (!ok) break;
-    }
-    if (n < 0) ok = false;
+    CopyOutcome out;
+    bool ok = copy_fd_to_fd(src, dst, out);
     close(src);
     close(dst);
     return ok;
@@ -884,10 +809,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         progress.post(100, "Already decrypted; nothing to do.");
         sink.emit("input is already decrypted; copying input to output");
         CopyOutcome copy_out;
-        if (!copy_fd_to_fd(inFd, outFd, copy_out)) {
-            emit_copy_error(sink, "copy of input to output fd", copy_out);
-            sink.emit("The file is already decrypted and the engine tried to copy it to");
-            sink.emit("the output you picked, but the write failed.");
+        CopyOptions copy_opts;
+        copy_opts.flush = true;
+        if (!copy_fd_to_fd(inFd, outFd, copy_out, copy_opts)) {
+            emit_copy_error(sink, "copy of input to output fd", copy_out, true);
             return 4;
         }
         rmtree(work);
@@ -912,8 +837,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             progress.post(5, "Staging input");
             CopyOutcome copy_out;
             if (!copy_fd_to_path(inFd, input_path, copy_out)) {
-                emit_copy_error(sink, "staging input to work file", copy_out);
-                sink.emit("Free up space and re-pick the input file.");
+                emit_copy_error(sink, "staging input to work file", copy_out, false);
                 return 2;
             }
             input_path_for_tools = input_path;
@@ -971,10 +895,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         progress.post(100, "Already decrypted; nothing to do.");
         sink.emit("input is already decrypted; copying input to output");
         CopyOutcome copy_out;
-        if (!copy_path_to_fd(input_path_for_tools, outFd, copy_out)) {
-            emit_copy_error(sink, "copy of input to output fd", copy_out);
-            sink.emit("The file is already decrypted and the engine tried to copy it to");
-            sink.emit("the output you picked, but the write failed.");
+        CopyOptions copy_opts;
+        copy_opts.flush = true;
+        if (!copy_path_to_fd(input_path_for_tools, outFd, copy_out, copy_opts)) {
+            emit_copy_error(sink, "copy of input to output fd", copy_out, true);
             return 4;
         }
         rmtree(work);
@@ -1203,13 +1127,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (bail_if_cancelled()) return 13;
         progress.post(80, "Rebuilding 3DS");
         sink.emit("rebuild: streaming decrypted partitions into the original NCSD layout");
-        if (!stream_rebuilt_ncsd_to_fd(input_path_for_tools, partitions, outFd)) {
-            sink.emit("ERR: could not write the rebuilt 3DS to the chosen output.");
-            sink.emit("Most common reasons:");
-            sink.emit("  - The destination ran out of free storage.");
-            sink.emit("  - The destination folder is no longer writable.");
-            sink.emit("  - The source file changed while decryption was running.");
-            sink.emit("Free up space, re-pick the input, and try again.");
+        CopyOutcome rebuild_out;
+        CopyOptions rebuild_opts;
+        rebuild_opts.cancelled = [&]() { return cancelled(); };
+        rebuild_opts.progress = [&](int pct) {
+            progress.post(80 + pct * 19 / 100, "Rebuilding 3DS");
+        };
+        if (!stream_rebuilt_ncsd_to_fd(input_path_for_tools, partitions, outFd,
+                                       rebuild_out, rebuild_opts)) {
+            if (rebuild_out.cancelled) {
+                sink.emit("Cancelled by user.");
+                return 13;
+            }
+            emit_copy_error(sink, "rebuild of the 3DS image to the output fd",
+                            rebuild_out, true);
             return 8;
         }
         struct stat source_st{};
@@ -1292,9 +1223,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     progress.post(90, "Saving output");
     CopyOutcome copy_out;
-    if (!copy_path_to_fd(final_input, outFd, copy_out)) {
-        emit_copy_error(sink, "copy of result to caller fd", copy_out);
-        sink.emit("The decrypt finished, but writing the output to the file you picked failed.");
+    CopyOptions copy_opts;
+    copy_opts.flush = true;
+    if (!copy_path_to_fd(final_input, outFd, copy_out, copy_opts)) {
+        emit_copy_error(sink, "copy of result to caller fd", copy_out, true);
         rmtree(work);
         return 8;
     }
