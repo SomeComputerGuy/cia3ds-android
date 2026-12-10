@@ -315,7 +315,21 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     if ((unitcode & 2) && rd_u32_le(hdr + 0x210) != 0) {
         used = rd_u32_le(hdr + 0x210);
     }
-    out.trim_size = used;
+    /* A retail dump carries the 0x88-byte Download Play RSA signature
+     * ("ac" + 0x0001) right past the used size; trimming to the used
+     * size alone would drop it, and single-card Download Play needs
+     * it. Keep the block when it is there in full; used_size below
+     * still reports the header value. */
+    uint64_t trim_size = used;
+    if (used >= 0x4000 && (uint64_t)used + 0x88 <= out.file_size) {
+        uint8_t sig[4];
+        if (!pread_full(fd, sig, sizeof(sig), used)) return 22;
+        if (sig[0] == 0x61 && sig[1] == 0x63 && sig[2] == 0x01 &&
+            sig[3] == 0x00) {
+            trim_size += 0x88;
+        }
+    }
+    out.trim_size = trim_size;
     /* The header is 0x4000 bytes, so a used size below that would trim
      * the ROM to a non-ROM; like a zero used size it means trim is
      * unavailable, and used_size then reports the file size (a used

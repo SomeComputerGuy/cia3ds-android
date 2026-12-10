@@ -22,12 +22,14 @@ struct NdsInfo {
                                // "none" (unknown = header HMAC digests
                                // match neither the stored nor the
                                // decrypted ARM9i/ARM7i bytes)
-    uint64_t used_size = 0;    // what trim cuts to (file_size when trim
-                               // is unavailable)
+    uint64_t used_size = 0;    // header used size (0x210 or 0x80 rule;
+                               // file_size when trim is unavailable)
     uint64_t file_size = 0;
     uint32_t unitcode = 0;
     uint32_t arm9_rom_offset = 0;
-    uint64_t trim_size = 0;    // raw used size (0x210 or 0x80 rule)
+    uint64_t trim_size = 0;    // where trim cuts: the used size, plus
+                               // the 0x88 Download Play signature block
+                               // when one follows it
     bool trim_available = false;
     bool modcrypt_present = false;
     bool header_crc_ok = true;   // stored header CRC (0x15E) matches the
