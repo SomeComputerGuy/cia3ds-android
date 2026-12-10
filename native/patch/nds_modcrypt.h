@@ -56,9 +56,10 @@ enum NdsModcryptState {
  * The ARM9i digest is checked over the ARM9i binary (header 0x1C0 /
  * 0x1CC) and the ARM7i digest over the ARM7i binary (0x1D0 / 0x1DC);
  * the decrypted form XORs the overlap with modcrypt areas 1 / 2. A
- * binary with size 0, or one lying outside file_size, gives no
- * evidence. Returns 0 with *state_out set (UNKNOWN on any read
- * failure), EINVAL for NULL arguments. */
+ * binary with size 0, one lying outside file_size, or one overlapped
+ * by no modcrypt area (its stored and decrypted forms are then
+ * identical) gives no evidence. Returns 0 with *state_out set (UNKNOWN
+ * on any read failure), EINVAL for NULL arguments. */
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               uint64_t file_size,
                               enum NdsModcryptState *state_out);

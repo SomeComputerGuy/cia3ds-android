@@ -456,6 +456,21 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
             (uint64_t)region_off + region_size > file_size) {
             continue;   /* no evidence from this binary */
         }
+        /* A binary overlapped by no modcrypt area has identical stored
+         * and decrypted forms, so its digest match (e.g. a plain ARM7i
+         * when only part of ARM9i is modcrypted) says nothing about the
+         * areas' state. Any overlap, even partial, still counts. */
+        int overlaps = 0;
+        for (int a = 0; a < 2 && !overlaps; a++) {
+            if (areas[a].size == 0) continue;
+            uint64_t area_begin = areas[a].offset;
+            uint64_t area_end = area_begin + areas[a].size;
+            overlaps = area_begin < (uint64_t)region_off + region_size &&
+                       (uint64_t)region_off < area_end;
+        }
+        if (!overlaps) {
+            continue;   /* no evidence from this binary */
+        }
         int stored_match = 0;
         int decrypted_match = 0;
         if (binary_digest_matches(fd, header, region_off, region_size,
