@@ -82,11 +82,11 @@ jobs:
       - name: Name the APK after the tag
         run: |
           cp app/build/outputs/apk/release/app-release.apk \
-             "app/build/outputs/apk/release/cia3ds-${GITHUB_REF_NAME}.apk"
+             "app/build/outputs/apk/release/cia3dsnds-${GITHUB_REF_NAME}.apk"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           body_path: release-notes/${{ github.ref_name }}.md
           files: |
-            app/build/outputs/apk/release/cia3ds-*.apk
+            app/build/outputs/apk/release/cia3dsnds-*.apk
