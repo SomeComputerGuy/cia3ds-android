@@ -8,7 +8,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_output_naming_title">Output filename</string>
     <string name="settings_output_naming_template_label">Template</string>
-    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim for NDS, srl/srl-trim for DSi). The extension is added automatically.</string>
+    <string name="settings_output_naming_help">Variables: {name} = input filename without extension, {format} = output format (cia/cci/3ds for 3DS; nds/nds-trim/dsi/dsi-trim for NDS/DSi). The extension is added automatically.</string>
     <string name="settings_output_naming_example">Example: %1$s</string>
     <string name="settings_output_naming_reset">Reset to default</string>
 
@@ -45,7 +45,8 @@
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
-    <string name="format_desc_nds_decrypted">.%1$s: secure area decrypted (DSi modcrypt decrypted where present). For emulators and editing.</string>
+    <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
+    <string name="nds_trimmed">Trimmed</string>
     <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
     <string name="nds_badge_nds">NDS</string>
     <string name="nds_badge_dsi_enhanced">DSi-enhanced</string>

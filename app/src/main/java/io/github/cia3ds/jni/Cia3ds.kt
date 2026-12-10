@@ -479,25 +479,28 @@ data class NdsInfo(
     }
 }
 
-enum class NdsOutputFormat(
-    val tokenSuffix: String,
-    val trimmed: Boolean,
-) {
-    Decrypted("", false),
-    DecryptedTrimmed("-trim", true);
+enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
+    Nds("nds", false),
+    NdsTrimmed("nds", true),
+    Dsi("dsi", false),
+    DsiTrimmed("dsi", true);
 
-    fun extension(family: NdsFamily?): String =
-        if (family?.isDsi == true) "srl" else "nds"
+    fun token(): String = if (trimmed) "$extension-trim" else extension
 
-    fun token(family: NdsFamily?): String =
-        (if (family?.isDsi == true) "srl" else "nds") + tokenSuffix
+    fun withExtension(extension: String): NdsOutputFormat =
+        entries.first { it.extension == extension && it.trimmed == trimmed }
+
+    fun withTrimmed(trimmed: Boolean): NdsOutputFormat =
+        entries.first { it.extension == extension && it.trimmed == trimmed }
 
     fun opsFor(info: NdsInfo): Int {
         var ops = 0
-        if (info.secure != NdsAreaState.None) {
+        if (info.secure != NdsAreaState.None && info.secure != NdsAreaState.Decrypted) {
             ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
-        if (info.family.isDsi && info.modcrypt != NdsAreaState.None) {
+        if (info.family.isDsi && info.modcrypt != NdsAreaState.None &&
+            info.modcrypt != NdsAreaState.Decrypted
+        ) {
             ops = ops or Cia3ds.NDS_OP_MODCRYPT_DECRYPT
         }
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM

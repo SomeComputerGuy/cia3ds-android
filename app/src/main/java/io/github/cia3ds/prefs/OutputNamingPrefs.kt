@@ -6,7 +6,6 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
-import io.github.cia3ds.jni.NdsFamily
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 
@@ -28,8 +27,8 @@ fun saveOutputTemplate(ctx: Context, template: String) {
 fun applyTemplate(template: String, name: String, format: OutputFormat): String =
     applyTemplate(template, name, format.extension, format.extension)
 
-fun applyTemplate(template: String, name: String, format: NdsOutputFormat, family: NdsFamily?): String =
-    applyTemplate(template, name, format.token(family), format.extension(family))
+fun applyTemplate(template: String, name: String, format: NdsOutputFormat): String =
+    applyTemplate(template, name, format.token(), format.extension)
 
 fun applyTemplate(template: String, name: String, token: String, extension: String): String {
     val raw = template.takeIf { it.isNotBlank() } ?: DEFAULT_OUTPUT_TEMPLATE

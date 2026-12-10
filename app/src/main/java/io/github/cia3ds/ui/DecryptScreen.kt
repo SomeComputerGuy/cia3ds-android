@@ -13,8 +13,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -111,7 +109,7 @@ class DecryptUiState {
     var zipScanning by mutableStateOf(false)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
-    var ndsFormat by mutableStateOf(NdsOutputFormat.Decrypted)
+    var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
     var ndsInfo by mutableStateOf<NdsInfo?>(null)
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
@@ -203,7 +201,7 @@ class DecryptUiState {
             if (resolvedNdsInfo != null) {
                 ndsInfo = resolvedNdsInfo
                 val infoLine = "nds: family=${resolvedNdsInfo.family.token} secure=${resolvedNdsInfo.secure.token} " +
-                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${capturedNdsFormat.token(resolvedNdsInfo.family)}"
+                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${capturedNdsFormat.token()}"
                 logLines += infoLine
                 LogStream.append(infoLine)
             }
@@ -278,9 +276,7 @@ class DecryptUiState {
                             runningJob = null
                             status = when (val r = upd.result) {
                                 is DecryptResult.Success -> ctx.getString(
-                                    if (resolvedNdsInfo != null &&
-                                        capturedNdsFormat == NdsOutputFormat.DecryptedTrimmed
-                                    ) {
+                                    if (resolvedNdsInfo != null && capturedNdsFormat.trimmed) {
                                         R.string.single_done_trimmed
                                     } else {
                                         R.string.single_done
@@ -443,7 +439,6 @@ class DecryptUiState {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     val ctx = LocalContext.current
@@ -758,14 +753,11 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         InputMode.None -> false
                     }
                     val bothRows = showThreeDsRow && showNdsRow
-                    val chipFamily = ndsInfo?.family ?: singleGuessFamily ?: zipGuessFamily ?: NdsFamily.Nds
-                    val ndsExt = ndsFormat.extension(chipFamily)
                     val useNdsForAction = when (inputMode) {
                         InputMode.SingleFile -> showNdsRow
                         InputMode.Zip -> zipEntryNames.firstOrNull()?.let { isNdsEntryName(it) } == true
                         InputMode.None -> false
                     }
-                    val namingNdsFamily = ndsInfo?.family ?: singleGuessFamily ?: zipGuessFamily
                     if (!bothRows) {
                         Text(
                             stringResource(R.string.format_label),
@@ -810,33 +802,34 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
-                        FlowRow(
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            NdsOutputFormat.entries.forEach { f ->
-                                FilterChip(
-                                    selected = ndsFormat == f,
-                                    onClick = { ndsFormat = f },
-                                    label = {
-                                        Text(
-                                            when (f) {
-                                                NdsOutputFormat.Decrypted -> ".$ndsExt"
-                                                NdsOutputFormat.DecryptedTrimmed -> ".$ndsExt trim"
-                                            }
-                                        )
-                                    },
-                                )
-                            }
+                            FilterChip(
+                                selected = ndsFormat.extension == "nds",
+                                onClick = { ndsFormat = ndsFormat.withExtension("nds") },
+                                label = { Text(".nds") },
+                            )
+                            FilterChip(
+                                selected = ndsFormat.extension == "dsi",
+                                onClick = { ndsFormat = ndsFormat.withExtension("dsi") },
+                                label = { Text(".dsi") },
+                            )
+                            FilterChip(
+                                selected = ndsFormat.trimmed,
+                                onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
+                                label = { Text(stringResource(R.string.nds_trimmed)) },
+                            )
                         }
                         Text(
                             text = stringResource(
-                                when (ndsFormat) {
-                                    NdsOutputFormat.Decrypted -> R.string.format_desc_nds_decrypted
-                                    NdsOutputFormat.DecryptedTrimmed -> R.string.format_desc_nds_trimmed
+                                if (ndsFormat.trimmed) {
+                                    R.string.format_desc_nds_trimmed
+                                } else {
+                                    R.string.format_desc_nds_decrypted
                                 },
-                                ndsExt,
+                                ndsFormat.extension,
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -894,7 +887,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                 val clickedNdsFormat = ndsFormat
                                 val clickedFormat = format
                                 val clickedUseNds = useNdsForAction
-                                val clickedNamingFamily = namingNdsFamily
                                 val clickedGeneration = state.inputGeneration
                                 val template = outputTemplateState.value
                                 val baseName = when (inputMode) {
@@ -907,10 +899,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                                         val resolvedInfo = state.sniffNdsInfoForNaming(ctx, clickedGeneration)
                                         if (state.inputGeneration != clickedGeneration) return@launch
                                         val suggestedName = if (clickedUseNds || resolvedInfo != null) {
-                                            applyTemplate(
-                                                template, baseName, clickedNdsFormat,
-                                                resolvedInfo?.family ?: clickedNamingFamily,
-                                            )
+                                            applyTemplate(template, baseName, clickedNdsFormat)
                                         } else {
                                             applyTemplate(template, baseName, clickedFormat)
                                         }
@@ -1476,7 +1465,7 @@ private suspend fun buildBatchItemsForZip(
         val entryIsNds = isNdsEntryName(entryFileName)
         val sniffedInfo = if (entryIsNds) sniffNdsEntry(ctx, zipUri, entryName) else null
         val outName = if (sniffedInfo != null) {
-            applyTemplate(template, baseName, ndsFormat, sniffedInfo.family)
+            applyTemplate(template, baseName, ndsFormat)
         } else {
             applyTemplate(template, baseName, format)
         }

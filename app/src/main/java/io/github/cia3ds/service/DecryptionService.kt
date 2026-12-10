@@ -47,7 +47,7 @@ class DecryptionService : Service() {
     private val _state = MutableStateFlow<BatchState>(BatchState.Idle)
     val state: StateFlow<BatchState> = _state.asStateFlow()
 
-    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Decrypted) {
+    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds) {
         if (batchJob?.isActive == true) return
         startForegroundCompat(items.size, 0, 0)
         _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
