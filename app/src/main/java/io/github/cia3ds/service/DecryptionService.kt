@@ -13,10 +13,12 @@ import androidx.core.app.NotificationCompat
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
+import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.NCSD_SPACE_HEADROOM_MULTIPLIER
+import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
@@ -45,7 +47,7 @@ class DecryptionService : Service() {
     private val _state = MutableStateFlow<BatchState>(BatchState.Idle)
     val state: StateFlow<BatchState> = _state.asStateFlow()
 
-    fun startBatch(items: List<BatchItem>, format: OutputFormat) {
+    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Decrypted) {
         if (batchJob?.isActive == true) return
         startForegroundCompat(items.size, 0, 0)
         _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
@@ -98,11 +100,57 @@ class DecryptionService : Service() {
                             Uri.fromFile(tmp)
                         }
                     }
+                    val ndsInfo = engine.ndsInfo(inputUri)
+                    suspend fun runEngine(): DecryptResult {
+                        val info = ndsInfo
+                        return if (info != null) {
+                            val requestedNdsFormat = item.ndsFormat ?: ndsFormat
+                            val effectiveNdsFormat = requestedNdsFormat.effectiveFor(info)
+                            if (effectiveNdsFormat != requestedNdsFormat) {
+                                val line = "Saved as ${effectiveNdsFormat.token(info.family)} " +
+                                    "(cannot save as ${requestedNdsFormat.token(info.family)}: no secure area in this ROM)."
+                                currentLog += line
+                                LogStream.append(line)
+                                publish()
+                            }
+                            engine.processNds(
+                                input = inputUri,
+                                output = item.output,
+                                ops = effectiveNdsFormat.opsFor(info),
+                                originalName = item.displayName,
+                                progressEmit = { pct, _ ->
+                                    currentPercent = pct
+                                    publish()
+                                },
+                                logEmit = { line ->
+                                    currentLog += line
+                                    if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
+                                    publish()
+                                },
+                            )
+                        } else {
+                            engine.decrypt(
+                                input = inputUri,
+                                output = item.output,
+                                format = format,
+                                originalName = item.displayName,
+                                progressEmit = { pct, _ ->
+                                    currentPercent = pct
+                                    publish()
+                                },
+                                logEmit = { line ->
+                                    currentLog += line
+                                    if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
+                                    publish()
+                                },
+                            )
+                        }
+                    }
                     when (val space = checkFreeSpace(
                         this@DecryptionService,
                         item.inputSizeBytes,
                         item.output,
-                        spaceHeadroomMultiplier(item.displayName, format),
+                        spaceHeadroomMultiplier(item.displayName, format, ndsInfo != null),
                     )) {
                         is SpaceCheckResult.Low -> {
                             val err = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available)
@@ -123,45 +171,15 @@ class DecryptionService : Service() {
                             val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
                             android.util.Log.i(TAG, msg)
                             LogStream.append(msg)
-                            runCatching {
-                                engine.decrypt(
-                                    input = inputUri,
-                                    output = item.output,
-                                    format = format,
-                                    originalName = item.displayName,
-                                    progressEmit = { pct, _ ->
-                                        currentPercent = pct
-                                        publish()
-                                    },
-                                    logEmit = { line ->
-                                        currentLog += line
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                        publish()
-                                    },
-                                )
-                            }.getOrElse { DecryptResult.Failure(it.message ?: "crash") }
+                            runCatching { runEngine() }
+                                .getOrElse { DecryptResult.Failure(it.message ?: "crash") }
                         }
                         SpaceCheckResult.Unknown -> {
                             val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
                             android.util.Log.w(TAG, msg)
                             LogStream.append(msg)
-                            runCatching {
-                                engine.decrypt(
-                                    input = inputUri,
-                                    output = item.output,
-                                    format = format,
-                                    originalName = item.displayName,
-                                    progressEmit = { pct, _ ->
-                                        currentPercent = pct
-                                        publish()
-                                    },
-                                    logEmit = { line ->
-                                        currentLog += line
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
-                                        publish()
-                                    },
-                                )
-                            }.getOrElse { DecryptResult.Failure(it.message ?: "crash") }
+                            runCatching { runEngine() }
+                                .getOrElse { DecryptResult.Failure(it.message ?: "crash") }
                         }
                     }
                 } finally {
@@ -313,6 +331,7 @@ data class BatchItem(
     val output: Uri,
     val displayName: String,
     val inputSizeBytes: Long = 0L,
+    val ndsFormat: NdsOutputFormat? = null,
 )
 
 sealed interface BatchSource {
@@ -342,7 +361,8 @@ sealed interface BatchState {
     ) : BatchState
 }
 
-private fun spaceHeadroomMultiplier(name: String, format: OutputFormat): Double {
+private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false): Double {
+    if (isNds) return NDS_SPACE_HEADROOM_MULTIPLIER
     val lower = name.lowercase()
     return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER
@@ -350,7 +370,6 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat): Double 
         SPACE_HEADROOM_MULTIPLIER
     }
 }
-
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
