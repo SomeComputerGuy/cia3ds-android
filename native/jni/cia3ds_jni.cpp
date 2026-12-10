@@ -237,6 +237,14 @@ struct CiaInfo {
     int info_rc = 0;
 };
 
+/* DSiWare (TWL) titles carry bit 47 of the title id
+ * (is_twl_title_id in metadata_sniff.h, the same test sniffing
+ * and ctrtool use). */
+bool is_twl_title_id_hex(const std::string &title_id_hex) {
+    if (title_id_hex.size() < 16) return false;
+    return is_twl_title_id(strtoull(title_id_hex.c_str(), nullptr, 16));
+}
+
 CiaKind classify_kind(const std::string &title_id_hex) {
     if (title_id_hex.size() < 8) return CiaKind::Unknown;
     std::string hi = title_id_hex.substr(0, 8);
@@ -248,7 +256,7 @@ CiaKind classify_kind(const std::string &title_id_hex) {
     if (hi == "00040010" || hi == "0004001b" || hi == "00040030"
         || hi == "0004009b" || hi == "000400db" || hi == "00040130"
         || hi == "00040138") return CiaKind::System;
-    if (hi == "00048005" || hi == "0004800f" || hi == "00048004")
+    if (is_twl_title_id_hex(title_id_hex))
         return CiaKind::TWL;
     return CiaKind::Unknown;
 }
@@ -269,7 +277,8 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
     sink.emitf("[ctrtool --info exit=%d]", rc);
     out.info_rc = rc;
 
-    std::regex tid_re(R"(Title\s+[iI][dD]\s*:\s*([0-9a-fA-F]{16}))");
+    // ctrtool prints "TitleId:" (no space).
+    std::regex tid_re(R"(Title\s*[iI][dD]\s*:\s*([0-9a-fA-F]{16}))");
     std::smatch m;
     if (std::regex_search(text, m, tid_re)) {
         out.title_id = m[1].str();
@@ -872,6 +881,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             sink.emit("Pick a still-encrypted .cia, .3ds or .cci and try again.");
             rmtree(work);
             return 12;
+        }
+
+        /* Sniffing failed but ctrtool still identified the title.
+         * A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
+         * it must not enter the NCCH pipeline below either. */
+        if (is_twl_title_id_hex(info.title_id)) {
+            sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
+            rmtree(work);
+            return 24;
         }
     }
 

@@ -124,7 +124,7 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     // TWL titles carry bit 47 of the title id (DSiWare); their content
     // is an SRL with no NCCH header, so the NCCH check below cannot
     // tell a decrypted one apart. For TWL the TMD record decides.
-    out.is_twl_cia = ((title_id >> 47) & 1) == 1;
+    out.is_twl_cia = is_twl_title_id(title_id);
     format_title_id(title_id, out.title_id);
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)title_version);
@@ -196,5 +196,5 @@ int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {
     if ((uint64_t)len < title_off + 8) return -1;
     uint64_t title_id = rd_u64_be(data + (size_t)title_off);
     // Same test as sniff_cia: TWL titles carry bit 47 of the title id.
-    return ((title_id >> 47) & 1) == 1 ? 1 : 0;
+    return is_twl_title_id(title_id) ? 1 : 0;
 }

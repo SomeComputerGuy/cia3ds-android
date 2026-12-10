@@ -4,15 +4,22 @@
 #include <cstdint>
 #include <string>
 
+/* DSiWare (TWL) titles carry bit 47 of the title id (the same test
+ * ctrtool's CiaProcess::isTwlTitle uses); a TWL CIA's content is an
+ * SRL, not an NCCH. */
+inline bool is_twl_title_id(uint64_t title_id) {
+    return ((title_id >> 47) & 1) == 1;
+}
+
 struct SniffedMetadata {
     std::string title_id;
     std::string title_version;
     bool already_decrypted = false;
     bool is_3ds = false;
     bool valid = false;
-    // DSiWare (TWL) CIA: the TMD title id has bit 47 set (the same test
-    // ctrtool's CiaProcess::isTwlTitle uses). Its single content is an
-    // SRL, not an NCCH, so callers handle it through the NDS path.
+    // DSiWare (TWL) CIA: is_twl_title_id on the TMD title id. Its
+    // single content is an SRL, not an NCCH, so callers handle it
+    // through the NDS path.
     bool is_twl_cia = false;
     std::string content0_sha256;  // lowercase hex of TMD content 0's hash
 };
