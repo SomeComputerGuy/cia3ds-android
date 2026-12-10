@@ -18,14 +18,14 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia, .3ds, .cci, .nds, .dsi, .srl, or .zip.</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 
     <string name="single_title">Decrypt one file</string>
-    <string name="single_pick">Choose a .cia, .3ds, .cci, .nds, .dsi or .srl file</string>
+    <string name="single_pick">Choose .cia/.3ds/.cci/.nds/.dsi/.srl</string>
     <string name="action_clear">Clear</string>
     <string name="single_pick_help">Decrypts one file.</string>
     <string name="single_pick_rejected_zip">That is a .zip. Use the "Choose a .zip file" button instead.</string>
-    <string name="single_pick_rejected_other">Pick a .cia, .3ds, .cci, .nds, .dsi or .srl file.</string>
+    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
     <string name="preview_reading">Reading game info…</string>
     <string name="batch_pick_zip_help">Decrypts every .cia/.3ds/.cci/.nds/.dsi/.srl inside the zip.</string>
     <string name="single_save_as">Decrypt and save…</string>
@@ -64,7 +64,7 @@
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
     <string name="batch_idle">No folder selected.</string>
-    <string name="batch_no_files">No .cia, .3ds, .cci, .nds, .dsi or .srl files found in this folder.</string>
+    <string name="batch_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this folder.</string>
     <string name="batch_zip_output_label">ZIP output</string>
     <string name="batch_zip_flat">No folder</string>
     <string name="batch_zip_grouped">Grouped</string>
