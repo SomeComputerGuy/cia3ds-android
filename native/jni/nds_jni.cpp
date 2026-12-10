@@ -266,14 +266,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
             return new_string_or_empty(env, "");
         }
-        auto cancelled = []() -> bool {
-            return g_cancel.load(std::memory_order_relaxed);
-        };
+        /* The info sniff is not a cancellable job: pass no cancel
+         * callback, so a stale g_cancel left behind by a cancelled job
+         * cannot make the sniff fail. The flag stays set for the next
+         * nativeProcessNds, which honours (and consumes) it. */
         std::string srl_path;
         int rc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
                                  std::function<void(const std::string &)>(),
-                                 std::function<void(int)>(), cancelled,
-                                 srl_path);
+                                 std::function<void(int)>(),
+                                 std::function<bool()>(), srl_path);
         if (rc != 0) return new_string_or_empty(env, "");
         NdsInfo info;
         int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
