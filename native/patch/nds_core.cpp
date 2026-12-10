@@ -496,9 +496,8 @@ int nds_process_staged(const char *path, int ops,
         nds_modcrypt_areas(hdr, areas);
         if (!nds_modcrypt_areas_sane(areas, info.file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
-            emit("ERR: a modcrypt area overlaps the header, the secure "
-                 "area or the other modcrypt area, or lies outside "
-                 "the file");
+            emit("ERR: a modcrypt area overlaps the header or the "
+                 "secure area, or lies outside the file");
             return 22;
         }
     }

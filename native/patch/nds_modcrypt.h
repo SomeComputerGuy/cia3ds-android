@@ -22,10 +22,11 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 
 /* Reports whether a pair of modcrypt descriptors describes regions
  * that are safe to transform: every area with a nonzero size must lie
- * inside the file, at or after the 0x4000-byte header, clear of the
- * other area, and (when secure_present) clear of the secure area at
- * 0x4000..0x8000. Adjacent areas are fine; size-0 descriptors are
- * unused and skipped. Returns 1 when sane, 0 otherwise. */
+ * inside the file, at or after the 0x4000-byte header, and (when
+ * secure_present) clear of the secure area at 0x4000..0x8000. The two
+ * areas may overlap each other (GBATEK, "Modcrypt (AES-CTR)"); applying
+ * both XORs their shared bytes with both keystreams. Size-0 descriptors
+ * are unused and skipped. Returns 1 when sane, 0 otherwise. */
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
                             uint64_t file_size, int secure_present);
 
@@ -55,7 +56,8 @@ enum NdsModcryptState {
  * position is left alone). header must point to at least 0x4000 bytes.
  * The ARM9i digest is checked over the ARM9i binary (header 0x1C0 /
  * 0x1CC) and the ARM7i digest over the ARM7i binary (0x1D0 / 0x1DC);
- * the decrypted form XORs the overlap with modcrypt areas 1 / 2. A
+ * the decrypted form XORs every byte with the keystream of each
+ * modcrypt area overlapping it, mirroring nds_modcrypt_apply. A
  * binary with size 0, one lying outside file_size, or one overlapped
  * by no modcrypt area (its stored and decrypted forms are then
  * identical) gives no evidence. Returns 0 with *state_out set (UNKNOWN

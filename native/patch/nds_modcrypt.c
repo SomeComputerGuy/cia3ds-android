@@ -31,7 +31,6 @@
 #define MODCRYPT_AREA1_OFFSET 0x220u
 #define MODCRYPT_AREA2_OFFSET 0x228u
 #define MODCRYPT_AREA1_IV 0x300u
-#define MODCRYPT_AREA2_IV 0x314u
 #define MODCRYPT_KEY_Y 0x350u
 
 #define MODCRYPT_CHUNK 0x8000u
@@ -115,8 +114,10 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]) {
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
                             uint64_t file_size, int secure_present) {
     /* The header (0x0000..0x4000) and, when present, the secure area
-     * (0x4000..0x8000) are never rewritten by a modcrypt pass, and two
-     * overlapping areas would XOR their shared bytes twice. */
+     * (0x4000..0x8000) are never rewritten by a modcrypt pass. The two
+     * areas may overlap each other (GBATEK, "Modcrypt (AES-CTR)"):
+     * applying one then the other XORs their shared bytes with both
+     * keystreams, which is the defined transform. */
     const uint64_t secure_begin = SECURE_AREA_OFFSET;
     const uint64_t secure_end = secure_begin + SECURE_AREA_SIZE;
     for (int i = 0; i < 2; i++) {
@@ -126,12 +127,6 @@ int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
         if (begin < SECURE_AREA_OFFSET || end > file_size) return 0;
         if (secure_present && begin < secure_end && secure_begin < end) {
             return 0;
-        }
-        for (int j = i + 1; j < 2; j++) {
-            if (areas[j].size == 0) continue;
-            const uint64_t other_begin = areas[j].offset;
-            const uint64_t other_end = other_begin + areas[j].size;
-            if (begin < other_end && other_begin < end) return 0;
         }
     }
     return 1;
@@ -330,16 +325,17 @@ static void add_be128_u64(uint8_t ctr[16], uint64_t v) {
 }
 
 /* Streams the binary at [region_off, region_off+region_size) once,
- * feeding the stored form to one HMAC and the decrypted form (the
- * overlap with `area` XORed with its keystream, mirroring
- * nds_modcrypt_apply) to another. Sets *stored_match / *decrypted_match
- * when a form's digest equals the 20 bytes at header+digest_off.
- * Returns 0, or -1 on a read/crypto failure (caller treats the binary
- * as no evidence). */
+ * feeding the stored form to one HMAC and the decrypted form (every
+ * byte XORed with the keystream of each modcrypt area overlapping it,
+ * composing keystreams exactly as nds_modcrypt_apply applies the areas
+ * in turn) to another. Sets *stored_match / *decrypted_match when a
+ * form's digest equals the 20 bytes at header+digest_off. Returns 0,
+ * or -1 on a read/crypto failure (caller treats the binary as no
+ * evidence). */
 static int binary_digest_matches(int fd, const uint8_t *header,
                                  uint32_t region_off, uint32_t region_size,
-                                 const struct NdsModcryptArea *area,
-                                 uint32_t iv_off, uint32_t digest_off,
+                                 const struct NdsModcryptArea areas[2],
+                                 uint32_t digest_off,
                                  mbedtls_aes_context *aes,
                                  int *stored_match, int *decrypted_match) {
     struct HmacSha1 stored;
@@ -347,8 +343,6 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     uint8_t buf[HMAC_CHUNK];
     uint8_t dec[HMAC_CHUNK];
     uint8_t out[20];
-    uint64_t area_begin = area->offset;
-    uint64_t area_end = area_begin + area->size;
     int rc = 0;
 
     *stored_match = 0;
@@ -368,7 +362,10 @@ static int binary_digest_matches(int fd, const uint8_t *header,
             break;
         }
         memcpy(dec, buf, want);
-        if (area->size != 0) {
+        for (int a = 0; a < 2; a++) {
+            if (areas[a].size == 0) continue;
+            uint64_t area_begin = areas[a].offset;
+            uint64_t area_end = area_begin + areas[a].size;
             uint64_t seg = pos > area_begin ? pos : area_begin;
             uint64_t seg_end = pos + want < area_end ? pos + want : area_end;
             if (seg < seg_end) {
@@ -376,7 +373,7 @@ static int binary_digest_matches(int fd, const uint8_t *header,
                 size_t seg_len = (size_t)(seg_end - seg);
                 uint64_t rel = seg - area_begin;
                 uint8_t ctr[16];
-                reverse16(header + iv_off, ctr);
+                reverse16(header + MODCRYPT_AREA1_IV + (a ? 0x14 : 0), ctr);
                 add_be128_u64(ctr, rel / 16);
                 size_t intra = (size_t)(rel % 16);
                 size_t done = 0;
@@ -440,12 +437,9 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         uint32_t offset_field;
         uint32_t size_field;
         uint32_t digest_off;
-        uint32_t iv_off;
     } binaries[2] = {
-        {HEADER_ARM9I_OFFSET, HEADER_ARM9I_SIZE, HEADER_HMAC_ARM9I,
-         MODCRYPT_AREA1_IV},
-        {HEADER_ARM7I_OFFSET, HEADER_ARM7I_SIZE, HEADER_HMAC_ARM7I,
-         MODCRYPT_AREA2_IV},
+        {HEADER_ARM9I_OFFSET, HEADER_ARM9I_SIZE, HEADER_HMAC_ARM9I},
+        {HEADER_ARM7I_OFFSET, HEADER_ARM7I_SIZE, HEADER_HMAC_ARM7I},
     };
     int decrypted_evidence = 0;
     int encrypted_evidence = 0;
@@ -474,8 +468,7 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         int stored_match = 0;
         int decrypted_match = 0;
         if (binary_digest_matches(fd, header, region_off, region_size,
-                                  &areas[i], binaries[i].iv_off,
-                                  binaries[i].digest_off, &aes,
+                                  areas, binaries[i].digest_off, &aes,
                                   &stored_match, &decrypted_match) != 0) {
             continue;   /* read failure: no evidence */
         }
