@@ -976,12 +976,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                    info.title_version.empty() ? "0" : info.title_version.c_str());
 
         if (info.info_rc != 0 && info.title_id.empty()) {
-            sink.emit("ERR: ctrtool could not identify this file as a CIA or 3DS.");
+            sink.emit("ERR: ctrtool could not identify this file as a CIA, 3DS or CCI.");
             sink.emit("Most common reasons:");
             sink.emit("  - The file is already decrypted (re-running an output is a no-op).");
-            sink.emit("  - The file is not a Nintendo 3DS CIA/3DS at all.");
+            sink.emit("  - The file is not a Nintendo 3DS CIA/3DS/CCI at all.");
             sink.emit("  - The file is corrupt or truncated.");
-            sink.emit("Pick a still-encrypted .cia or .3ds and try again.");
+            sink.emit("Pick a still-encrypted .cia, .3ds or .cci and try again.");
             rmtree(work);
             return 12;
         }
@@ -1024,9 +1024,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     progress.post(20, "Extracting partitions");
     std::vector<Partition> partitions;
     if (info.is_3ds) {
-        sink.emit("input is NCSD/.3ds; carving partitions directly");
+        sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
         if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions)) {
-            sink.emit("ERR: could not carve NCCH partitions from this .3ds/NCSD file.");
+            sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
             sink.emit("  - The file is corrupt or truncated (incomplete dump).");
             sink.emit("  - The cartridge layout is unusual and unsupported.");
@@ -1080,7 +1080,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                 sink.emit("ERR: this file appears to already be decrypted.");
                 sink.emit("ctrtool extracted no encrypted partitions, which means the");
                 sink.emit("input has already been processed. Try installing it directly");
-                sink.emit("in your emulator, or pick a still-encrypted CIA/3DS file.");
+                sink.emit("in your emulator, or pick a still-encrypted CIA/3DS/CCI file.");
                 return 11;
             }
             if (any_c_prefix) {
@@ -1091,7 +1091,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             } else {
                 sink.emitf("ERR: ctrtool extracted files into %s, but none look like NCCH partitions.", contents_dir.c_str());
                 sink.emit("Most common reasons:");
-                sink.emit("  - The CIA/3DS is malformed or truncated.");
+                sink.emit("  - The CIA/3DS/CCI is malformed or truncated.");
                 sink.emit("  - The title uses an unusual layout the engine doesn't recognise.");
                 sink.emit("Try re-downloading the file, or pick a different one.");
             }
@@ -1107,7 +1107,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     auto emit_region_help = [&]() {
         sink.emit("Most common reasons:");
-        sink.emit("  - The CIA/3DS is malformed or truncated.");
+        sink.emit("  - The CIA/3DS/CCI is malformed or truncated.");
         sink.emit("  - The device ran out of free storage mid-decryption.");
         sink.emit("  - A required title key or seed is missing for this title id.");
         sink.emit("Try re-downloading the file, free up space, and try again.");

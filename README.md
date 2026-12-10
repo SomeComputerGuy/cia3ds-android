@@ -4,7 +4,7 @@
 [<img src="https://img.shields.io/github/v/release/Hinoaaaaaf212/cia3ds-android?style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/Hinoaaaaaf212/cia3ds-android/releases/latest)
 [<img src="https://img.shields.io/github/downloads/Hinoaaaaaf212/cia3ds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/Hinoaaaaaf212/cia3ds-android/releases)
 
-On-device decryption of Nintendo 3DS `.cia` and `.3ds` files and Nintendo
+On-device decryption of Nintendo 3DS `.cia`, `.3ds`, and `.cci` files and Nintendo
 DS/DSi `.nds`, `.dsi`, and `.srl` files. Inspired by the
 Windows-only [Batch CIA 3DS Decryptor Redux][inspiration], but a separate
 implementation: cia3ds-android wraps the same upstream `ctrtool` and `makerom`
@@ -31,7 +31,7 @@ are emulator/editing images, not for signature-checking hardware paths.
 ## Status
 
 Stable and feature-complete. The full pipeline (ctrtool extract, NCCH-flags
-patch, makerom rebuild) works for `.cia` and `.3ds` input across game, DLC,
+patch, makerom rebuild) works for `.cia`, `.3ds`, and `.cci` input across game, DLC,
 update, system, and DSiWare titles, and `.nds`/`.dsi`/`.srl` input is handled
 alongside it. New features land occasionally; see the
 [releases](https://github.com/Hinoaaaaaf212/cia3ds-android/releases) for what's
@@ -66,7 +66,7 @@ The app has a single **Decrypt** tab that handles one file or many.
 
 ### Single file
 
-1. Tap *Choose a .cia, .3ds, .nds, .dsi, or .srl file* and pick the file.
+1. Tap *Choose a .cia, .3ds, .cci, .nds, .dsi, or .srl file* and pick the file.
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
    latter two only apply to game titles; DLC, updates, and system titles
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
@@ -79,7 +79,7 @@ The app has a single **Decrypt** tab that handles one file or many.
 ### Multiple files (zip)
 
 1. Tap *Choose a .zip file* and pick a zip containing one or more
-   `.cia`/`.3ds`/`.nds`/`.dsi`/`.srl` files.
+   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files.
    - If the zip has one entry inside, it acts like a single file (save-as).
    - If it has multiple entries, the app switches to batch mode.
    - A zip can mix 3DS and NDS/DSi entries: each entry is handled with its

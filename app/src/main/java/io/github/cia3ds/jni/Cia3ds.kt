@@ -110,7 +110,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             when (rc) {
                 0 -> DecryptResult.Success
                 10, 11 -> DecryptResult.AlreadyDecrypted
-                12 -> DecryptResult.Failure("Not a recognised CIA/3DS (already decrypted, wrong file type, or corrupt)")
+                12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (already decrypted, wrong file type, or corrupt)")
                 13 -> DecryptResult.Failure("Cancelled by user")
                 6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
                 5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
@@ -435,6 +435,21 @@ enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     Cia("cia", false),
     Cci("cci", true),
     ThreeDs("3ds", true),
+}
+
+// A ".cci" is the same NCSD cartridge image as a ".3ds", just under the
+// other usual name, so input-name checks treat the two alike. Accepts a
+// plain file name or a zip entry path ("folder/game.cci").
+fun String.isThreeDsRomName(): Boolean {
+    val lower = substringAfterLast('/').lowercase()
+    return lower.endsWith(".cci") || lower.endsWith(".3ds")
+}
+
+// Every file name the single-file picker and incoming intents accept.
+fun String.isSupportedInputName(): Boolean {
+    val lower = substringAfterLast('/').lowercase()
+    return lower.endsWith(".cia") || lower.isThreeDsRomName() ||
+        lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl")
 }
 
 enum class NdsFamily(val display: String, val token: String) {

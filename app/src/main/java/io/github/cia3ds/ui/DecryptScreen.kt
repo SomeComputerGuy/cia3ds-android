@@ -75,6 +75,8 @@ import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
+import io.github.cia3ds.jni.isSupportedInputName
+import io.github.cia3ds.jni.isThreeDsRomName
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchSource
@@ -525,8 +527,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_zip)
                 return@rememberLauncherForActivityResult
             }
-            if (!lower.endsWith(".cia") && !lower.endsWith(".3ds") &&
-                !lower.endsWith(".nds") && !lower.endsWith(".dsi") && !lower.endsWith(".srl")) {
+            if (!lower.isSupportedInputName()) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_other)
                 return@rememberLauncherForActivityResult
             }
@@ -1150,8 +1151,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     zipScanning = false
                 }
             }
-            lower.endsWith(".cia") || lower.endsWith(".3ds") ||
-                lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl") -> {
+            lower.isSupportedInputName() -> {
                 runCatching {
                     ctx.contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
@@ -1488,8 +1488,7 @@ private fun listZipEntries(ctx: Context, uri: Uri): List<String> {
                 var entry = zin.nextEntry
                 while (entry != null) {
                     val n = entry.name.lowercase()
-                    if (!entry.isDirectory && (n.endsWith(".cia") || n.endsWith(".3ds") ||
-                        n.endsWith(".nds") || n.endsWith(".dsi") || n.endsWith(".srl"))) {
+                    if (!entry.isDirectory && n.isSupportedInputName()) {
                         out.add(entry.name)
                     }
                     zin.closeEntry()
@@ -1730,8 +1729,7 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: B
         // copy and the output, so the peak is three copies, not two.
         return if (fromZip) NDS_ZIP_SPACE_HEADROOM_MULTIPLIER else NDS_SPACE_HEADROOM_MULTIPLIER
     }
-    val lower = name.lowercase()
-    return if (lower.endsWith(".3ds") && format.useNcsdRebuild) {
+    return if (name.isThreeDsRomName() && format.useNcsdRebuild) {
         NCSD_SPACE_HEADROOM_MULTIPLIER
     } else {
         SPACE_HEADROOM_MULTIPLIER
@@ -1739,8 +1737,8 @@ private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: B
 }
 
 private fun isThreeDsEntryName(name: String): Boolean {
-    val lower = name.substringAfterLast('/').lowercase()
-    return lower.endsWith(".cia") || lower.endsWith(".3ds")
+    return name.isThreeDsRomName() ||
+        name.substringAfterLast('/').lowercase().endsWith(".cia")
 }
 
 private fun isNdsEntryName(name: String): Boolean {
