@@ -29,6 +29,7 @@ extern "C" {
 int makerom_main(int argc, char *argv[]);
 }
 
+#include "cancel_flag.h"
 #include "metadata_sniff.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
@@ -38,9 +39,11 @@ int ctrtool_main(int argc, char *argv[], char *envp[]);
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-namespace {
-
+/* Defined here, declared in cancel_flag.h so nds_jni.cpp can poll the
+ * same flag (nativeCancel sets it). */
 std::atomic<bool> g_cancel{false};
+
+namespace {
 
 enum class CiaKind {
     Game = 0,

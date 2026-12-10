@@ -201,22 +201,32 @@ target_compile_definitions(makerom_static PRIVATE
 )
 
 #-----------------------------------------------------------------------------
-# Our code: NCCH-flags patcher + JNI surface.
+# Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
+# ndstool sources below, DSi modcrypt in patch/nds_modcrypt.c) and the
+# JNI surface.
 #-----------------------------------------------------------------------------
+set(NDSTOOL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ndstool)
 add_library(cia3ds SHARED
     jni/cia3ds_jni.cpp
+    jni/nds_jni.cpp
     jni/metadata_sniff.cpp
     patch/ncch_flags.c
+    patch/nds_core.cpp
+    patch/nds_modcrypt.c
     patch/iconv_shim.c
+    ${NDSTOOL_ROOT}/source/encryption.cpp
+    ${NDSTOOL_ROOT}/source/crc.cpp
 )
 target_include_directories(cia3ds PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/patch
+    ${NDSTOOL_ROOT}/source
     ${CTRTOOL_ROOT}/src
     ${MAKEROM_ROOT}/src
 )
 target_link_libraries(cia3ds PRIVATE
     ctrtool_static
     makerom_static
+    mbedtls_static
     cia3ds_hw_aes_static
     log
     android
