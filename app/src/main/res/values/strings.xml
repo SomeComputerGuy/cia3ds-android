@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">CIA Decryptor</string>
+    <string name="app_name">CIA/NDS Decryptor</string>
     <string name="nav_decrypt">Decrypt</string>
     <string name="nav_settings">Settings</string>
     <string name="nav_about">About</string>
