@@ -24,9 +24,9 @@ are emulator/editing images, not for signature-checking hardware paths.
 
 ## Screenshots
 
-|                          Idle                          |                          Decrypting                          |
-| :----------------------------------------------------: | :----------------------------------------------------------: |
-| ![Decrypt screen, idle](docs/screenshots/single-idle.png) | ![Decrypt screen, decryption in progress](docs/screenshots/single-progress.png) |
+| Start | DS/DSi game | 3DS game |
+| :---: | :---: | :---: |
+| ![Decrypt screen, nothing picked](docs/screenshots/idle.png) | ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds.png) |
 
 ## Status
 
