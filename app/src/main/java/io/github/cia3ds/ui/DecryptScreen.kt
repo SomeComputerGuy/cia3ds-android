@@ -52,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -729,13 +730,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
+                val info = ndsInfo
                 if (inputMode == InputMode.SingleFile) {
-                    val info = ndsInfo
                     if (info != null) {
                         NdsPreviewCard(info)
                     } else {
                         GamePreviewCard(gamePreview, previewLoading)
                     }
+                } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
+                    // A single-entry zip sniffed as an NDS title gets
+                    // the card (banner icon included) instead.
+                    NdsPreviewCard(info)
                 } else {
                     MetadataLine(metadata)
                 }
@@ -1214,42 +1219,67 @@ private fun NdsPreviewCard(info: NdsInfo) {
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
-        Column(
+        Row(
             modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val title = info.bannerTitle.takeIf { it.isNotBlank() }
-                ?: info.title.takeIf { it.isNotBlank() }
-                ?: info.gamecode.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.nds_preview_unknown_title)
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (sub.isNotEmpty()) {
+            // Same 48dp slot as the 3DS card's icon; absent when the
+            // ROM has no banner icon, and then the card is text-only
+            // as before. FilterQuality.None keeps the 32x32 pixels
+            // sharp (nearest-neighbour) at 48dp.
+            val icon = info.icon
+            if (icon != null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = icon.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        filterQuality = FilterQuality.None,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+            }
+            Column {
+                val title = info.bannerTitle.takeIf { it.isNotBlank() }
+                    ?: info.title.takeIf { it.isNotBlank() }
+                    ?: info.gamecode.takeIf { it.isNotBlank() }
+                    ?: stringResource(R.string.nds_preview_unknown_title)
                 Text(
-                    text = sub,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-            val badge = when (info.family) {
-                NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
-                NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
-                NdsFamily.Nds -> null
-            }
-            if (badge != null) {
-                Text(
-                    text = badge,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.tertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (sub.isNotEmpty()) {
+                    Text(
+                        text = sub,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val badge = when (info.family) {
+                    NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
+                    NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
+                    NdsFamily.Nds -> null
+                }
+                if (badge != null) {
+                    Text(
+                        text = badge,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

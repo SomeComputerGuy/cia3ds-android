@@ -44,6 +44,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): String
 
+    private external fun nativeNdsIcon(inFd: Int): IntArray?
+
     private external fun nativeProcessNds(
         inFd: Int,
         outFd: Int,
@@ -137,10 +139,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@runCatching null
-            pfd.use {
-                NdsInfo.fromNative(
-                    nativeNdsInfo(it.fd, seedDbFile().absolutePath, tmpDir.absolutePath)
-                )
+            pfd.use { pfd ->
+                val info = NdsInfo.fromNative(
+                    nativeNdsInfo(pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath)
+                ) ?: return@use null
+                val pixels = runCatching { nativeNdsIcon(pfd.fd) }.getOrNull()
+                val icon = pixels?.takeIf { it.size == 32 * 32 }?.let { px ->
+                    Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                        setPixels(px, 0, 32, 0, 0, 32, 32)
+                    }
+                }
+                if (icon != null) info.copy(icon = icon) else info
             }
         }.getOrNull()
     }
@@ -466,6 +475,7 @@ data class NdsInfo(
     val bannerTitle: String = "",
     val secure: NdsAreaState = NdsAreaState.Unknown,
     val modcrypt: NdsAreaState = NdsAreaState.Unknown,
+    val icon: Bitmap? = null,
 ) {
     companion object {
         fun fromNative(raw: String?): NdsInfo? {

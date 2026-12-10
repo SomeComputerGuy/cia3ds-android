@@ -348,6 +348,60 @@ int nds_sniff_path(const char *path, NdsInfo &out) {
     return rc;
 }
 
+bool nds_banner_icon_fd(int fd, uint32_t *out_argb) {
+    if (fd < 0 || !out_argb) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    uint64_t file_size = (uint64_t)st.st_size;
+    if (file_size < 0x160) return false;
+    uint8_t at68[4];
+    if (!pread_full(fd, at68, sizeof(at68), 0x68)) return false;
+    /* The bitmap (0x200 bytes at banner+0x20) and the palette (0x20
+     * at banner+0x220) must lie inside the file; offset 0 means the
+     * ROM carries no banner. */
+    uint64_t banner_off = rd_u32_le(at68);
+    if (banner_off == 0 || banner_off + 0x240 > file_size) return false;
+    uint8_t banner[0x240];
+    if (!pread_full(fd, banner, sizeof(banner), banner_off)) return false;
+
+    auto expand5 = [](uint16_t c) -> uint32_t {
+        uint32_t v = c & 0x1F;
+        return (v << 3) | (v >> 2);
+    };
+    uint32_t palette[16];
+    palette[0] = 0;   // colour 0 is transparent, whatever its value
+    for (int i = 1; i < 16; i++) {
+        uint16_t c = rd_u16_le(banner + 0x220 + i * 2);
+        palette[i] = 0xFF000000u | (expand5(c) << 16) |
+                     (expand5(c >> 5) << 8) | expand5(c >> 10);
+    }
+    /* 4x4 tiles of 8x8 4bpp pixels, row-major; each tile byte holds
+     * two pixels, the left one in the low nibble (ndstool banner.cpp
+     * writes (right << 4) | left). */
+    for (int ty = 0; ty < 4; ty++) {
+        for (int tx = 0; tx < 4; tx++) {
+            const uint8_t *tile = banner + 0x20 + (ty * 4 + tx) * 32;
+            for (int y = 0; y < 8; y++) {
+                uint32_t *row = out_argb + (ty * 8 + y) * 32 + tx * 8;
+                for (int x = 0; x < 8; x += 2) {
+                    uint8_t byte = tile[y * 4 + x / 2];
+                    row[x] = palette[byte & 0x0F];
+                    row[x + 1] = palette[byte >> 4];
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool nds_banner_icon_path(const char *path, uint32_t *out_argb) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = nds_banner_icon_fd(fd, out_argb);
+    close(fd);
+    return ok;
+}
+
 std::string nds_format_info(const NdsInfo &info) {
     char sizebuf[64];
     std::string out;

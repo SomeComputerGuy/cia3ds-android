@@ -433,3 +433,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     progress.post(100, "Done");
     return 0;
 }
+
+/* The 32x32 banner icon as ARGB8888 ints, row-major, or null when the
+ * ROM has none in bounds. The fd is read from offset 0 (pread) and
+ * left alone, like nativeNdsInfo. */
+extern "C" JNIEXPORT jintArray JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeNdsIcon(
+    JNIEnv *env, jobject /*thiz*/, jint inFd) {
+    uint32_t pixels[32 * 32];
+    if (!nds_banner_icon_fd((int)inFd, pixels)) return nullptr;
+    jintArray out = env->NewIntArray(32 * 32);
+    if (!out) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    env->SetIntArrayRegion(out, 0, 32 * 32, (jint *)pixels);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(out);
+        return nullptr;
+    }
+    return out;
+}
