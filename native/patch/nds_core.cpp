@@ -1,8 +1,8 @@
 /* Shared NDS/DSi core: header sniffing plus the in-place secure-area
  * decrypt, modcrypt and trim transforms on a staged ROM copy. The
  * secure-area Blowfish work is the vendored devkitPro ndstool code
- * (native/third_party/ndstool); the header helpers below
- * (CalcHeaderCRC, CalcLogoCRC, DetectRomType) follow its header.cpp,
+ * (native/third_party/ndstool); the header helper below
+ * (DetectRomType) follows its header.cpp,
  * and the `header`/`fNDS` globals it uses are defined here and reset
  * on every call.
  */
@@ -31,17 +31,8 @@
 Header header;
 FILE *fNDS = nullptr;
 
-/* The three header helpers encryption.cpp needs, following devkitPro
- * ndstool's header.cpp (CalcHeaderCRC :26, CalcLogoCRC :34,
- * DetectRomType :42). */
-
-unsigned short CalcHeaderCRC(Header &h) {
-    return CalcCrc16((unsigned char *)&h, 0x15E);
-}
-
-unsigned short CalcLogoCRC(Header &h) {
-    return CalcCrc16((unsigned char *)&h + 0xC0, 156);
-}
+/* The header helper encryption.cpp needs, following devkitPro
+ * ndstool's header.cpp (DetectRomType :42). */
 
 int DetectRomType() {
     /* -1 on a failed read/seek: DecryptSecureArea treats anything
@@ -172,9 +163,9 @@ int modcrypt_progress(void *ctx, int percent) {
 }
 
 /* The vendored ndstool code keeps its state in process-wide globals
- * (`header`/`fNDS` above, `card_hash`/`arg2` in encryption.cpp) and
- * reseeds libc rand, so concurrent secure decrypts would interleave
- * on that state and corrupt each other's output. Serialize
+ * (`header`/`fNDS` above, `card_hash`/`arg2` in encryption.cpp), so
+ * concurrent secure decrypts would interleave on that state and
+ * corrupt each other's output. Serialize
  * run_secure_decrypt (the only entry into the vendored code); the
  * app runs one job at a time anyway. */
 std::mutex secure_area_mutex;

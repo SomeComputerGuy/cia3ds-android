@@ -11,11 +11,11 @@ License: GPL-3.0 (see COPYING).
 
 Only the secure-area decryption and CRC code is built; the CLI, ROM
 creation/extraction and banner code are not used, and neither is the
-secure-area encryption direction. The header helpers
-`encryption.cpp` calls (`CalcHeaderCRC`, `CalcLogoCRC`, `DetectRomType`)
-live in upstream's `header.cpp`, which is not vendored: ours are
-implemented in `native/patch/nds_core.cpp`, following `header.cpp`
-there. The `header` and `fNDS` globals they share are also defined
+secure-area encryption direction. The header helper
+`encryption.cpp` calls (`DetectRomType`) lives in upstream's
+`header.cpp`, which is not vendored: ours is implemented in
+`native/patch/nds_core.cpp`, following `header.cpp` there. The
+`header` and `fNDS` globals it shares are also defined
 there and reset on every call.
 
 - `source/encryption.cpp`, `source/encryption.h` - secure-area
@@ -52,5 +52,6 @@ with a `cia3ds patch` comment:
   `static` (only this file uses it).
 - `ndstool.h`: the unused upstream CLI/banner/overlay `extern`
   declarations are dropped; only `header` and `fNDS` remain declared.
-- `header.h`: the `CalcSecureAreaCRC` declaration is dropped with the
-  encrypt direction (its only caller was the encrypt branch).
+- `header.h`: the `CalcHeaderCRC`/`CalcLogoCRC`/`CalcSecureAreaCRC`
+  declarations are dropped with the encrypt direction (their only
+  callers were the encrypt branch).

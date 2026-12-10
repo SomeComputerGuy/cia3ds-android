@@ -741,7 +741,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     val zipHas3ds = zipEntryNames.any { isThreeDsEntryName(it) }
                     val zipHasNds = zipEntryNames.any { isNdsEntryName(it) }
                     val singleGuessFamily = guessNdsFamily(singleFileName)
-                    val zipGuessFamily = zipEntryNames.firstNotNullOfOrNull { guessNdsFamily(it) }
                     val showThreeDsRow = when (inputMode) {
                         InputMode.SingleFile -> ndsInfo == null && singleGuessFamily == null
                         InputMode.Zip -> zipHas3ds || !zipHasNds
