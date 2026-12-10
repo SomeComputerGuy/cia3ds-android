@@ -87,6 +87,18 @@ bool pread_full(int fd, void *buf, size_t n, uint64_t off) {
     return true;
 }
 
+bool pwrite_full(int fd, const void *buf, size_t n, uint64_t off) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pwrite(fd, p + done, n - done, (off_t)(off + done));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        done += (size_t)r;
+    }
+    return true;
+}
+
 uint16_t rd_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -226,7 +238,7 @@ bool fix_header_crc(const char *path) {
         uint16_t crc = CalcCrc16(hdr, 0x15E);
         if (crc != rd_u16_le(hdr + 0x15E)) {
             uint8_t le[2] = {(uint8_t)crc, (uint8_t)(crc >> 8)};
-            ok = pwrite(fd, le, sizeof(le), 0x15E) == (ssize_t)sizeof(le);
+            ok = pwrite_full(fd, le, sizeof(le), 0x15E);
         }
     }
     close(fd);
@@ -480,8 +492,7 @@ int nds_process_staged(const char *path, int ops,
         if (dsi_ext.empty()) return true;
         int fd = open(path, O_WRONLY);
         if (fd < 0) return false;
-        bool ok = pwrite(fd, dsi_ext.data(), dsi_ext.size(), 0x200) ==
-                  (ssize_t)dsi_ext.size();
+        bool ok = pwrite_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200);
         close(fd);
         return ok;
     };
@@ -663,6 +674,7 @@ bool nds_copy_fd_to_path(int fd, const char *path,
         ssize_t w = 0;
         while (w < n) {
             ssize_t k = write(out, buf.get() + w, (size_t)(n - w));
+            if (k < 0 && errno == EINTR) continue;
             if (k <= 0) { ok = false; break; }
             w += k;
         }
@@ -721,6 +733,7 @@ bool nds_copy_path_to_fd(const char *path, int fd, uint64_t max_len,
         ssize_t w = 0;
         while (w < n) {
             ssize_t k = write(fd, buf.get() + w, (size_t)(n - w));
+            if (k < 0 && errno == EINTR) continue;
             if (k <= 0) { ok = false; break; }
             w += k;
         }

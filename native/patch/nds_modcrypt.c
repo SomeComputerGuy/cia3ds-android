@@ -273,6 +273,7 @@ static int pread_full(int fd, void *buf, size_t n, uint64_t off) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         got += (size_t)r;
     }
