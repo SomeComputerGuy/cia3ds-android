@@ -570,7 +570,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 isRunning = false
                 lastResult = DecryptResult.Failure(ctx.getString(R.string.single_cancelled))
                 status = ctx.getString(R.string.single_cancelled)
-                val cancelledLine = "Cancelled by user."
+                val cancelledLine = ctx.getString(R.string.log_cancelled_by_user)
                 if (logLines.lastOrNull() != cancelledLine) logLines += cancelledLine
             }
             BatchState.Idle -> {}
@@ -1040,14 +1040,20 @@ fun DecryptScreen(state: DecryptUiState) {
                 bs is BatchState.Running -> ProgressPillState(
                     fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
                     fillColor = scheme.primary,
-                    label = stringResource(R.string.batch_progress, bs.index + 1, bs.total) +
-                        " · ${bs.currentPercent}% · ${bs.currentName}",
+                    label = stringResource(
+                        R.string.batch_running,
+                        bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
+                    ),
                 )
                 preparingBatch -> ProgressPillState(0f, scheme.primary, stringResource(R.string.batch_preparing))
                 isRunning -> ProgressPillState(
                     fill = percent.coerceIn(0, 100) / 100f,
                     fillColor = scheme.primary,
-                    label = if (status.isNotEmpty()) "$percent% · $status" else "$percent%",
+                    label = if (status.isNotEmpty()) {
+                        stringResource(R.string.progress_percent_status, percent, status)
+                    } else {
+                        stringResource(R.string.progress_percent, percent)
+                    },
                 )
                 isBatch && bs is BatchState.Done -> {
                     val ok = bs.results.count { it.result is DecryptResult.Success }
@@ -1279,7 +1285,7 @@ fun DecryptScreen(state: DecryptUiState) {
 
 @Composable
 private fun MetadataLine(metadata: DecryptMetadata) {
-    val subtitle = metadata.subtitleText()
+    val subtitle = metadata.subtitleText(stringResource(R.string.already_decrypted))
     if (subtitle.isEmpty()) return
     Text(
         text = subtitle,
@@ -1466,8 +1472,8 @@ private fun BatchStateBlock(state: BatchState?) {
                     is DecryptResult.Failure -> MaterialTheme.colorScheme.error
                 }
                 val tag = when (val rr = r.result) {
-                    is DecryptResult.Success -> "ok"
-                    is DecryptResult.AlreadyDecrypted -> "already decrypted"
+                    is DecryptResult.Success -> stringResource(R.string.batch_result_ok)
+                    is DecryptResult.AlreadyDecrypted -> stringResource(R.string.batch_result_already_decrypted)
                     is DecryptResult.Failure -> rr.message
                 }
                 Text(
@@ -1476,7 +1482,7 @@ private fun BatchStateBlock(state: BatchState?) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 val meta = r.metadata
-                val subtitle = meta.subtitleText()
+                val subtitle = meta.subtitleText(stringResource(R.string.already_decrypted))
                 if (subtitle.isNotEmpty()) {
                     Text(
                         "    $subtitle",
@@ -1538,9 +1544,9 @@ private fun titleSubtitleParts(
     titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
 }
 
-private fun DecryptMetadata.subtitleText(): String =
+private fun DecryptMetadata.subtitleText(alreadyDecryptedLabel: String): String =
     buildList {
-        if (alreadyDecrypted) add("Already decrypted")
+        if (alreadyDecrypted) add(alreadyDecryptedLabel)
         ndsFamily?.let { add(it.display) }
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")
