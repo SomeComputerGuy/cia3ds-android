@@ -1599,7 +1599,7 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                 stringResource(R.string.batch_file_progress) + ": ${state.currentName}",
                 style = MaterialTheme.typography.bodySmall,
             )
-            val runningMeta = parseMetadata(state.currentLog)
+            val runningMeta = state.currentMetadata
             val runningSubtitle = runningMeta.subtitleText()
             if (runningSubtitle.isNotEmpty()) {
                 Text(
@@ -1641,7 +1641,7 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                     color = color,
                     style = MaterialTheme.typography.bodySmall,
                 )
-                val meta = parseMetadata(r.log)
+                val meta = r.metadata
                 val subtitle = meta.subtitleText()
                 if (subtitle.isNotEmpty()) {
                     Text(
@@ -1692,14 +1692,6 @@ private fun rememberBoundService(ctx: Context): DecryptionService? {
         onDispose { runCatching { ctx.unbindService(conn) } }
     }
     return service
-}
-
-private fun parseMetadata(log: List<String>): DecryptMetadata {
-    var meta = DecryptMetadata()
-    for (line in log) {
-        if (line.trim().startsWith("META:")) meta = meta.mergedWith(line)
-    }
-    return meta
 }
 
 // The one family-label map: every subtitle and preview badge uses it.

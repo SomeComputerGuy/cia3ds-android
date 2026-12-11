@@ -26,18 +26,20 @@ const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
 // guess where a sniff has run); isTwlCia is the DSiWare-CIA case of
 // that verdict (NdsInfo.isTwlCia, native "container=twl-cia") and
 // wins over plain isNds. The base multipliers cover the peaks of
-// the native jobs, as multiples of the input size: a plain ROM is
-// staged to a copy and copied out to the output next to it
-// (native/jni/nds_jni.cpp:474,529), an exact 2x the 2.5 keeps a
-// margin over; a DSiWare CIA additionally holds the staged CIA
-// (nds_jni.cpp:88) and the extracted SRL (native/jni/twl_cia.cpp:124)
-// while the output is written (nds_jni.cpp:383,529), roughly
-// CIA + SRL + output, each at most the CIA, so 3.0; the 3DS and
-// NCSD-rebuild bases cover their staged input, extracted
-// partitions and rebuilt output (native/jni/cia3ds_jni.cpp:734,840
-// and :1054,1150). fromZip adds one extracted-zip temp copy of the
-// input on top of the base peak in every branch -- false once that
-// temp already exists (its bytes are already out of the free-space
+// the native jobs, as multiples of the input size, by what the job
+// holds at once per volume: a plain ROM job (nativeProcessNds in
+// native/jni/nds_jni.cpp) stages a copy of the input and writes the
+// output next to it, an exact 2x the 2.5 keeps a margin over; a
+// DSiWare CIA job additionally holds the staged CIA and the SRL
+// that extract_twl_srl (native/jni/nds_jni.cpp, using
+// native/jni/twl_cia.cpp) pulled out of it while the output is
+// written, roughly CIA + SRL + output, each at most the CIA, so
+// 3.0; the 3DS/NCSD-rebuild jobs (nativeDecryptCia in
+// native/jni/cia3ds_jni.cpp) hold their staged input, the extracted
+// partitions and the rebuilt output at once, covered by the 2.5 and
+// 4.0 bases. fromZip adds one extracted-zip temp copy of the input
+// on top of the base peak in every branch -- false once that temp
+// already exists (its bytes are already out of the free-space
 // total). threeDsRomName + useNcsdRebuild pick the NCSD rebuild
 // multiplier.
 fun spaceHeadroomMultiplier(

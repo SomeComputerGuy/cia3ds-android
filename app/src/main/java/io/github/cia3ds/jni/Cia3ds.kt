@@ -73,7 +73,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         runCatching { nativeCancel() }
     }
 
-    suspend fun decrypt(
+    private suspend fun decrypt(
         input: Uri,
         output: Uri,
         format: OutputFormat,
@@ -189,7 +189,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    suspend fun processNds(
+    private suspend fun processNds(
         input: Uri,
         output: Uri,
         ops: Int,
@@ -358,11 +358,29 @@ class Cia3ds private constructor(private val appCtx: Context) {
     private fun seedDbFile(): File =
         appCtx.cacheDir.resolve("seeddb.bin")
 
+    // One-time seed-db setup, safe under the overlapping IO jobs
+    // that call it (sniff, preview and engine entry points race on
+    // a freshly picked file): the lock serialises writers, the
+    // content comparison rejects a same-length corrupt file the old
+    // length-only check accepted forever, and writing to a temp
+    // file plus an atomic rename means a native reader opening
+    // seeddb.bin only ever sees the old file or the complete new
+    // one, never a half-written database.
     private fun ensureSeedDb() {
-        val target = seedDbFile()
-        val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
-        if (target.exists() && target.length() == asset.size.toLong()) return
-        target.writeBytes(asset)
+        synchronized(seedDbLock) {
+            val target = seedDbFile()
+            val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
+            if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) return
+            val tmp = File(target.parentFile, SEEDDB_TMP_NAME)
+            tmp.writeBytes(asset)
+            if (!tmp.renameTo(target)) {
+                // Rename is atomic on this filesystem; only if it
+                // refuses do we fall back to copying in place,
+                // still under the lock, and drop the staging file.
+                runCatching { tmp.copyTo(target, overwrite = true) }
+                runCatching { tmp.delete() }
+            }
+        }
     }
 
     class PreviewResult {
@@ -383,6 +401,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     companion object {
         private const val SEEDDB_ASSET = "seeddb.bin"
+        private const val SEEDDB_TMP_NAME = "seeddb.bin.tmp"
+        private val seedDbLock = Any()
 
         const val NDS_OP_SECURE_DECRYPT = 1
         const val NDS_OP_MODCRYPT_DECRYPT = 4

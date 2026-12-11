@@ -123,9 +123,12 @@ fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> = runCatching {
 }.getOrDefault(emptyList())
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
-// (the shared cia3ds-zip-tmp cache dir by default); entryName only
-// names the temp file. Returns null when the entry is missing or the
-// zip cannot be read; no temp file is left behind then.
+// (the shared cia3ds-zip-tmp cache dir by default). The temp file is
+// named by UUID alone plus the entry's sanitised extension: the raw
+// entry name can exceed the 255-byte filename limit (a long CJK name
+// from a Windows archiver), and the name is only ever shown in logs,
+// never needed at this path. Returns null when the entry is missing
+// or the zip cannot be read; no temp file is left behind then.
 fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
@@ -133,8 +136,9 @@ fun extractZipEntryToTemp(
     entryName: String,
     tmpRoot: File = File(ctx.cacheDir, "cia3ds-zip-tmp"),
 ): File? {
-    val safeName = entryName.substringAfterLast('/').ifBlank { "entry.bin" }
-    val tmp = File(tmpRoot, UUID.randomUUID().toString() + "_" + safeName)
+    val extension = entryName.substringAfterLast('/').substringAfterLast('.', "")
+        .filter { it.isLetterOrDigit() }.take(10)
+    val tmp = File(tmpRoot, UUID.randomUUID().toString() + if (extension.isEmpty()) "" else ".$extension")
     val found = runCatching {
         tmpRoot.mkdirs()
         ctx.contentResolver.openInputStream(zipUri)?.use { input ->
