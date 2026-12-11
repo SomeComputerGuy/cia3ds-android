@@ -20,5 +20,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "cia3ds"
+rootProject.name = "cia3dsnds"
 include(":app")

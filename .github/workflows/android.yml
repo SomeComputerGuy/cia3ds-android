@@ -2,10 +2,10 @@ name: build
 
 on:
   push:
-    branches: [nds-support]
+    branches: [nds-support, main]
     tags: ['v*']
   pull_request:
-    branches: [nds-support, release]
+    branches: [nds-support, release, main]
   workflow_dispatch:
 
 jobs:
@@ -45,13 +45,16 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
 
+      - name: Lint release (vital checks)
+        run: ./gradlew :app:lintVitalRelease --no-daemon
+
       - name: Build debug APK
         run: ./gradlew :app:assembleDebug --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: cia3ds-debug
+          name: cia3dsnds-debug
           path: app/build/outputs/apk/debug/*.apk
 
   release:
