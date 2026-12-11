@@ -117,6 +117,13 @@ struct ModcryptProgress {
     const std::function<bool()> *cancelled;
 };
 
+/* Closes the one staged fd on scope exit, so every return path in
+ * nds_process_staged releases it. */
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) close(fd); }
+};
+
 int modcrypt_progress(void *ctx, int percent) {
     auto *m = (ModcryptProgress *)ctx;
     if (m->cancelled && *m->cancelled && (*m->cancelled)()) return 1;
@@ -124,23 +131,19 @@ int modcrypt_progress(void *ctx, int percent) {
     return 0;
 }
 
-/* Recomputes the stored header CRC (0x15E) from the file's current
- * header bytes when it does not check out; a no-op when it already
- * matches. */
-bool fix_header_crc(const char *path) {
-    int fd = open(path, O_RDWR);
-    if (fd < 0) return false;
-    uint8_t hdr[0x160];
-    bool ok = pread_full(fd, hdr, sizeof(hdr), 0);
-    if (ok) {
-        uint16_t crc = CalcCrc16(hdr, 0x15E);
-        if (crc != rd_u16_le(hdr + 0x15E)) {
-            uint8_t le[2] = {(uint8_t)crc, (uint8_t)(crc >> 8)};
-            ok = pwrite_full(fd, le, sizeof(le), 0x15E);
-        }
-    }
-    close(fd);
-    return ok;
+/* Recomputes the stored header CRC (0x15E) over hdr when it does not
+ * check out and writes it at 0x15E through fd; a no-op when it
+ * already matches. hdr is the caller's snapshot of the file header
+ * and is updated in place, so the snapshot stays in step with the
+ * file. */
+bool fix_header_crc(int fd, uint8_t *hdr) {
+    uint16_t crc = CalcCrc16(hdr, 0x15E);
+    if (crc == rd_u16_le(hdr + 0x15E)) return true;
+    uint8_t le[2] = {(uint8_t)crc, (uint8_t)(crc >> 8)};
+    if (!pwrite_full(fd, le, sizeof(le), 0x15E)) return false;
+    hdr[0x15E] = le[0];
+    hdr[0x15F] = le[1];
+    return true;
 }
 
 } // namespace
@@ -154,7 +157,10 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
     return unitcode == 0 || unitcode == 2 || unitcode == 3;
 }
 
-int nds_sniff_fd(int fd, NdsInfo &out) {
+/* nds_sniff_fd, optionally handing the caller the 0x4000-byte header
+ * the sniff read (hdr_out, when non-NULL), so a caller that goes on
+ * to transform the file through the same fd need not re-read it. */
+static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
@@ -196,6 +202,7 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
 
     if (st.st_size < 0x4000) return 22;   // valid header, truncated ROM
     if (!pread_full(fd, hdr, 0x4000, 0)) return 22;
+    if (hdr_out) memcpy(hdr_out, hdr, 0x4000);
 
     if (out.arm9_rom_offset >= 0x4000) {
         uint8_t words[8];
@@ -219,7 +226,8 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
          * binaries say which state the areas are in; digests matching
          * neither form (homebrew) report unknown. */
         enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
-        if (nds_modcrypt_detect_state(fd, hdr, out.file_size, &state) == 0) {
+        if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
+                                      &state) == 0) {
             out.modcrypt = state;
         } else {
             out.modcrypt = NDS_MODCRYPT_STATE_UNKNOWN;
@@ -253,6 +261,10 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     out.trim_available = used >= 0x4000 && used <= out.file_size;
     out.used_size = used >= 0x4000 ? used : out.file_size;
     return 0;
+}
+
+int nds_sniff_fd(int fd, NdsInfo &out) {
+    return nds_sniff_fd_impl(fd, out, nullptr);
 }
 
 int nds_sniff_path(const char *path, NdsInfo &out) {
@@ -375,8 +387,21 @@ int nds_process_staged(const char *path, int ops,
         return 21;
     }
 
+    /* The staged file is opened once, O_RDWR, and every step below
+     * works through this fd and the header snapshot the sniff took
+     * from it; the only other open is inside the vendored
+     * DecryptSecureArea, which keeps its path argument. */
+    FdGuard staged_fd;
+    staged_fd.fd = open(path, O_RDWR);
+    if (staged_fd.fd < 0) {
+        emit("ERR: cannot read the file (short file?)");
+        return 22;
+    }
+    int fd = staged_fd.fd;
+
+    uint8_t hdr[0x4000];
     NdsInfo info;
-    int rc = nds_sniff_path(path, info);
+    int rc = nds_sniff_fd_impl(fd, info, hdr);
     if (rc == 20) {
         emit("ERR: not an NDS/DSi ROM");
         return 20;
@@ -426,21 +451,16 @@ int nds_process_staged(const char *path, int ops,
      * below is skipped and the file is left untrimmed, so Trimmed
      * output formats still produce a copy. */
 
-    uint8_t hdr[0x4000];
+    /* The modcrypt descriptors are read and validated once, from
+     * the sniff's header snapshot, and the same pair is handed to
+     * the modcrypt pass below. */
+    struct NdsModcryptArea modcrypt_areas[2];
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
-        int fd = open(path, O_RDONLY);
-        if (fd < 0 || !pread_full(fd, hdr, sizeof(hdr), 0)) {
-            if (fd >= 0) close(fd);
-            emit("ERR: cannot read the ROM header");
-            return 22;
-        }
-        close(fd);
-        struct NdsModcryptArea areas[2];
-        if (nds_modcrypt_areas(hdr, areas) == 0) {
+        if (nds_modcrypt_areas(hdr, modcrypt_areas) == 0) {
             emit("ERR: this ROM has no modcrypt areas");
             return 21;
         }
-        if (!nds_modcrypt_areas_sane(areas, info.file_size,
+        if (!nds_modcrypt_areas_sane(modcrypt_areas, info.file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
                  "secure area, or lies outside the file");
@@ -461,22 +481,11 @@ int nds_process_staged(const char *path, int ops,
     std::vector<uint8_t> dsi_ext;
     if ((info.unitcode & 2) && (ops & NDS_OP_SECURE_DECRYPT) &&
         info.secure != NDS_SECURE_DECRYPTED) {
-        int fd = open(path, O_RDONLY);
-        dsi_ext.resize(0xE00);
-        if (fd < 0 || !pread_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200)) {
-            if (fd >= 0) close(fd);
-            emit("ERR: cannot read the DSi header extension");
-            return 22;
-        }
-        close(fd);
+        dsi_ext.assign(hdr + 0x200, hdr + 0x200 + 0xE00);
     }
     auto restore_dsi_ext = [&]() -> bool {
         if (dsi_ext.empty()) return true;
-        int fd = open(path, O_WRONLY);
-        if (fd < 0) return false;
-        bool ok = pwrite_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200);
-        close(fd);
-        return ok;
+        return pwrite_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200);
     };
     if (ops & NDS_OP_SECURE_DECRYPT) {
         if (info.secure == NDS_SECURE_DECRYPTED) {
@@ -515,7 +524,7 @@ int nds_process_staged(const char *path, int ops,
     if (!info.header_crc_ok && ops != 0) {
         emit("WARNING: header CRC mismatch; the ROM will still be "
              "processed and the header CRC recomputed in the output");
-        if (!fix_header_crc(path)) {
+        if (!fix_header_crc(fd, hdr)) {
             emit("ERR: fixing the header CRC failed");
             return 22;
         }
@@ -533,15 +542,9 @@ int nds_process_staged(const char *path, int ops,
             emit("modcrypt areas already decrypted; nothing to do");
         } else {
             emit("decrypting modcrypt areas");
-            FILE *f = fopen(path, "r+b");
-            if (!f) {
-                emit("ERR: cannot open the staged file for modcrypt");
-                return 22;
-            }
             ModcryptProgress mp{&progress, &cancelled};
-            int mrc = nds_modcrypt_apply(f, hdr, info.file_size,
+            int mrc = nds_modcrypt_apply(fd, hdr, modcrypt_areas,
                                          modcrypt_progress, &mp);
-            fclose(f);
             if (mrc == ECANCELED) return 13;
             if (mrc != 0) {
                 emit("ERR: modcrypt pass failed (IO error)");
@@ -559,7 +562,7 @@ int nds_process_staged(const char *path, int ops,
         } else {
             emit("trimming to the used size");
             if (progress) progress(80);
-            if (truncate(path, (off_t)info.trim_size) != 0) {
+            if (ftruncate(fd, (off_t)info.trim_size) != 0) {
                 emit("ERR: trimming the staged file failed");
                 return 22;
             }

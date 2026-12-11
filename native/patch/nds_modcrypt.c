@@ -37,7 +37,6 @@
 
 #define MODCRYPT_CHUNK 0x8000u
 
-#define HEADER_ARM9_OFFSET 0x20u
 #define SECURE_AREA_OFFSET 0x4000u
 #define SECURE_AREA_SIZE 0x4000u
 
@@ -151,15 +150,17 @@ static void increment_be128(uint8_t ctr[16]) {
     }
 }
 
-int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
+int nds_modcrypt_apply(int fd, const uint8_t *header,
+                       const struct NdsModcryptArea areas[2],
                        int (*progress)(void *ctx, int percent), void *ctx) {
-    struct NdsModcryptArea areas[2];
-    if (nds_modcrypt_areas(header, areas) == 0) {
+    if (fd < 0 || header == NULL || areas == NULL) {
         return EINVAL;
     }
-    if (!nds_modcrypt_areas_sane(areas, file_size,
-                                 rd_u32_le(header + HEADER_ARM9_OFFSET) >=
-                                     SECURE_AREA_OFFSET)) {
+    uint64_t total = 0;
+    for (int i = 0; i < 2; i++) {
+        total += areas[i].size;
+    }
+    if (total == 0) {
         return EINVAL;
     }
 
@@ -174,11 +175,6 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
     if (rc != 0) {
         mbedtls_aes_free(&aes);
         return EIO;
-    }
-
-    uint64_t total = 0;
-    for (int i = 0; i < 2; i++) {
-        total += areas[i].size;
     }
 
     uint8_t buf[MODCRYPT_CHUNK];
@@ -199,8 +195,7 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
                 break;
             }
             size_t want = remaining < MODCRYPT_CHUNK ? remaining : MODCRYPT_CHUNK;
-            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
-                fread(buf, 1, want, f) != want) {
+            if (!pread_full(fd, buf, want, pos)) {
                 rc = EIO;
                 break;
             }
@@ -218,8 +213,7 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
                 increment_be128(ctr);
             }
             if (rc != 0) break;
-            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
-                fwrite(buf, 1, want, f) != want || fflush(f) != 0) {
+            if (!pwrite_full(fd, buf, want, pos)) {
                 rc = EIO;
                 break;
             }
@@ -396,12 +390,12 @@ static int binary_digest_matches(int fd, const uint8_t *header,
 }
 
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
+                              const struct NdsModcryptArea areas[2],
                               uint64_t file_size,
                               enum NdsModcryptState *state_out) {
-    struct NdsModcryptArea areas[2];
-    if (fd < 0 || header == NULL || state_out == NULL) return EINVAL;
+    if (fd < 0 || header == NULL || areas == NULL || state_out == NULL) return EINVAL;
     *state_out = NDS_MODCRYPT_STATE_UNKNOWN;
-    if (nds_modcrypt_areas(header, areas) == 0) {
+    if (areas[0].size == 0 && areas[1].size == 0) {
         *state_out = NDS_MODCRYPT_STATE_NONE;
         return 0;
     }
