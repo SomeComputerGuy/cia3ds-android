@@ -9,6 +9,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.github.cia3ds.R
@@ -44,11 +45,31 @@ class DecryptionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var batchJob: Job? = null
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_CANCEL) cancel()
+        if (intent?.action == ACTION_CANCEL) {
+            cancel()
+            return START_NOT_STICKY
+        }
+        // startForegroundService imposes a ~5 s deadline: enter the
+        // foreground here, not in the binder call behind it, whose
+        // active-job guard could return without ever calling
+        // startForeground. The placeholder counts are replaced by
+        // startBatch's own startForeground call right behind this
+        // one; a job already running is in the foreground already.
+        if (batchJob?.isActive != true) {
+            try {
+                startForegroundCompat(1, 0, 0)
+            } catch (e: Exception) {
+                // The dataSync budget can already be spent
+                // (Android 15); the binder call surfaces that as a
+                // failed job.
+                android.util.Log.e(TAG, "startForeground on start failed", e)
+            }
+        }
         return START_NOT_STICKY
     }
 
@@ -91,10 +112,20 @@ class DecryptionService : Service() {
                 items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) },
                 format,
             )
+            stopSelf()
             return
         }
+        // Hold the CPU for the job: a foreground service alone does
+        // not stop the device suspending with the screen off, which
+        // would freeze a long batch mid-item. Released when the job
+        // completes (or in onDestroy).
+        val lock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$TAG:batch")
+        lock.setReferenceCounted(false)
+        lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+        wakeLock = lock
         _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
-        batchJob = scope.launch {
+        val job = scope.launch {
             val thisJob = coroutineContext[Job]!!
             val engine = try {
                 Cia3ds.get(this@DecryptionService)
@@ -108,6 +139,7 @@ class DecryptionService : Service() {
                 _state.value = BatchState.Done(failedResults, format)
                 stopForegroundCompat()
                 postDoneNotification(failedResults)
+                stopSelf()
                 return@launch
             }
             val tmpRoot = cacheDir.resolve("cia3ds-zip-tmp").apply { mkdirs() }
@@ -146,11 +178,60 @@ class DecryptionService : Service() {
                     publish()
                     updateNotification(items.size, index, failed)
 
+                    // The one low-space failure construction, used by
+                    // the pre-extract, pre-sniff and post-sniff checks
+                    // alike: log lines recorded, Failure built.
+                    fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
+                        val err = lowSpaceLogLine(item.inputSizeBytes, needed, available)
+                        android.util.Log.e(TAG, err)
+                        currentLog += "ERR: $err"
+                        LogStream.append("ERR: $err")
+                        publish()
+                        return DecryptResult.Failure(
+                            getString(
+                                R.string.space_low_error,
+                                io.github.cia3ds.util.formatBytes(item.inputSizeBytes),
+                                io.github.cia3ds.util.formatBytes(needed),
+                                io.github.cia3ds.util.formatBytes(available),
+                            )
+                        )
+                    }
+
                     var tempFile: java.io.File? = null
                     val r = try {
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
                             is BatchSource.ZipEntry -> {
+                                // Charge the full zip peak (the
+                                // extracted temp in cache included,
+                                // as the UI's peak preflight does)
+                                // before writing any of it. The temp
+                                // lands in cache, so without this a
+                                // job started past a low-space
+                                // warning -- or started just before
+                                // the disk filled -- would write
+                                // gigabytes into cache until ENOSPC
+                                // and report only a generic extract
+                                // failure.
+                                val preExtractLow = checkFreeSpace(this@DecryptionService, spaceNeededBytes(
+                                    item.inputSizeBytes,
+                                    spaceHeadroomMultiplier(
+                                        isNds = item.verdict != NdsVerdict.NotNds,
+                                        isTwlCia = item.isCia,
+                                        fromZip = true,
+                                        threeDsRomName = item.isThreeDsRom,
+                                        useNcsdRebuild = format.useNcsdRebuild,
+                                    ),
+                                ), item.output) as? SpaceCheckResult.Low
+                                if (preExtractLow != null) {
+                                    results += BatchResult(
+                                        item.displayName,
+                                        lowSpaceFailure(preExtractLow.needed, preExtractLow.available),
+                                        currentLog.toList(),
+                                    )
+                                    failed += 1
+                                    return@forEachIndexed
+                                }
                                 currentLog += "extracting ${src.entryName} from zip…"
                                 LogStream.append("extracting ${src.entryName} from zip…")
                                 publish()
@@ -268,24 +349,6 @@ class DecryptionService : Service() {
                         } catch (t: Throwable) {
                             DecryptResult.Failure(t.message ?: "crash")
                         }
-                        // The one low-space failure construction, used by
-                        // the pre-sniff and post-sniff checks alike:
-                        // log lines recorded, Failure built.
-                        fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
-                            val err = lowSpaceLogLine(item.inputSizeBytes, needed, available)
-                            android.util.Log.e(TAG, err)
-                            currentLog += "ERR: $err"
-                            LogStream.append("ERR: $err")
-                            publish()
-                            return DecryptResult.Failure(
-                                getString(
-                                    R.string.space_low_error,
-                                    io.github.cia3ds.util.formatBytes(item.inputSizeBytes),
-                                    io.github.cia3ds.util.formatBytes(needed),
-                                    io.github.cia3ds.util.formatBytes(available),
-                                )
-                            )
-                        }
                         if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
@@ -355,8 +418,18 @@ class DecryptionService : Service() {
                 // for the whole run -- a quick restart cannot launch
                 // a second loop (over the same work directory and
                 // global native cancel flag) beside this one.
-                if (batchJob === thisJob) batchJob = null
+                if (batchJob === thisJob) {
+                    batchJob = null
+                    stopSelf()
+                }
             }
+        }
+        batchJob = job
+        job.invokeOnCompletion {
+            // Release this job's own lock only: a new job may
+            // already have taken the field.
+            runCatching { if (lock.isHeld) lock.release() }
+            if (wakeLock === lock) wakeLock = null
         }
     }
 
@@ -370,6 +443,12 @@ class DecryptionService : Service() {
         // quick restart would launch a second loop beside it.
         runCatching { Cia3ds.get(this).cancel() }
         batchJob?.cancel()
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        wakeLock = null
+        runCatching { if (lock.isHeld) lock.release() }
     }
 
     private fun startForegroundCompat(total: Int, done: Int, failed: Int, percent: Int = 0) {
@@ -464,6 +543,7 @@ class DecryptionService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
 
     override fun onDestroy() {
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }
@@ -549,4 +629,7 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_PER_FILE_LOG = 50000
+// Bounds a leaked wake lock; job completion releases it long
+// before this in every realistic batch.
+private const val WAKE_LOCK_TIMEOUT_MS = 86_400_000L
 private const val TAG = "cia3ds-service"
