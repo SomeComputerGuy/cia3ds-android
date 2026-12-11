@@ -34,6 +34,7 @@ import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -64,7 +65,7 @@ class DecryptionService : Service() {
         // startForeground. The placeholder counts are replaced by
         // startBatch's own startForeground call right behind this
         // one; a job already running is in the foreground already.
-        if (batchJob?.isActive != true) {
+        if (batchJob == null) {
             try {
                 startForegroundCompat(1, 0, 0)
             } catch (e: Exception) {
@@ -103,7 +104,23 @@ class DecryptionService : Service() {
     // zip entry) is a one-item list -- so every job runs in this
     // foreground service and keeps running in the background.
     fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds) {
-        if (batchJob?.isActive == true) return
+        // Refuse while a batch collector has not finished (batchJob
+        // is non-null from launch until its finally clears it: a
+        // cancelled job is no longer active but still owns the
+        // state, log and foreground cleanup) and while the engine's
+        // native call is still finishing after its collector
+        // completed (see the finally at the end of the job): a
+        // second loop started then would share the log, the state
+        // flow and the work directory with the finishing call. The
+        // busy refusal stops the placeholder foreground
+        // onStartCommand just started; no collector owns it then.
+        // The running-job refusal must not stop it: the job will.
+        if (batchJob != null) return
+        if (runCatching { Cia3ds.get(this).isNativeBusy }.getOrDefault(false)) {
+            stopForegroundCompat()
+            stopSelf()
+            return
+        }
         try {
             startForegroundCompat(items.size, 0, 0)
         } catch (e: Exception) {
@@ -129,7 +146,7 @@ class DecryptionService : Service() {
         lock.acquire(WAKE_LOCK_TIMEOUT_MS)
         wakeLock = lock
         _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
             val engine = try {
                 Cia3ds.get(this@DecryptionService)
@@ -147,6 +164,13 @@ class DecryptionService : Service() {
                 return@launch
             }
             val tmpRoot = cacheDir.resolve("cia3ds-zip-tmp").apply { mkdirs() }
+            // Sweep temps orphaned by a process death mid-job,
+            // which nothing else deletes. Everything present is
+            // stale here: startBatch's guards mean no batch or
+            // native job is active, and pick-time entry temps are
+            // deleted by their own finally before the batch they
+            // feed can start.
+            tmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
             val results = mutableListOf<BatchResult>()
             var failed = 0
             LogStream.start(this@DecryptionService, append = false)
@@ -240,9 +264,14 @@ class DecryptionService : Service() {
                                 LogStream.append("extracting ${src.entryName} from zip…")
                                 publish()
                                 val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
-                                // Extraction is blocking, so a cancel that landed
-                                // during it is only seen here, before any sniff
-                                // or engine work starts on this item.
+                                // Take ownership of the temp before
+                                // any cancellation point: extraction
+                                // is blocking, so a cancel that landed
+                                // during it is only seen at the
+                                // ensureActive below, and the per-item
+                                // finally must already see the file to
+                                // delete it.
+                                if (tmp != null) tempFile = tmp
                                 ensureActive()
                                 if (tmp == null) {
                                     results += BatchResult(
@@ -253,7 +282,6 @@ class DecryptionService : Service() {
                                     failed += 1
                                     return@forEachIndexed
                                 }
-                                tempFile = tmp
                                 Uri.fromFile(tmp)
                             }
                         }
@@ -480,11 +508,13 @@ class DecryptionService : Service() {
                 stopForegroundCompat()
                 throw e
             } finally {
-                // batchJob is cleared only when this job actually
-                // completes, so startBatch's active-job guard holds
-                // for the whole run -- a quick restart cannot launch
-                // a second loop (over the same work directory and
-                // global native cancel flag) beside this one.
+                // batchJob is cleared only when this collector
+                // finishes, and startBatch also refuses while the
+                // engine is busy: cancelling completes this
+                // collector while the native call may still be
+                // finishing on the producer thread, and a new loop
+                // must not start beside it over the same work
+                // directory, log and global native cancel flag.
                 if (batchJob === thisJob) {
                     batchJob = null
                     stopSelf()
@@ -497,7 +527,14 @@ class DecryptionService : Service() {
             // already have taken the field.
             runCatching { if (lock.isHeld) lock.release() }
             if (wakeLock === lock) wakeLock = null
+            // Backstop for completion paths that return before the
+            // job's finally clears batchJob (engine load failure):
+            // clear only if this job still owns the field.
+            if (batchJob === job) batchJob = null
         }
+        // LAZY above: the field and handler are in place before the
+        // body can run or complete.
+        job.start()
     }
 
     fun cancel() {
