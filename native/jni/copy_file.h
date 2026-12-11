@@ -32,8 +32,8 @@
  * entry points (cia3ds_jni.cpp and nds_jni.cpp) stage and write
  * their files through here, and the .cci rebuild in cia3ds_jni.cpp
  * streams its segments through the range variant. Everything is
- * header-only and JNI-free (the Log sink interface is log.h), so the
- * host test build can include it too.
+ * header-only and JNI-free (the Log sink interface is log.h), so
+ * both entry points share this one implementation directly.
  *
  * Offset contract (the same for every caller):
  *  - Whole-file copies read their source sequentially from its
@@ -60,9 +60,13 @@
  * filesystem file-size limits) surface here instead of at the
  * caller's close; only final-output copies set it -- scratch
  * staging copies in the app cache are deleted when the job ends and
- * must not pay for a multi-gigabyte flush. Destination files opened
- * here are also close-checked (a failed close is a flush-phase
- * error). The helpers never close a caller-owned fd.
+ * must not pay for a multi-gigabyte flush. The same opt-in gates the
+ * in-loop destination page-cache drops in copy_loop: a staging copy
+ * keeps its destination cached (the next stage re-reads it) and pays
+ * no forced writeback, while a flushed final output is dropped as
+ * it streams and again whole-file by flush_dest. Destination files
+ * opened here are also close-checked (a failed close is a
+ * flush-phase error). The helpers never close a caller-owned fd.
  *
  * On failure `error` is the errno that stopped the copy, `phase`
  * says where (open/read/write/flush; a destination close failure
@@ -84,9 +88,10 @@ struct CopyOutcome {
 };
 
 /* Optional hooks, all off by default: `flush` fdatasyncs a regular
- * destination at the end (final-output copies only), `progress`
- * receives 0..100 over the bytes copied (only when the total is
- * known), `cancelled` aborts the copy between chunks. */
+ * destination at the end and drops its pages behind the stream
+ * (final-output copies only), `progress` receives 0..100 over the
+ * bytes copied (only when the total is known), `cancelled` aborts
+ * the copy between chunks. */
 struct CopyOptions {
     bool flush = false;
     std::function<void(int)> progress;
@@ -172,7 +177,12 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
      * drop_cache_behind): bounds dirty-page accumulation on
      * multi-gigabyte copies to roughly one stride. Anchors are the
      * next not-yet-dropped offsets on each side; a side that is not a
-     * regular file (pipe, SAF fd) skips its drops. */
+     * regular file (pipe, SAF fd) skips its drops, and the
+     * destination side additionally requires opts.flush -- a scratch
+     * staging destination is re-read by the next stage of the same
+     * job, so dropping it would only force writeback and a cold
+     * re-read; a flushed final output still gets the whole-file drop
+     * in flush_dest. */
     constexpr uint64_t kDropStride = 64 * 1024 * 1024;
     std::unique_ptr<char[]> buf(new char[kBuf]);
     const uint64_t start_copied = out.copied;
@@ -185,7 +195,7 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
                                   : lseek(in_fd, 0, SEEK_CUR);
             if (cur >= 0) { src_anchor = (uint64_t)cur; src_drops = true; }
         }
-        if (fstat(out_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (opts.flush && fstat(out_fd, &st) == 0 && S_ISREG(st.st_mode)) {
             off_t cur = lseek(out_fd, 0, SEEK_CUR);
             if (cur >= 0) { dst_anchor = (uint64_t)cur; dst_drops = true; }
         }

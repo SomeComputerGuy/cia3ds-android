@@ -7,8 +7,8 @@
 /* One log-line sink interface for the JNI layer: emit() is the only
  * primitive, emitf() formats one line and emitBlock() splits a
  * captured block of tool output into trimmed, non-empty lines.
- * JNI-free on purpose, so the headers that take a Log (twl_cia.h,
- * copy_file.h) stay includable from the host test build; jni_util.h's
+ * JNI-free on purpose, so the non-JNI headers that take a Log
+ * (twl_cia.h, copy_file.h) need no JNI headers; jni_util.h's
  * LogSink is the JNI implementation. */
 struct Log {
     virtual ~Log() {}
