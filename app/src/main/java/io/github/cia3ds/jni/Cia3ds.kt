@@ -8,15 +8,17 @@ import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
-import kotlin.coroutines.resume
 
 class Cia3ds private constructor(private val appCtx: Context) {
 
@@ -77,53 +79,50 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
-    ): DecryptResult = withContext(Dispatchers.IO) {
-        ensureSeedDb()
-        val seedDbPath = seedDbFile().absolutePath
-        val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-        runNative(
-            input = input,
-            output = output,
-            errorLabel = "Native decrypt threw",
-            progressEmit = progressEmit,
-            logEmit = logEmit,
-            nativeCall = { inFd, outFd, pcb, lcb ->
-                val fetcher = SeedFetcher(appCtx)
-                val scb = NativeSeedFetcherCallback { tid ->
-                    runBlocking { fetcher.fetch(tid) { line ->
-                        LogStream.append(line)
-                        logEmit(line)
-                    } }
-                }
-                nativeDecryptCia(
-                    inFd,
-                    outFd,
-                    seedDbPath,
-                    tmpDir,
-                    originalName,
-                    format.useNcsdRebuild,
-                    pcb,
-                    lcb,
-                    scb,
-                )
-            },
-        ) { rc ->
-            when (rc) {
-                0 -> DecryptResult.Success
-                10, 11 -> DecryptResult.AlreadyDecrypted
-                12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (already decrypted, wrong file type, or corrupt)")
-                13 -> DecryptResult.Failure("Cancelled by user")
-                6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
-                5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
-                1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
-                2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
-                4 -> DecryptResult.Failure("File was already decrypted, but copying it to the chosen output failed (out of storage, or destination unwritable)")
-                7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
-                8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
-                9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
-                25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
-                else -> DecryptResult.Failure("Engine error code $rc")
+    ): DecryptResult = runNative(
+        input = input,
+        output = output,
+        errorLabel = "Native decrypt threw",
+        progressEmit = progressEmit,
+        logEmit = logEmit,
+        nativeCall = { inFd, outFd, pcb, lcb ->
+            ensureSeedDb()
+            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+            val fetcher = SeedFetcher(appCtx)
+            val scb = NativeSeedFetcherCallback { tid ->
+                runBlocking { fetcher.fetch(tid) { line ->
+                    LogStream.append(line)
+                    logEmit(line)
+                } }
             }
+            nativeDecryptCia(
+                inFd,
+                outFd,
+                seedDbFile().absolutePath,
+                tmpDir,
+                originalName,
+                format.useNcsdRebuild,
+                pcb,
+                lcb,
+                scb,
+            )
+        },
+    ) { rc ->
+        when (rc) {
+            0 -> DecryptResult.Success
+            10, 11 -> DecryptResult.AlreadyDecrypted
+            12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (already decrypted, wrong file type, or corrupt)")
+            13 -> DecryptResult.Failure("Cancelled by user")
+            6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
+            5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
+            1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
+            2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
+            4 -> DecryptResult.Failure("File was already decrypted, but copying it to the chosen output failed (out of storage, or destination unwritable)")
+            7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
+            8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
+            9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+            25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
+            else -> DecryptResult.Failure("Engine error code $rc")
         }
     }
 
@@ -196,38 +195,36 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
-    ): DecryptResult = withContext(Dispatchers.IO) {
-        ensureSeedDb()
-        val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-        runNative(
-            input = input,
-            output = output,
-            errorLabel = "Native NDS process threw",
-            progressEmit = progressEmit,
-            logEmit = logEmit,
-            nativeCall = { inFd, outFd, pcb, lcb ->
-                nativeProcessNds(
-                    inFd,
-                    outFd,
-                    tmpDir,
-                    seedDbFile().absolutePath,
-                    originalName,
-                    ops,
-                    pcb,
-                    lcb,
-                )
-            },
-        ) { rc ->
-            when (rc) {
-                0 -> DecryptResult.Success
-                13 -> DecryptResult.Failure("Cancelled by user")
-                20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
-                21 -> DecryptResult.Failure("This operation does not apply to this ROM")
-                22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
-                23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
-                24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
-                else -> DecryptResult.Failure("Engine error code $rc")
-            }
+    ): DecryptResult = runNative(
+        input = input,
+        output = output,
+        errorLabel = "Native NDS process threw",
+        progressEmit = progressEmit,
+        logEmit = logEmit,
+        nativeCall = { inFd, outFd, pcb, lcb ->
+            ensureSeedDb()
+            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+            nativeProcessNds(
+                inFd,
+                outFd,
+                tmpDir,
+                seedDbFile().absolutePath,
+                originalName,
+                ops,
+                pcb,
+                lcb,
+            )
+        },
+    ) { rc ->
+        when (rc) {
+            0 -> DecryptResult.Success
+            13 -> DecryptResult.Failure("Cancelled by user")
+            20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
+            21 -> DecryptResult.Failure("This operation does not apply to this ROM")
+            22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
+            23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
+            24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
+            else -> DecryptResult.Failure("Engine error code $rc")
         }
     }
 
@@ -240,6 +237,22 @@ class Cia3ds private constructor(private val appCtx: Context) {
         processNds(input, output, ops, originalName, progressEmit, logEmit)
     }
 
+    // Runs one blocking native job on an IO thread. Cancelling the
+    // caller must still reach native, which polls the cancel flag
+    // nativeCancel sets between steps and then returns 13: a bare
+    // child job has no body to wait for, so it completes the moment
+    // the caller is cancelled and its completion handler fires while
+    // native is still running (registered before the NonCancellable
+    // shield below takes over, which the caller job's cancellation
+    // would otherwise not reach). The shield keeps this thread inside
+    // nativeCall until it returns, so the finally closes the
+    // descriptors only after the native call is done with their fd
+    // numbers -- and a cancelled job still delivers its cancelled
+    // result (rc 13) instead of the shield completing into a
+    // cancelled job. The isCancelled checks cover a cancel that lands
+    // before a job clears the flag at entry (the native jobs clear it
+    // on entry, so a stale set would be lost) or after native
+    // returned without seeing the flag.
     private suspend fun runNative(
         input: Uri,
         output: Uri,
@@ -248,37 +261,45 @@ class Cia3ds private constructor(private val appCtx: Context) {
         logEmit: (String) -> Unit,
         nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
-    ): DecryptResult = withContext(Dispatchers.IO) {
-        val cr = appCtx.contentResolver
-        val inPfd = cr.openFileDescriptor(input, "r")
-            ?: return@withContext DecryptResult.Failure("Cannot open input")
-        val outPfd = cr.openFileDescriptor(output, "rwt")
-            ?: run {
-                inPfd.close()
-                return@withContext DecryptResult.Failure("Cannot open output")
-            }
-
+    ): DecryptResult {
+        val callerJob = currentCoroutineContext().job
+        val cancelJob = Job(callerJob)
+        val cancelHandle = cancelJob.invokeOnCompletion { runCatching { nativeCancel() } }
         try {
-            val rc = suspendCancellableCoroutine<Int> { cont ->
-                val t = Thread({
+            return withContext(NonCancellable + Dispatchers.IO) {
+                val cr = appCtx.contentResolver
+                val inPfd = cr.openFileDescriptor(input, "r")
+                    ?: return@withContext DecryptResult.Failure("Cannot open input")
+                val outPfd = cr.openFileDescriptor(output, "rwt")
+                    ?: run {
+                        inPfd.close()
+                        return@withContext DecryptResult.Failure("Cannot open output")
+                    }
+
+                try {
                     val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
                     val lcb = NativeLogCallback { line ->
                         LogStream.append(line)
                         logEmit(line)
                     }
-                    val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
-                    if (cont.isActive) cont.resume(code)
-                }, "cia3ds-engine")
-                t.isDaemon = true
-                t.start()
+                    val rc = if (callerJob.isCancelled) {
+                        13
+                    } else {
+                        val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
+                        if (callerJob.isCancelled) 13 else code
+                    }
+                    mapResult(rc)
+                } catch (t: Throwable) {
+                    Log.e("Cia3ds", errorLabel, t)
+                    DecryptResult.Failure(t.message ?: "Unknown native error")
+                } finally {
+                    try { inPfd.close() } catch (_: Throwable) {}
+                    try { outPfd.close() } catch (_: Throwable) {}
+                }
             }
-            mapResult(rc)
-        } catch (t: Throwable) {
-            Log.e("Cia3ds", errorLabel, t)
-            DecryptResult.Failure(t.message ?: "Unknown native error")
         } finally {
-            try { inPfd.close() } catch (_: Throwable) {}
-            try { outPfd.close() } catch (_: Throwable) {}
+            cancelHandle.dispose()
+            cancelJob.cancel()
         }
     }
 
