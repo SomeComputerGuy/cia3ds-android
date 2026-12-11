@@ -104,6 +104,22 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
     return true;
 }
 
+/* Content 0's TMD hash, selected by its index field (not assumed to
+ * be the first record); empty when no record carries index 0. */
+void select_content0_sha256(const uint8_t *records, uint32_t num_contents,
+                            std::string &out) {
+    for (uint32_t i = 0; i < num_contents; ++i) {
+        const uint8_t *cmd = records + (size_t)i * 48;
+        if (rd_u16_be(cmd + 0x04) != 0) continue;
+        char hbuf[65];
+        for (int j = 0; j < 32; ++j)
+            snprintf(hbuf + j * 2, 3, "%02x", cmd[0x10 + j]);
+        hbuf[64] = '\0';
+        out = hbuf;
+        return;
+    }
+}
+
 bool sniff_cia(int fd, SniffedMetadata &out) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_full(fd, dst, n, off);
@@ -150,19 +166,16 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
         bool records_ok = num_contents == 0 ||
             pread_full(fd, records.data(), records.size(), (off_t)cmd_off);
         if (!records_ok) any_encrypted = true;
+        if (records_ok && num_contents > 0) {
+            select_content0_sha256(records.data(), num_contents,
+                                   out.content0_sha256);
+        }
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
             const uint8_t *cmd = records.data() + (size_t)i * 48;
             uint16_t index = rd_u16_be(cmd + 0x04);
             uint16_t type = rd_u16_be(cmd + 0x06);
             uint64_t size = rd_u64_be(cmd + 0x08);
-            if (index == 0 && out.content0_sha256.empty()) {
-                char hbuf[65];
-                for (int j = 0; j < 32; ++j)
-                    snprintf(hbuf + j * 2, 3, "%02x", cmd[0x10 + j]);
-                hbuf[64] = '\0';
-                out.content0_sha256 = hbuf;
-            }
             if ((tmd.content_bitarray[index / 8] & (1u << (7 - (index % 8)))) == 0) continue;
             uint64_t off = tmd.content_off + align_up(content_pos, 16);
             content_pos += size;
@@ -252,6 +265,33 @@ bool sniff_metadata_from_fd(int fd, SniffedMetadata &out) {
     if (sniff_ncsd(fd, out)) return true;
     out = SniffedMetadata{};
     return false;
+}
+
+bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
+    auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
+        return pread_full(fd, dst, n, off);
+    };
+    CiaTmdLayout tmd;
+    if (!read_cia_tmd_layout(fd_read, tmd)) return false;
+
+    out.is_twl_cia = is_twl_title_id(tmd.title_id);
+    format_title_id(tmd.title_id, out.title_id);
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)tmd.title_version);
+    out.title_version = vbuf;
+    out.valid = true;
+    if (out.is_twl_cia && tmd.num_contents > 0) {
+        /* One bulk read of the record table for content 0's hash --
+         * the only record read the TWL verdict needs (the TMD hash
+         * gate in twl_cia refuses extraction when it stays empty). */
+        uint64_t cmd_off = tmd.tmd_body_off + 100 + 0x920;
+        std::vector<uint8_t> records((size_t)tmd.num_contents * 48);
+        if (pread_full(fd, records.data(), records.size(), (off_t)cmd_off)) {
+            select_content0_sha256(records.data(), tmd.num_contents,
+                                   out.content0_sha256);
+        }
+    }
+    return true;
 }
 
 int sniff_cia_twl_prefix(const uint8_t *data, size_t len) {

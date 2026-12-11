@@ -297,6 +297,42 @@ inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
     return out.ok;
 }
 
+/* copy_fd_to_path for a caller that already read a leading prefix
+ * from fd (the fd offset sits just past it) to settle whether the
+ * whole input is worth staging: writes the prefix first, then the
+ * rest of fd. `out` carries the prefix bytes in copied/total like a
+ * normal copy, so progress and the read-phase byte count see the
+ * whole file. */
+inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
+                                        size_t prefix_len,
+                                        const std::string &path,
+                                        CopyOutcome &out,
+                                        const CopyOptions &opts = {}) {
+    out = CopyOutcome{};
+    if (fd < 0) { out.error = EBADF; return false; }
+    uint64_t size = copy_file_detail::regular_size(fd);
+    out.total = size;
+    uint64_t expected = size > prefix_len ? size - prefix_len : 0;
+    int dest = copy_file_detail::open_dest(path, out);
+    if (dest < 0) return false;
+    bool ok = true;
+    if (opts.cancelled && opts.cancelled()) {
+        out.cancelled = true;
+        out.error = ECANCELED;
+        ok = false;
+    } else if (prefix_len > 0) {
+        ok = copy_file_detail::write_all(dest, (const char *)prefix,
+                                         prefix_len, out);
+    }
+    if (ok) {
+        ok = copy_file_detail::copy_loop(fd, dest, out, opts, expected,
+                                         false, 0);
+    }
+    if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
+    out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
+    return out.ok;
+}
+
 inline bool copy_fd_to_fd(int in_fd, int out_fd, CopyOutcome &out,
                           const CopyOptions &opts = {}) {
     out = CopyOutcome{};
@@ -391,14 +427,21 @@ inline void emit_copy_error(const Log &sink, const char *what, const CopyOutcome
                   "file and try again.");
         return;
     }
-    if (out.phase == CopyPhase::Flush) {
+    const std::string dest = dest_is_output
+        ? "The output you picked"
+        : "The app's internal storage (the working copy kept there)";
+    /* A flush failure with a full-disk errno is the same remedy as a
+     * write failure with it: delayed allocation commonly surfaces
+     * ENOSPC (or EFBIG on the picked output) only at fdatasync/close,
+     * after every write succeeded into page cache. Other flush
+     * errnos keep the generic flush text. */
+    if (out.phase == CopyPhase::Flush &&
+        !(out.error == ENOSPC ||
+          (out.error == EFBIG && dest_is_output))) {
         sink.emit("The data was copied but could not be flushed to the "
                   "destination, so it may not have reached the storage.");
         return;
     }
-    const std::string dest = dest_is_output
-        ? "The output you picked"
-        : "The app's internal storage (the working copy kept there)";
     switch (out.error) {
         case ENOSPC:
             sink.emit(dest + " ran out of free storage. Free up space" +

@@ -4,13 +4,16 @@
 #include <mutex>
 
 /* Set by nativeCancel, cleared by nativeClearCancel, polled between
- * steps by the job entry points (nativeDecryptCia, nativeProcessNds).
- * Kotlin clears it in runNative under nativeJobMutex immediately
- * before the native call, so a cancel pressed while no job was
- * running -- or left over from a cancelled job -- never poisons the
- * next job, and a stop pressed for a job queued on g_process_mutex
- * behind a preview is not lost to an entry-point clear after the
- * lock. nativePreview never clears or polls it. Defined in
+ * steps by the job entry points (nativeDecryptCia, nativeProcessNds)
+ * and by nativeNdsInfo's slow (staging/extraction) paths. Kotlin
+ * clears it under nativeJobMutex immediately before the native call
+ * -- in runNative for the jobs, and in ndsInfo for the sniff (whose
+ * wrapper bypasses runNative) -- so a cancel pressed while no job
+ * was running, or left over from a cancelled job, never poisons the
+ * next caller, and a stop pressed for a job queued on
+ * g_process_mutex behind a preview or sniff is not lost to an
+ * entry-point clear after the lock. No native entry point clears it
+ * itself; nativePreview never clears or polls it. Defined in
  * cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 

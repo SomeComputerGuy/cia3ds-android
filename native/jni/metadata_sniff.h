@@ -26,6 +26,17 @@ struct SniffedMetadata {
 
 bool sniff_metadata_from_fd(int fd, SniffedMetadata &out);
 
+/* FD twin of sniff_cia_twl_prefix: settles the DSiWare (TWL) question
+ * from the CIA header/TMD layout alone (title id/version, bit 47), so
+ * a caller that only needs that bit -- the NDS sniff, which never
+ * reads already_decrypted -- pays no content-record walk and no
+ * per-content NCCH preads. Returns true when the layout parsed (the
+ * fd is a CIA; out.valid set, is_twl_cia settled), false otherwise
+ * (not a CIA, or a truncated one -- out then untouched). Only a
+ * settled TWL CIA also fills content0_sha256, from one bulk read of
+ * the content records; a non-TWL CIA leaves it empty. */
+bool sniff_cia_twl_fd(int fd, SniffedMetadata &out);
+
 /* TWL test on the leading bytes of a CIA (header, cert chain, ticket,
  * TMD): 1 = DSiWare (TWL) CIA, 0 = CIA but not TWL, -1 = the bytes do
  * not settle it (too short, or not a CIA). Only the header sizes and
