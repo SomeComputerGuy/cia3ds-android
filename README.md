@@ -45,12 +45,12 @@ changed.
 
 Requirements:
 
-- Android Studio Hedgehog (or newer) with NDK `28.2.13676358` and
+- Android Studio Ladybug Feature Drop (2024.2.2) or newer with NDK `28.2.13676358` and
   CMake `4.1.2` installed via the SDK manager
 - JDK 17
 
 ```sh
-git clone --recurse-submodules -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
+git clone -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
 cd cia3dsnds-android
 ./gradlew :app:assembleDebug
 ```
