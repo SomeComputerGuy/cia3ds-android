@@ -177,55 +177,62 @@ suspend fun buildBatchItemsForDirect(
     ndsFormat: NdsOutputFormat,
     template: String,
 ): List<BatchItem> {
-    val out = mutableListOf<BatchItem>()
-    val usedOutNames = mutableSetOf<String>()
-    for (entry in entries) {
-        currentCoroutineContext().ensureActive()
-        val baseName = entry.name.substringBeforeLast('.')
-        var verdict = entry.verdict
-        if (verdict == NdsVerdict.Unknown) {
-            verdict = try {
-                when (val sniff = Cia3ds.get(ctx).ndsInfo(entry.uri)) {
-                    is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-                    NdsSniffResult.NotNds -> NdsVerdict.NotNds
-                    is NdsSniffResult.Failed -> NdsVerdict.Unknown
-                }
-            } catch (t: Throwable) {
-                // ndsInfo already folds its own failures into Failed
-                // and lets CancellationException through; this catch
-                // is the engine load (Cia3ds.get) failing before the
-                // sniff could run.
-                if (t is CancellationException) throw t
-                NdsVerdict.Unknown
-            }
+    val createdFiles = mutableListOf<DocumentFile>()
+    try {
+        val out = mutableListOf<BatchItem>()
+        val usedOutNames = mutableSetOf<String>()
+        for (entry in entries) {
+            currentCoroutineContext().ensureActive()
+            val baseName = entry.name.substringBeforeLast('.')
+            var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
-                continue
+                verdict = try {
+                    when (val sniff = Cia3ds.get(ctx).ndsInfo(entry.uri)) {
+                        is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                        NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                        is NdsSniffResult.Failed -> NdsVerdict.Unknown
+                    }
+                } catch (t: Throwable) {
+                    // ndsInfo already folds its own failures into Failed
+                    // and lets CancellationException through; this catch
+                    // is the engine load (Cia3ds.get) failing before the
+                    // sniff could run.
+                    if (t is CancellationException) throw t
+                    NdsVerdict.Unknown
+                }
+                if (verdict == NdsVerdict.Unknown) {
+                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
+                    continue
+                }
             }
-        }
-        val outFile = createBatchOutputFile(
-            targetDir = outDir,
-            baseName = baseName,
-            verdictIsNds = verdict is NdsVerdict.Nds,
-            format = format,
-            ndsFormat = ndsFormat,
-            template = template,
-            usedOutNames = usedOutNames,
-        ) ?: continue
-        out.add(
-            BatchItem(
-                source = BatchSource.Direct(entry.uri),
-                output = outFile.uri,
-                displayName = entry.name,
-                inputSizeBytes = entry.size,
-                ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
-                verdict = verdict,
-                isCia = entry.name.isCiaName(),
-                isThreeDsRom = entry.name.isThreeDsRomName(),
+            val outFile = createBatchOutputFile(
+                targetDir = outDir,
+                baseName = baseName,
+                verdictIsNds = verdict is NdsVerdict.Nds,
+                format = format,
+                ndsFormat = ndsFormat,
+                template = template,
+                usedOutNames = usedOutNames,
+            ) ?: continue
+            createdFiles += outFile
+            out.add(
+                BatchItem(
+                    source = BatchSource.Direct(entry.uri),
+                    output = outFile.uri,
+                    displayName = entry.name,
+                    inputSizeBytes = entry.size,
+                    ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
+                    verdict = verdict,
+                    isCia = entry.name.isCiaName(),
+                    isThreeDsRom = entry.name.isThreeDsRomName(),
+                )
             )
-        )
+        }
+        return out
+    } catch (t: Throwable) {
+        createdFiles.forEach { runCatching { it.delete() } }
+        throw t
     }
-    return out
 }
 
 // Deletes the outputs prep created for items that will not be
