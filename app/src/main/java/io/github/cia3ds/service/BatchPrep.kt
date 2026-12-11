@@ -70,11 +70,27 @@ internal fun resolveBatchOutputName(
 // One child of a folder listing: its display name, its document id
 // (for rebuilding a child document uri without a second query) and
 // whether it is a directory.
-private data class ListedChild(
+internal data class ListedChild(
     val name: String,
     val documentId: String,
     val isDirectory: Boolean,
 )
+
+// The existing grouped folder for a zip in a listing of the output
+// folder, if one is there. The match ignores case, like every other
+// name comparison in this file (the listings are lowercased): the
+// providers this runs against (FAT/SD via ExternalStorageProvider)
+// treat "Games" and "games" as the same name, so a case-sensitive
+// miss would create a second, uniquified folder and split this
+// run's outputs from the grouped folder already there. Pure, so the
+// matching rule is unit-testable.
+internal fun findGroupedFolderChild(
+    children: List<ListedChild>,
+    zipBaseName: String,
+): ListedChild? =
+    children.firstOrNull {
+        it.isDirectory && it.name.equals(zipBaseName, ignoreCase = true)
+    }
 
 // The tree uri behind a tree (or tree-child document) uri, and the
 // document id a child-documents uri needs for it: the segment after
@@ -216,17 +232,28 @@ suspend fun buildBatchItemsForZip(
             // fallback covers a folder listChildren cannot query.
             val children = listChildren(ctx, outDir)
             val existingDir = children
-                ?.firstOrNull { it.name == zipBaseName && it.isDirectory }
+                ?.let { findGroupedFolderChild(it, zipBaseName) }
                 ?.let { child ->
                     val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
                     val childUri =
                         DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
-                    DocumentFile.fromSingleUri(ctx, childUri)
+                    // fromTreeUri, not fromSingleUri: a single-uri
+                    // document reports isDirectory but its createFile
+                    // throws UnsupportedOperationException, so the
+                    // reused folder could never take an output. The
+                    // tree document is the writable one.
+                    DocumentFile.fromTreeUri(ctx, childUri)
                 }
                 ?.takeIf { it.isDirectory }
             val foundDir = existingDir
                 ?: if (children == null) {
-                    outDir.findFile(zipBaseName)?.takeIf { it.isDirectory }
+                    // The same case-insensitive match on the fallback
+                    // listing (findFile would miss "games" for
+                    // "Games" on a case-insensitive provider).
+                    outDir.listFiles().firstOrNull {
+                        it.isDirectory &&
+                            it.name?.equals(zipBaseName, ignoreCase = true) == true
+                    }
                 } else {
                     null
                 }

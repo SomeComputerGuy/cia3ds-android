@@ -65,6 +65,35 @@ class BatchPrepTest {
         assertEquals("Game (2)", name)
     }
 
+    // --- grouped-folder reuse: an existing folder from an earlier
+    // run must be found again (and reused as a tree document, so
+    // createFile works in it) instead of a second folder being
+    // created beside it ---
+
+    @Test
+    fun groupedFolderMatchIgnoresCase() {
+        // Output folder already holds "games/" from a previous
+        // grouped run; batching "Games.zip" must reuse it, on the
+        // case-insensitive providers (FAT/SD) this runs against.
+        val children = listOf(
+            ListedChild("games", "child:games", true),
+            ListedChild("notes.txt", "child:notes", false),
+        )
+        assertEquals(
+            "child:games",
+            findGroupedFolderChild(children, "Games")?.documentId,
+        )
+    }
+
+    @Test
+    fun groupedFolderMatchRequiresDirectory() {
+        val children = listOf(
+            ListedChild("Games", "child:games-file", false),
+        )
+        assertEquals(null, findGroupedFolderChild(children, "Games"))
+        assertEquals(null, findGroupedFolderChild(children, "Other"))
+    }
+
     // --- cleanup decisions: which prep-created outputs are taken
     // back, and which items a cancel still owns ---
 

@@ -105,6 +105,7 @@ import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
@@ -126,6 +127,17 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 enum class InputMode { None, SingleFile, Zip, MultiPick }
+
+// One batch candidate for the space preflight: its name, size and
+// settled verdict, plus its uri for a direct file (null for a zip
+// entry, whose extracted temp is a regular file: the preflight
+// charges that temp as zipTemp instead of probing a staging fd).
+private data class BatchSpaceCandidate(
+    val name: String,
+    val size: Long,
+    val verdict: NdsVerdict,
+    val uri: Uri?,
+)
 
 // One file a multi-pick did not take as a batch item, listed as
 // skipped in the tile's file list: a .zip (never expanded inside a
@@ -760,6 +772,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             spaceName.isCiaName(),
         )
         val fromZip = inputMode == InputMode.Zip
+        val singleUri = singleFileUri
         val threeDsRomName = spaceName.isThreeDsRomName()
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
@@ -768,7 +781,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     inputBytes,
                     isNds = spaceIsNds,
                     isTwlCia = spaceIsTwlCia,
-                    fromZip = fromZip,
+                    // A zip entry's extracted temp is charged as
+                    // zipTemp; a direct file is charged for the
+                    // staged copy only when its fd kind forces the
+                    // native side to stage it (pipe/streaming).
+                    needsStaging = if (fromZip) {
+                        false
+                    } else {
+                        singleUri?.let { inputNeedsStaging(appContext, it) } ?: false
+                    },
+                    zipTemp = fromZip,
                     threeDsRomName = threeDsRomName,
                     useNcsdRebuild = useNcsdRebuild,
                 )
@@ -799,19 +821,24 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // PendingStart.BatchTree event for the composable (see
     // onSingleOutputPicked). One candidate list for both batch inputs:
     // a zip's entries and a multi-pick's direct files contribute
-    // (name, size, settled verdict) the same way; only the zip
-    // charges carry the extracted-temp peak (fromZip).
+    // (name, size, settled verdict, uri) the same way; only the zip
+    // charges carry the extracted-temp peak (zipTemp), and only a
+    // direct file whose fd forces staging carries needsStaging.
     fun onBatchOutputPicked(
         template: String,
         treeUri: Uri,
     ) {
         val pickGeneration = inputGeneration
-        val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
-            InputMode.Zip -> zipEntries.map { Triple(it.name, it.size, it.verdict) }
-            InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
+        val spaceCandidates: List<BatchSpaceCandidate> = when (inputMode) {
+            InputMode.Zip -> zipEntries.map {
+                BatchSpaceCandidate(it.name, it.size, it.verdict, null)
+            }
+            InputMode.MultiPick -> multiPickEntries.map {
+                BatchSpaceCandidate(it.name, it.size, it.verdict, it.uri)
+            }
             else -> emptyList()
         }
-        val totalBytes = spaceCandidates.sumOf { it.second }
+        val totalBytes = spaceCandidates.sumOf { it.size }
         val fromZip = inputMode == InputMode.Zip
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
@@ -825,17 +852,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // multiplier of the summed sizes.
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
-                for ((candName, candSize, candVerdict) in spaceCandidates) {
+                for (cand in spaceCandidates) {
                     val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
-                        candVerdict,
-                        candName.isCiaName(),
+                        cand.verdict,
+                        cand.name.isCiaName(),
                     )
                     val (entryCacheBytes, entryDestBytes) = spaceChargeBytes(
-                        candSize,
+                        cand.size,
                         isNds = entryIsNds,
                         isTwlCia = entryIsTwlCia,
-                        fromZip = fromZip,
-                        threeDsRomName = candName.isThreeDsRomName(),
+                        needsStaging = cand.uri?.let {
+                            inputNeedsStaging(appContext, it)
+                        } ?: false,
+                        zipTemp = fromZip,
+                        threeDsRomName = cand.name.isThreeDsRomName(),
                         useNcsdRebuild = useNcsdRebuild,
                     )
                     peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
