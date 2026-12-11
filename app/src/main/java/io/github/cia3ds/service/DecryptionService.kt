@@ -172,7 +172,7 @@ class DecryptionService : Service() {
                 val summary = batchLog.finish(failedResults) { ok, skipped, failed ->
                     getString(R.string.batch_done_summary, ok, skipped, failed)
                 }
-                LogStream.start(this@DecryptionService, append = false)
+                LogStream.start(this@DecryptionService)
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
                 summary.forEach { LogStream.append(it) }
                 LogStream.stop()
@@ -193,7 +193,7 @@ class DecryptionService : Service() {
             val results = mutableListOf<BatchResult>()
             var failed = 0
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
-            LogStream.start(this@DecryptionService, append = false)
+            LogStream.start(this@DecryptionService)
             LogStream.append("== batch start: ${items.size} item(s) ==")
             try {
                 items.forEachIndexed { index, item ->
@@ -329,12 +329,14 @@ class DecryptionService : Service() {
                                 publish()
                                 val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
                                 // Take ownership of the temp before
-                                // any cancellation point: extraction
-                                // is blocking, so a cancel that landed
-                                // during it is only seen at the
-                                // ensureActive below, and the per-item
-                                // finally must already see the file to
-                                // delete it.
+                                // the next cancellation point: a
+                                // cancel during extraction deletes
+                                // the temp inside extractZipEntryToTemp
+                                // and throws, while one landing after
+                                // it returns is seen at the
+                                // ensureActive below, where the
+                                // per-item finally must already see
+                                // the file to delete it.
                                 if (tmp != null) tempFile = tmp
                                 ensureActive()
                                 if (tmp == null) {
