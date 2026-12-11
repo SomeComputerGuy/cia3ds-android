@@ -558,7 +558,7 @@ class DecryptionService : Service() {
             else -> getString(R.string.notif_text, done, total)
         }
         return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notif_title))
             .setContentText(text)
             .setProgress(if (single) 100 else total, if (single) percent.coerceIn(0, 100) else done, false)
@@ -584,7 +584,7 @@ class DecryptionService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val notif = NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(getString(R.string.notif_done_title))
             .setContentText(getString(R.string.notif_done_text, ok, skipped, failed))
             .setAutoCancel(true)
