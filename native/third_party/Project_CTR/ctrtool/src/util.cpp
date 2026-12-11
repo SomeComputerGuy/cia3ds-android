@@ -4,6 +4,40 @@
 #include <tc/io/SubStream.h>
 #include <tc/io/IOUtil.h>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef SYNC_FILE_RANGE_WRITE
+#define SYNC_FILE_RANGE_WRITE 2
+#endif
+#endif
+
+namespace ctrtool
+{
+
+/* Kick writeback of [offset, offset+length) and drop its page-cache
+ * pages, so a multi-gigabyte streaming write does not leave gigabytes
+ * of dirty pages buffered in cache (Android's lmkd kills other apps
+ * under the resulting memory pressure). Best-effort: errors ignored.
+ * sync_file_range goes through the syscall because bionic declares it
+ * only from API 26. */
+void dropCacheBehind(int fd, int64_t offset, int64_t length)
+{
+#ifndef _WIN32
+	if (fd < 0) return;
+#ifdef SYS_sync_file_range
+	::syscall(SYS_sync_file_range, fd, (off_t)offset, (off_t)length, SYNC_FILE_RANGE_WRITE);
+#endif
+	::posix_fadvise(fd, (off_t)offset, (off_t)length, POSIX_FADV_DONTNEED);
+#else
+	(void)fd; (void)offset; (void)length;
+#endif
+}
+
+}
+
 void ctrtool::writeSubStreamToFile(const std::shared_ptr<tc::io::IStream>& in_stream, int64_t offset, int64_t length, const tc::io::Path& out_path, tc::ByteData& cache)
 {
 	writeStreamToStream(std::make_shared<tc::io::SubStream>(tc::io::SubStream(in_stream, offset, length)), std::make_shared<tc::io::FileStream>(tc::io::FileStream(out_path, tc::io::FileMode::Create, tc::io::FileAccess::Write)), cache);
@@ -31,6 +65,12 @@ void ctrtool::writeStreamToStream(const std::shared_ptr<tc::io::IStream>& in_str
 	
 	in_stream->seek(0, tc::io::SeekOrigin::Begin);
 	out_stream->seek(0, tc::io::SeekOrigin::Begin);
+	/* Page-cache hygiene: every 64MiB written, kick writeback and drop
+	 * the cache behind the write cursor (see dropCacheBehind). */
+	tc::io::FileStream* out_file = dynamic_cast<tc::io::FileStream*>(out_stream.get());
+	int out_fd = out_file != nullptr ? out_file->fd() : -1;
+	int64_t written_anchor = 0;
+	int64_t since_drop = 0;
 	for (int64_t remaining_data = in_stream->length(); remaining_data > 0;)
 	{
 		cache_read_len = in_stream->read(cache.data(), cache.size());
@@ -40,6 +80,13 @@ void ctrtool::writeStreamToStream(const std::shared_ptr<tc::io::IStream>& in_str
 		}
 
 		out_stream->write(cache.data(), cache_read_len);
+		since_drop += int64_t(cache_read_len);
+		if (since_drop >= 0x4000000)
+		{
+			dropCacheBehind(out_fd, written_anchor, since_drop);
+			written_anchor += since_drop;
+			since_drop = 0;
+		}
 
 		remaining_data -= int64_t(cache_read_len);
 	}

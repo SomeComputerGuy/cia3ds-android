@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -17,6 +18,9 @@
 #endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
+#endif
+#ifndef SYNC_FILE_RANGE_WRITE
+#define SYNC_FILE_RANGE_WRITE 2
 #endif
 
 /* The one streaming-copy implementation for the whole native layer:
@@ -98,13 +102,34 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
     return true;
 }
 
+/* Best-effort page-cache hygiene for a streamed range: kick writeback
+ * of [off, off+len) and drop its cache pages, so a multi-gigabyte copy
+ * does not leave gigabytes of dirty pages buffered in the page cache
+ * (Android's lmkd reacts to the resulting memory pressure by killing
+ * other background apps while the job runs). sync_file_range goes
+ * through the syscall: bionic only declares it from API 26 (minSdk is
+ * 24), and the raw syscall works everywhere. Errors are ignored --
+ * pipes and SAF/FUSE providers may refuse both calls, and a dropped
+ * cache page is only ever a performance concern, never correctness. */
+inline void drop_cache_behind(int fd, uint64_t off, uint64_t len) {
+#ifdef SYS_sync_file_range
+    ::syscall(SYS_sync_file_range, fd, (off_t)off, (off_t)len,
+              SYNC_FILE_RANGE_WRITE);
+#endif
+    posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+}
+
 /* Regular destination fds get an fdatasync so delayed errors surface
  * here. Pipes and other non-regular fds have nothing to flush. A
  * provider that cannot fdatasync a regular file has nothing to
  * flush either; real delayed errors (ENOSPC, EFBIG, EIO) still fail.
  * A destination whose fstat fails is an error, not a skip: the copy
  * itself succeeded through this fd, so a failed stat means the fd
- * is broken in a way the caller must hear about here. */
+ * is broken in a way the caller must hear about here.
+ *
+ * After a successful sync the pages are clean, so the whole file's
+ * cache can go too (len 0 advises to EOF): the caller is done with a
+ * flushed destination. */
 inline bool flush_dest(int fd, CopyOutcome &out) {
     struct stat st;
     while (fstat(fd, &st) != 0) {
@@ -121,6 +146,7 @@ inline bool flush_dest(int fd, CopyOutcome &out) {
         out.phase = CopyPhase::Flush;
         return false;
     }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
     return true;
 }
 
@@ -132,8 +158,28 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
                       const CopyOptions &opts, uint64_t expected,
                       bool use_pread, uint64_t range_start) {
     constexpr size_t kBuf = 256 * 1024;
+    /* Drop page cache behind the streamed ranges every 64 MiB (see
+     * drop_cache_behind): bounds dirty-page accumulation on
+     * multi-gigabyte copies to roughly one stride. Anchors are the
+     * next not-yet-dropped offsets on each side; a side that is not a
+     * regular file (pipe, SAF fd) skips its drops. */
+    constexpr uint64_t kDropStride = 64 * 1024 * 1024;
     std::unique_ptr<char[]> buf(new char[kBuf]);
     const uint64_t start_copied = out.copied;
+    uint64_t src_anchor = 0, dst_anchor = 0, dropped = 0;
+    bool src_drops = false, dst_drops = false;
+    {
+        struct stat st;
+        if (fstat(in_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            off_t cur = use_pread ? (off_t)range_start
+                                  : lseek(in_fd, 0, SEEK_CUR);
+            if (cur >= 0) { src_anchor = (uint64_t)cur; src_drops = true; }
+        }
+        if (fstat(out_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+            off_t cur = lseek(out_fd, 0, SEEK_CUR);
+            if (cur >= 0) { dst_anchor = (uint64_t)cur; dst_drops = true; }
+        }
+    }
     for (;;) {
         if (opts.cancelled && opts.cancelled()) {
             out.cancelled = true;
@@ -155,6 +201,15 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
         if (n < 0) { out.error = errno; out.phase = CopyPhase::Read; return false; }
         if (n == 0) break;
         if (!write_all(out_fd, buf.get(), (size_t)n, out)) return false;
+        if ((src_drops || dst_drops)
+            && out.copied - start_copied - dropped >= kDropStride) {
+            uint64_t len = out.copied - start_copied - dropped;
+            if (src_drops) drop_cache_behind(in_fd, src_anchor, len);
+            if (dst_drops) drop_cache_behind(out_fd, dst_anchor, len);
+            src_anchor += len;
+            dst_anchor += len;
+            dropped += len;
+        }
         if (opts.progress && out.total > 0) {
             opts.progress((int)(out.copied * 100 / out.total));
         }

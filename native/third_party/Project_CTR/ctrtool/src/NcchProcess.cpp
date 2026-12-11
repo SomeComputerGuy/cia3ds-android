@@ -7,6 +7,7 @@
 
 #include <ntd/n3ds/CtrKeyGenerator.h>
 #include <ntd/n3ds/exheader.h>
+#include "util.h"
 #include "ExHeaderProcess.h"
 #include "ExeFsProcess.h"
 #include "IvfcProcess.h"
@@ -791,6 +792,12 @@ void ctrtool::NcchProcess::extractRegionBinaries()
 
 			in_stream->seek(0, tc::io::SeekOrigin::Begin);
 			out_stream->seek(0, tc::io::SeekOrigin::Begin);
+			/* Page-cache hygiene: every 64MiB written, kick writeback
+			 * and drop the cache behind the write cursor. */
+			tc::io::FileStream* out_file = dynamic_cast<tc::io::FileStream*>(out_stream.get());
+			int out_fd = out_file != nullptr ? out_file->fd() : -1;
+			int64_t written_anchor = 0;
+			int64_t since_drop = 0;
 			for (int64_t remaining_data = in_stream->length(); remaining_data > 0;)
 			{
 				cache_read_len = in_stream->read(cache.data(), cache.size());
@@ -800,6 +807,13 @@ void ctrtool::NcchProcess::extractRegionBinaries()
 				}
 
 				out_stream->write(cache.data(), cache_read_len);
+				since_drop += int64_t(cache_read_len);
+				if (since_drop >= 0x4000000)
+				{
+					ctrtool::dropCacheBehind(out_fd, written_anchor, since_drop);
+					written_anchor += since_drop;
+					since_drop = 0;
+				}
 
 				remaining_data -= int64_t(cache_read_len);
 			}

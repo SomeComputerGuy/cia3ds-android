@@ -43,6 +43,7 @@ int TruncateFile64(char *filename, u64 filelen);
 //IO Misc
 u8* ImportFile(char *file, u64 size);
 void WriteBuffer(const void *buffer, u64 size, u64 offset, FILE *output);
+void DropCacheBehind(int fd, u64 offset, u64 len);
 void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *file);
 int fseek_64(FILE *fp, u64 file_pos);
 

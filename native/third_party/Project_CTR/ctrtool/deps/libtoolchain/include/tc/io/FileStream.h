@@ -104,6 +104,12 @@ public:
 	int64_t position();
 
 		/**
+		 * @brief Gets the underlying POSIX file descriptor, or -1 when the stream is disposed or not a POSIX file.
+		 * @note Added for the Android build's page-cache hygiene in ctrtool's streaming writes.
+		 **/
+	int fd() const;
+
+		/**
 		 * @brief Reads a sequence of bytes from the current stream and advances the position within the stream by the number of bytes read.
 		 * 
 		 * @param[out] ptr Pointer to an array of bytes. When this method returns, @p ptr contains the specified byte array with the values between 0 and (@p count - 1) replaced by the bytes read from the current source.

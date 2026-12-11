@@ -720,6 +720,11 @@ int WriteCciDataToOutput(cci_settings *set)
 				if(!input){ free(stream_buffer); return FAILED_TO_OPEN_FILE; }
 				fseek_64(set->out, set->content.cOffset[i]);
 				u64 remaining = set->content.dSize[i];
+				/* Page-cache hygiene: every 64MB, write back and drop
+				 * the cache behind the streamed ranges. */
+				u64 outAnchor = set->content.cOffset[i];
+				u64 inAnchor = 0;
+				u64 sinceDrop = 0;
 				while(remaining > 0){
 					size_t chunk = remaining > MB ? MB : (size_t)remaining;
 					if(fread(stream_buffer, 1, chunk, input) != chunk
@@ -729,6 +734,14 @@ int WriteCciDataToOutput(cci_settings *set)
 						return FAILED_TO_IMPORT_FILE;
 					}
 					remaining -= chunk;
+					sinceDrop += chunk;
+					if(sinceDrop >= 64*MB){
+						DropCacheBehind(fileno(set->out), outAnchor, sinceDrop);
+						DropCacheBehind(fileno(input), inAnchor, sinceDrop);
+						outAnchor += sinceDrop;
+						inAnchor += sinceDrop;
+						sinceDrop = 0;
+					}
 				}
 				fclose(input);
 			}

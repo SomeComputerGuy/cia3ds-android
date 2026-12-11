@@ -91,6 +91,15 @@ int64_t tc::io::FileStream::position()
 	return seek_impl(0, SeekOrigin::Current);
 }
 
+int tc::io::FileStream::fd() const
+{
+#ifdef _WIN32
+	return -1;
+#else
+	return mFileHandle == nullptr ? -1 : mFileHandle->handle;
+#endif
+}
+
 size_t tc::io::FileStream::read(byte_t* ptr, size_t count)
 {
 	if (mFileHandle == nullptr)

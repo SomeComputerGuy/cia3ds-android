@@ -1,5 +1,7 @@
 #include "lib.h"
 #include <mbedtls/base64.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 
 #define IO_BLOCKSIZE 5*MB
 
@@ -294,6 +296,24 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
 	for (; size > IO_BLOCKSIZE; size -= IO_BLOCKSIZE, _buffer += IO_BLOCKSIZE)
 		fread(_buffer, IO_BLOCKSIZE, 1, fp);
 	fread(_buffer, size, 1, fp);
+}
+
+#ifndef SYNC_FILE_RANGE_WRITE
+#define SYNC_FILE_RANGE_WRITE 2
+#endif
+
+/* Kick writeback of [offset, offset+len) and drop its page-cache pages,
+ * so a multi-gigabyte streaming write does not leave gigabytes of dirty
+ * pages buffered in cache (Android's lmkd kills other apps under the
+ * resulting memory pressure). Best-effort: errors are ignored.
+ * sync_file_range goes through the syscall because bionic declares it
+ * only from API 26. */
+void DropCacheBehind(int fd, u64 offset, u64 len)
+{
+#ifdef SYS_sync_file_range
+	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE);
+#endif
+	posix_fadvise(fd, (off64_t)offset, (off64_t)len, POSIX_FADV_DONTNEED);
 }
 
 int fseek_64(FILE *fp, u64 file_pos)

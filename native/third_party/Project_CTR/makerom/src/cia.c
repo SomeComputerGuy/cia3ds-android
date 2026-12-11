@@ -808,6 +808,11 @@ int WriteCiaToFile(cia_settings *ciaset)
 			if(!input){ free(buffer); return FAILED_TO_OPEN_FILE; }
 			fseek_64(ciaset->out, ciaset->ciaSections.contentOffset + ciaset->content.offset[i]);
 			u64 remaining = ciaset->content.size[i];
+			/* Page-cache hygiene: every 64MB, write back and drop the
+			 * cache behind the streamed ranges (see DropCacheBehind). */
+			u64 outAnchor = ciaset->ciaSections.contentOffset + ciaset->content.offset[i];
+			u64 inAnchor = 0;
+			u64 sinceDrop = 0;
 			while(remaining > 0){
 				size_t chunk = remaining > MB ? MB : (size_t)remaining;
 				if(fread(buffer, 1, chunk, input) != chunk
@@ -817,6 +822,14 @@ int WriteCiaToFile(cia_settings *ciaset)
 					return FAILED_TO_IMPORT_FILE;
 				}
 				remaining -= chunk;
+				sinceDrop += chunk;
+				if(sinceDrop >= 64*MB){
+					DropCacheBehind(fileno(ciaset->out), outAnchor, sinceDrop);
+					DropCacheBehind(fileno(input), inAnchor, sinceDrop);
+					outAnchor += sinceDrop;
+					inAnchor += sinceDrop;
+					sinceDrop = 0;
+				}
 			}
 			fclose(input);
 		}
