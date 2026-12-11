@@ -68,6 +68,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeCancel()
 
+    private external fun nativeClearCancel()
+
     // The engine version is the app version, so it cannot drift from
     // the release the user installed.
     fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom+ndstool)"
@@ -126,8 +128,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ) { rc ->
         when (rc) {
             0 -> DecryptResult.Success
-            10, 11 -> DecryptResult.AlreadyDecrypted
-            12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (already decrypted, wrong file type, or corrupt)")
+            10 -> DecryptResult.AlreadyDecrypted
+            11 -> DecryptResult.Failure("ctrtool extracted no contents from this file (corrupt or unsupported file)")
+            12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (wrong file type, or corrupt)")
             13 -> DecryptResult.Cancelled
             6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
             5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
@@ -262,13 +265,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // descriptors only after the native call is done with their fd
     // numbers -- and a cancelled job still delivers its cancelled
     // result (rc 13) instead of the shield completing into a
-    // cancelled job. The isCancelled checks cover a cancel that lands
-    // before a job clears the flag at entry (the native jobs clear it
-    // on entry, so a stale set would be lost) or after native
-    // returned without seeing the flag. nativeJobMutex is held
-    // across all of this: a second job cannot enter native -- and
-    // clear the cancel flag there -- until this call has returned,
-    // and isNativeBusy stays true for the service gate throughout.
+    // cancelled job. The flag is cleared here, under nativeJobMutex
+    // immediately before nativeCall, with the isCancelled check
+    // after it (so a cancel landing before the clear is still
+    // caught and one landing after it sets the flag the job polls):
+    // the native jobs never clear it, so a stop pressed while a job
+    // waits behind a preview/sniff on the native mutex cannot be
+    // stolen by that job's own entry clear. The trailing
+    // isCancelled check covers a cancel after native returned
+    // without seeing the flag. nativeJobMutex is held across all
+    // of this, and isNativeBusy stays true for the service gate
+    // throughout.
     private suspend fun runNative(
         input: Uri,
         output: Uri,
@@ -304,6 +311,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
                             LogStream.append(line)
                             logEmit(line)
                         }
+                        // Drop any stale flag left by a finished
+                        // job before the isCancelled check, so a
+                        // stop for this job (before the clear:
+                        // caught by the check; after it: seen by
+                        // native's polls) is never cleared away.
+                        runCatching { nativeClearCancel() }
                         val rc = if (callerJob.isCancelled) {
                             13
                         } else {
