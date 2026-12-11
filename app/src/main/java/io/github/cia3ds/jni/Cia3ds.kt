@@ -23,6 +23,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.Locale
 
 class Cia3ds private constructor(private val appCtx: Context) {
 
@@ -721,5 +722,5 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
     // qualifies: its extension is the container's, not the ROM's.
     fun isNoOp(info: NdsInfo, inputExtension: String): Boolean =
         info.alreadyDecrypted && !trimmed && opsFor(info) == 0 &&
-            extension == inputExtension.lowercase()
+            extension == inputExtension.lowercase(Locale.ROOT)
 }
