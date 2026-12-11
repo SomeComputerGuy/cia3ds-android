@@ -105,8 +105,7 @@ import io.github.cia3ds.util.isSupportedInputName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.scanZip
 import io.github.cia3ds.util.spaceFlagsForVerdict
-import io.github.cia3ds.util.spaceHeadroomMultiplier
-import io.github.cia3ds.util.spaceNeededBytes
+import io.github.cia3ds.util.spaceChargeBytes
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -619,13 +618,14 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 state.effectiveNdsVerdict(),
                 spaceName.isCiaName(),
             )
-            val check = checkFreeSpace(ctx, spaceNeededBytes(inputBytes, spaceHeadroomMultiplier(
+            val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(inputBytes,
                 isNds = spaceIsNds,
                 isTwlCia = spaceIsTwlCia,
                 fromZip = inputMode == InputMode.Zip,
                 threeDsRomName = spaceName.isThreeDsRomName(),
                 useNcsdRebuild = format.useNcsdRebuild,
-            )), uri)
+            )
+            val check = checkFreeSpace(ctx, spaceCacheBytes, spaceDestBytes, uri)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
@@ -653,24 +653,29 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             }
             val totalBytes = zipEntries.sumOf { it.size }
             // Items run one at a time, so the upfront need is the
-            // largest per-item peak (zip temp + base peak, on the
+            // largest per-item peak on each volume (zip temp + base
+            // peak in cache, one output at the destination, on the
             // same scanned verdicts the service re-sniffs per item;
             // an unsettled .cia is charged as DSiWare, its worst
             // case), not a multiplier of the summed sizes.
-            val peakNeededBytes = zipEntries.maxOfOrNull { entry ->
+            var peakCacheBytes = 0L
+            var peakDestBytes = 0L
+            for (entry in zipEntries) {
                 val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
                     entry.verdict,
                     entry.name.isCiaName(),
                 )
-                spaceNeededBytes(entry.size, spaceHeadroomMultiplier(
+                val (entryCacheBytes, entryDestBytes) = spaceChargeBytes(entry.size,
                     isNds = entryIsNds,
                     isTwlCia = entryIsTwlCia,
                     fromZip = true,
                     threeDsRomName = entry.name.isThreeDsRomName(),
                     useNcsdRebuild = format.useNcsdRebuild,
-                ))
-            } ?: 0L
-            val check = checkFreeSpace(ctx, peakNeededBytes, uri)
+                )
+                peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
+                peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
+            }
+            val check = checkFreeSpace(ctx, peakCacheBytes, peakDestBytes, uri)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
