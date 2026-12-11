@@ -58,8 +58,8 @@ with a `cia3ds patch` comment:
 - `little.h` includes `<endian.h>` when `BYTE_ORDER` is not defined yet
   (Android bionic's `<sys/param.h>` does not define it); the
   commented-out template block and the unused `unsigned_long`/
-  `signed_long` wrappers are dropped (`header.h` uses only
-  `unsigned_int`/`unsigned_short`).
+  `signed_long` and `signed_int`/`signed_short` wrappers are dropped
+  (`header.h` uses only `unsigned_int`/`unsigned_short`).
 - `crc.h`: upstream's generic `CalcCcitt`/`CalcCrc`/`FCalcCrc`/
   `RevCrc`/`FixCrc`/`FFixCrc` templates are dropped with their
   CCITT-16/CRC-32 instantiations; `CalcCrc16` is the one CRC-16 of
@@ -73,7 +73,9 @@ with a `cia3ds patch` comment:
   statics, and its now-unused `crc.h` include is dropped.
 - `ndstool.h`: the unused upstream CLI/banner/overlay declarations
   are dropped -- the `MAX_FILEMASKS`/`BANNER_*` defines and the
-  `header`/`fNDS` globals alike (the ROM-type constants stay;
+  `header`/`fNDS` globals alike, with the `<sys/stat.h>`,
+  `<dirent.h>`, `<fcntl.h>`, `<vector>` and `<utility>` includes
+  that only served them (the ROM-type constants stay;
   `DecryptSecureArea` uses them).
 - `header.h`: the `CalcHeaderCRC`/`CalcLogoCRC`/`CalcSecureAreaCRC`
   declarations are dropped with the encrypt direction (their only

@@ -16,8 +16,9 @@ struct NdsModcryptArea {
 
 /* Reports whether modcrypt is enabled in this header (flag bit 0x1C.1)
  * and fills areas[] with the regions that have a nonzero size.
- * header must point to at least 0x360 bytes. Returns the number of
- * areas (0, 1 or 2). */
+ * areas[] is zeroed first, so it is defined on every return path
+ * (both slots zero when modcrypt is disabled). header must point to
+ * at least 0x360 bytes. Returns the number of areas (0, 1 or 2). */
 int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 
 /* Reports whether a pair of modcrypt descriptors describes regions

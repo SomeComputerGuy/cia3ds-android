@@ -2,11 +2,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
-#include <sys/stat.h>
-#include <dirent.h>
-#include <fcntl.h>
-#include <vector>
-#include <utility>
 #include "little.h"
 #include "header.h"
 
@@ -20,4 +15,6 @@
  * (MAX_FILEMASKS, the BANNER_BINARY/BANNER_IMAGE enum and the
  * header/fNDS globals) are dropped: none of them is used by the
  * vendored encryption/crc code, and DecryptSecureArea keeps its
- * file and header in locals instead (see encryption.cpp). */
+ * file and header in locals instead (see encryption.cpp). The
+ * <sys/stat.h>/<dirent.h>/<fcntl.h>/<vector>/<utility> includes
+ * that only served those declarations go with them. */

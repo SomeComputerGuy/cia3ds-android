@@ -93,6 +93,11 @@ static void derive_key(const uint8_t *header, uint8_t key[16]) {
 }
 
 int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]) {
+    /* Both slots are defined on every return path, including the
+     * disabled one below, so a caller may pass areas[] on to
+     * nds_modcrypt_areas_sane without reading uninitialised memory. */
+    areas[0].offset = areas[0].size = 0;
+    areas[1].offset = areas[1].size = 0;
     if (!(header[MODCRYPT_FLAG_OFFSET] & MODCRYPT_FLAG_ENABLED)) {
         return 0;
     }

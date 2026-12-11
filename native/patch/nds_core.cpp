@@ -365,6 +365,16 @@ int nds_process_staged(const char *path, int ops,
     auto emit = [&](const std::string &s) { if (log) log(s); };
     auto cancelled_now = [&]() -> bool { return cancelled && cancelled(); };
 
+    /* Validate the flag combination before anything file-dependent:
+     * an invalid combination is 21 even on a short file, so the
+     * caller can tell a programming error from a truncated dump.
+     * Bits 2 and 8 are invalid: there is no re-encryption. */
+    if ((ops & ~(NDS_OP_SECURE_DECRYPT | NDS_OP_MODCRYPT_DECRYPT |
+                 NDS_OP_TRIM)) != 0) {
+        emit("ERR: invalid operation combination");
+        return 21;
+    }
+
     NdsInfo info;
     int rc = nds_sniff_path(path, info);
     if (rc == 20) {
@@ -374,16 +384,6 @@ int nds_process_staged(const char *path, int ops,
     if (rc != 0) {
         emit("ERR: cannot read the file (short file?)");
         return 22;
-    }
-
-    /* Validate the flag combination before anything file-dependent:
-     * an invalid combination is 21 even on a short file, so the
-     * caller can tell a programming error from a truncated dump.
-     * Bits 2 and 8 are invalid: there is no re-encryption. */
-    if ((ops & ~(NDS_OP_SECURE_DECRYPT | NDS_OP_MODCRYPT_DECRYPT |
-                 NDS_OP_TRIM)) != 0) {
-        emit("ERR: invalid operation combination");
-        return 21;
     }
 
     /* A file shorter than the used size its own header claims is a
@@ -436,7 +436,10 @@ int nds_process_staged(const char *path, int ops,
         }
         close(fd);
         struct NdsModcryptArea areas[2];
-        nds_modcrypt_areas(hdr, areas);
+        if (nds_modcrypt_areas(hdr, areas) == 0) {
+            emit("ERR: this ROM has no modcrypt areas");
+            return 21;
+        }
         if (!nds_modcrypt_areas_sane(areas, info.file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
