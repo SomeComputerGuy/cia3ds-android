@@ -128,7 +128,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             0 -> DecryptResult.Success
             10, 11 -> DecryptResult.AlreadyDecrypted
             12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (already decrypted, wrong file type, or corrupt)")
-            13 -> DecryptResult.Failure("Cancelled by user")
+            13 -> DecryptResult.Cancelled
             6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
             5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
             1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
@@ -231,7 +231,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     ) { rc ->
         when (rc) {
             0 -> DecryptResult.Success
-            13 -> DecryptResult.Failure("Cancelled by user")
+            13 -> DecryptResult.Cancelled
             20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
             21 -> DecryptResult.Failure("This operation does not apply to this ROM")
             22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
@@ -475,6 +475,7 @@ fun interface NativeSeedFetcherCallback {
 sealed interface DecryptResult {
     data object Success : DecryptResult
     data object AlreadyDecrypted : DecryptResult
+    data object Cancelled : DecryptResult
     data class Failure(val message: String) : DecryptResult
 }
 
