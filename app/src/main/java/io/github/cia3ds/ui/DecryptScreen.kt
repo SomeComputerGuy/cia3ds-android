@@ -1313,14 +1313,14 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     // .cia holding a DSiWare title); sniff its entry now so the
     // format rows, preview card and save-as name follow the NDS
     // side before the user taps save. An entry whose pick-time
-    // hint already settled NotNds needs no sniff: the hint tests
-    // are the ones the full sniff starts with (zipEntryNdsHint).
+    // verdict already settled NotNds needs no sniff: the name and
+    // prefix tests are the ones the full sniff starts with.
     // Keyed on the generation too, like the single-file effect:
     // re-picking the same zip clears the verdict in reset.
     LaunchedEffect(pickedZipUri, zipEntries, state.inputGeneration) {
         if (inputMode != InputMode.Zip || zipEntries.size != 1) return@LaunchedEffect
         val entry = zipEntries.first()
-        if (entry.ndsHint == BatchNdsHint.NotNds) return@LaunchedEffect
+        if (entry.verdict == NdsVerdict.NotNds) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
         val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
@@ -1608,15 +1608,6 @@ private fun rememberBoundService(ctx: Context): DecryptionService? {
         onDispose { runCatching { ctx.unbindService(conn) } }
     }
     return service
-}
-
-// The one family-label map: every subtitle and preview badge uses it.
-@Composable
-private fun ndsFamilyBadge(family: NdsFamily?): String? = when (family) {
-    NdsFamily.Nds -> stringResource(R.string.nds_badge_nds)
-    NdsFamily.DsiEnhanced -> stringResource(R.string.nds_badge_dsi_enhanced)
-    NdsFamily.DsiOnly -> stringResource(R.string.nds_badge_dsi_only)
-    null -> null
 }
 
 private fun titleSubtitleParts(
