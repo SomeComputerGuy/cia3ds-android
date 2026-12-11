@@ -39,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.ensureActive
@@ -47,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DecryptionService : Service() {
 
@@ -109,10 +111,13 @@ class DecryptionService : Service() {
     // here; Busy
     // and StartFailed are refusals -- no job was started for these
     // items, so the caller still owns their prep-created outputs
-    // and must take them back and tell the user (the service
-    // likewise deletes them on StartFailed, where it publishes
-    // the failed Done itself). Returning Unit here would drop the
-    // request silently: the caller could neither clean up nor say
+    // and must take them back and tell the user. The service
+    // publishes the failed Done itself on StartFailed, but does not
+    // delete the outputs there: startBatch runs on the caller's
+    // (main) thread, each delete is a DocumentsProvider binder
+    // call, and the caller already takes them back on either
+    // refusal (on IO). Returning Unit here would drop the request
+    // silently: the caller could neither clean up nor say
     // anything.
     fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds): BatchStart {
         // Refuse while a batch collector has not finished (batchJob
@@ -141,10 +146,11 @@ class DecryptionService : Service() {
             // The cause stays in the log; the Android 15 daily
             // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
-            // No job will run for these items: take back the
-            // empty outputs prep created instead of leaving them
-            // in the folder under finished-sounding names.
-            items.forEach { deleteOutput(it) }
+            // No job will run for these items. The prep-created
+            // outputs stay the caller's to take back on this
+            // refusal (see the startBatch doc): deleting them here
+            // would run provider binder deletes on the caller's
+            // main thread, and the caller does it on IO anyway.
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
@@ -216,6 +222,28 @@ class DecryptionService : Service() {
             val results = mutableListOf<BatchResult>()
             var failed = 0
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
+            // The single view's format/trim fallback notices, per
+            // item, shared by the finished and unexpected-failure
+            // summaries below: a batch success saved as .cia instead
+            // of the requested rebuild format, or saved untrimmed,
+            // must not read as plain ok in the summary. Same
+            // conditions as FormatFallbackWarning in the UI.
+            val fallbackLine: (BatchResult) -> List<String> = { r ->
+                if (r.result !is DecryptResult.Success) {
+                    emptyList()
+                } else {
+                    buildList {
+                        if (r.metadata.actualFormat == ActualFormat.Cia &&
+                            format.useNcsdRebuild
+                        ) {
+                            add(getString(R.string.single_format_fallback, format.extension))
+                        }
+                        if (r.metadata.trimFallback) {
+                            add(getString(R.string.single_trim_fallback))
+                        }
+                    }
+                }
+            }
             LogStream.start(this@DecryptionService)
             LogStream.append("== batch start: ${items.size} item(s) ==")
             try {
@@ -344,7 +372,11 @@ class DecryptionService : Service() {
                     // and the output's volumes (StatFs, provider
                     // queries, an fd open) is the expensive part
                     // and cannot change between phases -- only the
-                    // charge drawn on them does.
+                    // charge drawn on them does. The one change: a
+                    // zip extraction writes its temp into the cache
+                    // volume, so the snapshot is dropped after a
+                    // successful extract (see runItem) and the next
+                    // check re-resolves against fresh free space.
                     var spaceVolumes: SpaceVolumes? = null
                     fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
                         val volumes = spaceVolumes
@@ -354,7 +386,13 @@ class DecryptionService : Service() {
                     }
 
                     var tempFile: java.io.File? = null
-                    val r = try {
+                    // One item, producing its result: every early exit
+                    // (pre-extract space, extract failure) returns a
+                    // result here and falls through to the shared
+                    // completion tail below, so the take-back, the
+                    // result recording, the log-file line and the
+                    // trailing ensureActive exist exactly once.
+                    suspend fun runItem(): DecryptResult {
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
                             is BatchSource.ZipEntry -> {
@@ -376,17 +414,10 @@ class DecryptionService : Service() {
                                     preExtractDestBytes,
                                 ) as? SpaceCheckResult.Low
                                 if (preExtractLow != null) {
-                                    results += BatchResult(
-                                        item.displayName,
-                                        lowSpaceFailure(preExtractLow.needed, preExtractLow.available),
-                                        currentLog.toList(),
+                                    return lowSpaceFailure(
+                                        preExtractLow.needed,
+                                        preExtractLow.available,
                                     )
-                                    completedCount.incrementAndGet()
-                                    // Nothing was written: take back
-                                    // the empty prep-created output.
-                                    deleteOutput(item)
-                                    failed += 1
-                                    return@forEachIndexed
                                 }
                                 addLog("extracting ${src.entryName} from zip…")
                                 LogStream.append("extracting ${src.entryName} from zip…")
@@ -404,16 +435,19 @@ class DecryptionService : Service() {
                                 if (tmp != null) tempFile = tmp
                                 ensureActive()
                                 if (tmp == null) {
-                                    results += BatchResult(
-                                        item.displayName,
-                                        DecryptResult.Failure(getString(R.string.error_zip_extract_failed)),
-                                        currentLog.toList(),
+                                    return DecryptResult.Failure(
+                                        getString(R.string.error_zip_extract_failed)
                                     )
-                                    completedCount.incrementAndGet()
-                                    deleteOutput(item)
-                                    failed += 1
-                                    return@forEachIndexed
                                 }
+                                // The extraction just wrote the temp
+                                // into the cache volume: the volumes
+                                // snapshot taken for the pre-extract
+                                // check overstates free space by the
+                                // temp's size from here on. Drop it so
+                                // the pre-sniff check re-resolves fresh
+                                // free space (the destination side is
+                                // re-resolved with it, one StatFs).
+                                spaceVolumes = null
                                 Uri.fromFile(tmp)
                             }
                         }
@@ -465,16 +499,12 @@ class DecryptionService : Service() {
                         // lands on the BatchResult instead of being
                         // re-scraped out of the "META:" log lines the
                         // batch UI used to parse.
-                        // The requested NDS format for this item,
-                        // resolved once: the no-op check below and
-                        // the engine call read the same value.
-                        val requestedNdsFormat = item.ndsFormat ?: ndsFormat
                         suspend fun runEngine(): DecryptResult {
                             val updates = if (sniffedInfo != null) {
                                 engine.processNdsAsFlow(
                                     input = inputUri,
                                     output = item.output,
-                                    ops = requestedNdsFormat.opsFor(sniffedInfo),
+                                    ops = ndsFormat.opsFor(sniffedInfo),
                                     originalName = item.displayName,
                                 )
                             } else {
@@ -529,7 +559,7 @@ class DecryptionService : Service() {
                                         currentMetadata.copy(alreadyDecrypted = true)
                                 }
                                 val ext = if (sniffedInfo != null) {
-                                    requestedNdsFormat.extension
+                                    ndsFormat.extension
                                 } else if (currentMetadata.actualFormat == ActualFormat.Cia) {
                                     "cia"
                                 } else {
@@ -557,7 +587,7 @@ class DecryptionService : Service() {
                             if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
                             fromZip = false,
                         )
-                        if (preSniffLow != null) {
+                        return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
                             val err = "NDS sniff failed: ${sniffResult.reason}"
@@ -566,7 +596,7 @@ class DecryptionService : Service() {
                             publish()
                             DecryptResult.Failure(err)
                         } else if (sniffedInfo != null &&
-                            requestedNdsFormat.isNoOp(
+                            ndsFormat.isNoOp(
                                 sniffedInfo,
                                 inputExtensionOf(item.displayName),
                             )
@@ -610,6 +640,9 @@ class DecryptionService : Service() {
                                 runEngineCancellable()
                             }
                         }
+                    }
+                    val r = try {
+                        runItem()
                     } finally {
                         // Each item deletes its own temp here, on
                         // every exit including cancellation.
@@ -632,28 +665,7 @@ class DecryptionService : Service() {
                 }
                 val summary = batchLog.finish(results.toList(), { ok, skipped, failed ->
                     getString(R.string.batch_done_summary, ok, skipped, failed)
-                }) { r ->
-                    // The single view's format/trim fallback
-                    // notices, per item: a batch success saved as
-                    // .cia instead of the requested rebuild format,
-                    // or saved untrimmed, must not read as plain ok
-                    // in the summary. Same conditions as
-                    // FormatFallbackWarning in the UI.
-                    if (r.result !is DecryptResult.Success) {
-                        emptyList()
-                    } else {
-                        buildList {
-                            if (r.metadata.actualFormat == ActualFormat.Cia &&
-                                format.useNcsdRebuild
-                            ) {
-                                add(getString(R.string.single_format_fallback, format.extension))
-                            }
-                            if (r.metadata.trimFallback) {
-                                add(getString(R.string.single_trim_fallback))
-                            }
-                        }
-                    }
-                }
+                }, fallbackLine)
                 summary.forEach { LogStream.append(it) }
                 LogStream.stop()
                 _state.value = BatchState.Done(results.toList(), format, ndsFormat, batchLog = batchLog.snapshot)
@@ -674,12 +686,36 @@ class DecryptionService : Service() {
                 stopForegroundCompat()
                 throw e
             } catch (t: Throwable) {
-                // An unexpected failure mid-batch is a non-success
-                // for every item it cut off: same take-back as a
-                // cancel, then propagate so the completion backstop
-                // settles the state as before.
-                unfinishedItems(items, results.size).forEach { deleteOutput(it) }
-                throw t
+                // An unexpected failure mid-batch settles here, in
+                // place: every item it cut off is a Failure, the
+                // finished items keep their results, and the state,
+                // foreground and done notification settle exactly as
+                // on the finished path. Rethrowing instead would
+                // settle nothing -- the finally below clears batchJob
+                // before the completion backstop can recognise this
+                // job, leaving Running forever, and an uncaught throw
+                // from this SupervisorJob launch (no exception
+                // handler) kills the process.
+                android.util.Log.e(TAG, "batch stopped unexpectedly", t)
+                val failure = DecryptResult.Failure(t.message ?: "unexpected error")
+                val cutOff = unfinishedItems(items, results.size)
+                cutOff.forEach { deleteOutput(it) }
+                val finalResults = results.toList() +
+                    cutOff.map { BatchResult(it.displayName, failure) }
+                val errLine =
+                    "ERR: batch stopped unexpectedly: ${t.message ?: "unexpected error"}"
+                batchLog.append(errLine)
+                LogStream.append(errLine)
+                val summary = batchLog.finish(finalResults, { ok, skipped, failed ->
+                    getString(R.string.batch_done_summary, ok, skipped, failed)
+                }, fallbackLine)
+                summary.forEach { LogStream.append(it) }
+                LogStream.stop()
+                _state.value = BatchState.Done(
+                    finalResults, format, ndsFormat, batchLog = batchLog.snapshot,
+                )
+                stopForegroundCompat()
+                postDoneNotification(finalResults)
             } finally {
                 // batchJob is cleared only when this collector
                 // finishes, and startBatch also refuses while the
@@ -729,13 +765,33 @@ class DecryptionService : Service() {
                     // back every output no result has settled.
                     // (When the body did run and cancelled itself,
                     // it already settled Cancelled above, so this
-                    // branch is not taken a second time.)
-                    unfinishedItems(items, completedCount.get()).forEach { deleteOutput(it) }
-                    _state.value = BatchState.Cancelled(running.batchLog, running.total)
-                    stopForegroundCompat()
-                    stopSelf()
+                    // branch is not taken a second time.) The
+                    // deletes are DocumentsProvider binder calls and
+                    // this handler runs synchronously in the
+                    // cancelling thread for such a job -- the main
+                    // thread when the UI/notification cancel lands --
+                    // so dispatch them on IO under NonCancellable
+                    // (as the UI-side take-backs do) and settle the
+                    // state only after they finish: batchJob stays
+                    // set until then, so startBatch still refuses
+                    // meanwhile, exactly as the cleanup above says.
+                    scope.launch {
+                        try {
+                            withContext(NonCancellable + Dispatchers.IO) {
+                                unfinishedItems(items, completedCount.get())
+                                    .forEach { deleteOutput(it) }
+                            }
+                        } finally {
+                            _state.value =
+                                BatchState.Cancelled(running.batchLog, running.total)
+                            stopForegroundCompat()
+                            stopSelf()
+                            if (batchJob === job) batchJob = null
+                        }
+                    }
+                } else {
+                    batchJob = null
                 }
-                batchJob = null
             }
         }
         // LAZY above: the field and handler are in place before the
@@ -907,7 +963,6 @@ data class BatchItem(
     val output: Uri,
     val displayName: String,
     val inputSizeBytes: Long = 0L,
-    val ndsFormat: NdsOutputFormat? = null,
     // The settled verdict for this item when one has run (batch
     // prep settles unsettled entries by sniffing them before naming
     // the output; a single direct file may still be Unknown here).

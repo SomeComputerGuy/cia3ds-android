@@ -127,7 +127,11 @@ private fun fsidOf(path: String): Long? =
 // and post-sniff -- reuses the same StatFs / DocumentsProvider /
 // fd resolution instead of paying it per check. Resolving is the
 // expensive part (see resolveSpaceVolumes); checking is then just
-// arithmetic on the snapshot.
+// arithmetic on the snapshot. The one case a snapshot goes stale
+// mid-item is a zip extraction writing its temp into the cache
+// volume; the service drops and re-resolves after a successful
+// extract, so no check ever gates on free space the temp already
+// took.
 class SpaceVolumes internal constructor(
     private val cacheVolume: SpaceVolume?,
     private val destVolume: SpaceVolume?,
