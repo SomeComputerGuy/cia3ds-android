@@ -51,7 +51,7 @@ Requirements:
 
 ```sh
 git clone --recurse-submodules -b release https://github.com/SomeComputerGuy/cia3dsnds-android.git
-cd cia3ds-android
+cd cia3dsnds-android
 ./gradlew :app:assembleDebug
 ```
 
@@ -70,15 +70,15 @@ The app has a single **Decrypt** tab that handles one file or many.
 
 ### Single file
 
-1. Tap *Choose a .cia, .3ds, .cci, .nds, .dsi, or .srl file* and pick the file.
+1. Tap *Choose .cia/.3ds/.cci/.nds/.dsi/.srl* and pick the file.
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
    latter two only apply to game titles; DLC, updates, and system titles
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
    pick `.nds` or `.dsi` (the extension is your choice, `.nds` by
    default) and optionally trim; the output is always decrypted.
 3. Tap *Decrypt and save* (*Trim and save* for a trimmed NDS/DSi
-   output), choose a destination filename, and watch progress on the
-   right pane.
+   output), choose a destination filename, and watch progress below
+   the controls (beside them on wide screens).
 
 ### Multiple files (zip)
 

@@ -2,10 +2,10 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [nds-support, release]
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [nds-support, release]
   workflow_dispatch:
 
 jobs:
