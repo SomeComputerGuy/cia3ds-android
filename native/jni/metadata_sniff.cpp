@@ -1,5 +1,6 @@
 #include "metadata_sniff.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@ bool pread_full(int fd, void *buf, size_t n, off_t off) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         got += (size_t)r;
     }
@@ -95,6 +97,11 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     bool tmd_says_encrypted = true;
     if (num_contents >= 1) {
         uint64_t cmd_off = tmd_off + sig_sz + sizeof(tmd_hdr) + 0x920;
+        /* sizeof(tmd_hdr) is the 100-byte ESTitleMetaHeader and 0x920
+         * (2336) is the ESV1TitleMetaHeader that follows it -- a
+         * 32-byte hash plus 64 content-meta groups of 36 bytes each
+         * (es_tmd.h next to the vendored ctrtool) -- so cmd_off is
+         * where the first content record starts. */
         uint8_t cmd0[48];
         if (pread_full(fd, cmd0, sizeof(cmd0), (off_t)cmd_off)) {
             // ESV1ContentMeta: id@0, index@4, type@6, size@8, hash@16.
