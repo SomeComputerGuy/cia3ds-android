@@ -5,16 +5,21 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,11 +38,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
+import io.github.cia3ds.util.LogStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 val LocalIncomingUri = compositionLocalOf<MutableState<Uri?>> {
     error("LocalIncomingUri not provided")
@@ -134,12 +144,91 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
 
 private enum class Screen { Decrypt, Settings, About }
 
+// Clipboard payloads travel through a binder transaction (about 1 MiB
+// in total), so a long log is copied from its tail.
+private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
+
+// The top bar's log icon: a menu to save or copy the current job log.
+// Both read LogStream's file, which every single and batch job writes,
+// so this needs nothing from the Decrypt screen's state. The items are
+// disabled while there is no log yet.
+@Composable
+private fun LogMenu() {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var expanded by remember { mutableStateOf(false) }
+    var hasLog by remember { mutableStateOf(false) }
+    val saveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val src = LogStream.file(ctx)
+                    if (src.exists()) {
+                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
+                            src.inputStream().use { it.copyTo(os) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Box {
+        IconButton(onClick = {
+            hasLog = LogStream.file(ctx).let { it.exists() && it.length() > 0 }
+            expanded = true
+        }) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ReceiptLong,
+                contentDescription = stringResource(R.string.log_menu),
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.log_save)) },
+                enabled = hasLog,
+                onClick = {
+                    expanded = false
+                    val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                        .format(java.util.Date())
+                    saveLauncher.launch("cia3dsnds-log-$ts.txt")
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.log_copy)) },
+                enabled = hasLog,
+                onClick = {
+                    expanded = false
+                    scope.launch {
+                        val text = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val f = LogStream.file(ctx)
+                                java.io.RandomAccessFile(f, "r").use { raf ->
+                                    val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                    raf.seek(start)
+                                    val buf = ByteArray((raf.length() - start).toInt())
+                                    raf.readFully(buf)
+                                    String(buf, Charsets.UTF_8)
+                                }
+                            }.getOrNull()
+                        } ?: return@launch
+                        ctx.getSystemService(android.content.ClipboardManager::class.java)
+                            ?.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                    }
+                },
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
     TopAppBar(
         title = { Text(stringResource(R.string.app_name)) },
         actions = {
+            LogMenu()
             IconButton(onClick = onSettings) {
                 Icon(
                     imageVector = Icons.Filled.Settings,

@@ -425,28 +425,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     var pendingLowSpace by state::pendingLowSpace
 
-    val saveLogLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri ->
-        if (uri != null) {
-            appScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val src = LogStream.file(ctx)
-                    if (src.exists()) {
-                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
-                            src.inputStream().use { it.copyTo(os) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fun launchSaveLog() {
-        val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-            .format(java.util.Date())
-        saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
-    }
-
     val isBatch = when (inputMode) {
         InputMode.Zip -> zipEntryCount > 1
         else -> false
@@ -1034,17 +1012,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 LogPanel(
                     lines = (batchState?.value as? BatchState.Running)?.currentLog ?: emptyList(),
                     modifier = Modifier.weight(1f),
-                    onCopy = {
-                        val running = batchState?.value as? BatchState.Running ?: return@LogPanel
-                        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        cm?.setPrimaryClip(
-                            android.content.ClipData.newPlainText(
-                                "cia3dsnds log",
-                                running.currentLog.joinToString("\n"),
-                            )
-                        )
-                    },
-                    onSave = { launchSaveLog() },
                 )
             } else {
                 if (isRunning || lastResult != null) {
@@ -1058,13 +1025,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 LogPanel(
                     lines = logLines,
                     modifier = Modifier.weight(1f),
-                    onCopy = {
-                        val cm = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        cm?.setPrimaryClip(
-                            android.content.ClipData.newPlainText("cia3dsnds log", logLines.joinToString("\n"))
-                        )
-                    },
-                    onSave = { launchSaveLog() },
                 )
             }
         }
