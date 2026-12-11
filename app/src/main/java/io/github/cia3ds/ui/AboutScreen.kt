@@ -2,10 +2,12 @@ package io.github.cia3ds.ui
 
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -49,10 +51,15 @@ fun AboutScreen() {
             return@produceState
         }
         value = withContext(Dispatchers.IO) {
-            readLicenseAsset(ctx, "COPYING") to readLicenseAsset(ctx, "LICENSE")
+            // Trimmed here, once, when the load lands -- never in
+            // composition, where every recomposition would re-trim
+            // the full COPYING text on the main thread.
+            readLicenseAsset(ctx, "COPYING")?.trim() to readLicenseAsset(ctx, "LICENSE")?.trim()
         }
     }
     val scroll = rememberScrollState()
+    val gplScroll = rememberScrollState()
+    val mitScroll = rememberScrollState()
     val themePref = LocalThemePref.current
 
     Column(
@@ -166,21 +173,41 @@ fun AboutScreen() {
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        texts?.first?.trim() ?: if (texts != null) loadFailed else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    // Each license gets its own height-capped
+                    // scrolling box: the full texts are tens of KB,
+                    // and in the page's own scroll column they would
+                    // stretch the page by their full height and lose
+                    // the reader's place. Only the capped viewport
+                    // is shown at once.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp)
+                            .verticalScroll(gplScroll),
+                    ) {
+                        Text(
+                            texts?.first ?: if (texts != null) loadFailed else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                     Text(
                         stringResource(R.string.about_license_mit),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        texts?.second?.trim() ?: if (texts != null) loadFailed else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp)
+                            .verticalScroll(mitScroll),
+                    ) {
+                        Text(
+                            texts?.second ?: if (texts != null) loadFailed else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
             }
         }
