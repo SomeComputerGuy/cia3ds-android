@@ -76,7 +76,12 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val initial = extractUri(intent)
+        // Only a fresh create consumes the VIEW intent: on
+        // recreation (rotation, font/locale change) the same intent
+        // is re-delivered, and replaying it would reload the file it
+        // first opened over whatever the user has since picked.
+        // Later opens arrive through onNewIntent.
+        val initial = if (savedInstanceState == null) extractUri(intent) else null
         setContent {
             val incoming = remember { mutableStateOf(initial) }
             incomingUriState = incoming

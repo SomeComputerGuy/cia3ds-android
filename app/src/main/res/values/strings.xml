@@ -67,11 +67,9 @@
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
     <string name="nds_format_retry">Retry</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
-    <string name="multi_pick_scanning">Checking files…</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
     <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
-    <string name="multi_pick_verdict_nds">NDS</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
 
