@@ -21,11 +21,14 @@ jobs:
         run: |
           name=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts)
           test -n "$name" || { echo "could not read versionName from app/build.gradle.kts"; exit 1; }
-          test "v$name" = "$GITHUB_REF_NAME" || { echo "versionName $name does not match tag $GITHUB_REF_NAME"; exit 1; }
+          case "$GITHUB_REF_NAME" in
+            "v$name"|"v$name"-?*) ;;
+            *) echo "versionName $name does not match tag $GITHUB_REF_NAME"; exit 1 ;;
+          esac
           test -s "release-notes/$GITHUB_REF_NAME.md" || { echo "missing or empty release-notes/$GITHUB_REF_NAME.md"; exit 1; }
           code=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts)
           test -n "$code" || { echo "could not read versionCode from app/build.gradle.kts"; exit 1; }
-          prev=$(git tag --list 'v*' --sort=-version:refname | awk -v t="$GITHUB_REF_NAME" 'found { print; exit } $0 == t { found=1 }')
+          prev=$(git -c versionsort.suffix=- tag --list 'v*' --sort=-version:refname | awk -v t="$GITHUB_REF_NAME" 'found { print; exit } $0 == t { found=1 }')
           if test -n "$prev"; then
             prevcode=$(git show "$prev:app/build.gradle.kts" | sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p')
             test -n "$prevcode" || { echo "could not read versionCode from $prev"; exit 1; }

@@ -14,8 +14,9 @@ plugins {
 // depend on this task through it, which a plain Copy/Sync task cannot
 // do (its destinationDir is a File, not a DirectoryProperty owned by
 // the task). The copying itself is Sync's, including removing
-// destination files whose inputs disappeared. into() below points
-// Sync at the same directory AGP sets here, so keep the two in step.
+// destination files whose inputs disappeared. into(outputDir) below
+// points Sync at the directory AGP sets for this task, so the two
+// cannot drift apart.
 abstract class SyncLicenseAssets : Sync() {
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
@@ -23,7 +24,7 @@ abstract class SyncLicenseAssets : Sync() {
 
 val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
     from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
-    into(layout.buildDirectory.dir("generated/assets/syncLicenseAssets"))
+    into(outputDir)
 }
 
 android {

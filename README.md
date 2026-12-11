@@ -5,7 +5,7 @@ that adds Nintendo DS/DSi support. Its releases are signed with a different key 
 `io.github.somecomputerguy.cia3dsnds`, so they install alongside the original app, not over it.
 
 [<img src="https://img.shields.io/badge/Obtainium-Add%20to%20Obtainium-blueviolet?style=for-the-badge&logo=android" alt="Add to Obtainium" height="32">](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/SomeComputerGuy/cia3dsnds-android)
-[<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3dsnds-android?include_prereleases&style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest)
+[<img src="https://img.shields.io/github/v/release/SomeComputerGuy/cia3dsnds-android?style=for-the-badge&label=Latest%20APK" alt="Latest release" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases/latest)
 [<img src="https://img.shields.io/github/downloads/SomeComputerGuy/cia3dsnds-android/total?style=for-the-badge&label=Downloads" alt="Total downloads" height="32">](https://github.com/SomeComputerGuy/cia3dsnds-android/releases)
 
 On-device decryption of Nintendo 3DS `.cia`, `.3ds`, and `.cci` files and Nintendo
