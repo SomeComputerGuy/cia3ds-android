@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -74,6 +75,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
     fun cancel() {
         runCatching { nativeCancel() }
     }
+
+    // Serializes native engine jobs and tells the service when one
+    // is still finishing (isNativeBusy). Held across the whole
+    // native call in runNative, so it is released only after native
+    // returns -- unlike the collector job, which a cancel can
+    // complete while the NonCancellable producer thread is still
+    // inside native. The native side serializes its entry points
+    // the same way (g_process_mutex); this mutex is the part the
+    // Kotlin/service layer can see.
+    private val nativeJobMutex = Mutex()
+
+    val isNativeBusy: Boolean get() = nativeJobMutex.isLocked
 
     private suspend fun decrypt(
         input: Uri,
@@ -255,7 +268,10 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // cancelled job. The isCancelled checks cover a cancel that lands
     // before a job clears the flag at entry (the native jobs clear it
     // on entry, so a stale set would be lost) or after native
-    // returned without seeing the flag.
+    // returned without seeing the flag. nativeJobMutex is held
+    // across all of this: a second job cannot enter native -- and
+    // clear the cancel flag there -- until this call has returned,
+    // and isNativeBusy stays true for the service gate throughout.
     private suspend fun runNative(
         input: Uri,
         output: Uri,
@@ -265,44 +281,53 @@ class Cia3ds private constructor(private val appCtx: Context) {
         nativeCall: (Int, Int, NativeProgressCallback, NativeLogCallback) -> Int,
         mapResult: (Int) -> DecryptResult,
     ): DecryptResult {
-        val callerJob = currentCoroutineContext().job
-        val cancelJob = Job(callerJob)
-        val cancelHandle = cancelJob.invokeOnCompletion { runCatching { nativeCancel() } }
+        // Wait for any finishing native job before entering native.
+        // Waiting is cancellable (a cancel here never reaches
+        // native); the isCancelled checks below still cover a
+        // cancel landing after the lock is taken.
+        nativeJobMutex.lock()
         try {
-            return withContext(NonCancellable + Dispatchers.IO) {
-                val cr = appCtx.contentResolver
-                val inPfd = cr.openFileDescriptor(input, "r")
-                    ?: return@withContext DecryptResult.Failure("Cannot open input")
-                val outPfd = cr.openFileDescriptor(output, "rwt")
-                    ?: run {
-                        inPfd.close()
-                        return@withContext DecryptResult.Failure("Cannot open output")
-                    }
+            val callerJob = currentCoroutineContext().job
+            val cancelJob = Job(callerJob)
+            val cancelHandle = cancelJob.invokeOnCompletion { runCatching { nativeCancel() } }
+            try {
+                return withContext(NonCancellable + Dispatchers.IO) {
+                    val cr = appCtx.contentResolver
+                    val inPfd = cr.openFileDescriptor(input, "r")
+                        ?: return@withContext DecryptResult.Failure("Cannot open input")
+                    val outPfd = cr.openFileDescriptor(output, "rwt")
+                        ?: run {
+                            inPfd.close()
+                            return@withContext DecryptResult.Failure("Cannot open output")
+                        }
 
-                try {
-                    val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
-                    val lcb = NativeLogCallback { line ->
-                        LogStream.append(line)
-                        logEmit(line)
+                    try {
+                        val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
+                        val lcb = NativeLogCallback { line ->
+                            LogStream.append(line)
+                            logEmit(line)
+                        }
+                        val rc = if (callerJob.isCancelled) {
+                            13
+                        } else {
+                            val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
+                            if (callerJob.isCancelled) 13 else code
+                        }
+                        mapResult(rc)
+                    } catch (t: Throwable) {
+                        Log.e("Cia3ds", errorLabel, t)
+                        DecryptResult.Failure(t.message ?: "Unknown native error")
+                    } finally {
+                        try { inPfd.close() } catch (_: Throwable) {}
+                        try { outPfd.close() } catch (_: Throwable) {}
                     }
-                    val rc = if (callerJob.isCancelled) {
-                        13
-                    } else {
-                        val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
-                        if (callerJob.isCancelled) 13 else code
-                    }
-                    mapResult(rc)
-                } catch (t: Throwable) {
-                    Log.e("Cia3ds", errorLabel, t)
-                    DecryptResult.Failure(t.message ?: "Unknown native error")
-                } finally {
-                    try { inPfd.close() } catch (_: Throwable) {}
-                    try { outPfd.close() } catch (_: Throwable) {}
                 }
+            } finally {
+                cancelHandle.dispose()
+                cancelJob.cancel()
             }
         } finally {
-            cancelHandle.dispose()
-            cancelJob.cancel()
+            nativeJobMutex.unlock()
         }
     }
 
