@@ -5,7 +5,7 @@ upstream 3DSGuy/Project_CTR. The app builds it in place for Android, so a
 re-vendor must re-apply every hunk below or the app loses the behaviour
 listed (commit hashes are this repo's, where each hunk landed).
 
-## Page-cache hygiene behind streaming writes (46f9601, d3c4ba3, df37bd9, 17b4e55)
+## Page-cache hygiene behind streaming writes (46f9601, d3c4ba3, df37bd9, 17b4e55, 471d73e, e8abb49)
 
 A multi-gigabyte streaming copy otherwise leaves gigabytes of dirty pages
 in the page cache, and Android's lmkd kills other background apps under
