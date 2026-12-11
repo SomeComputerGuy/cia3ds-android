@@ -31,7 +31,15 @@ object SessionInfo {
         header = listOf(
             "== CIA/NDS Decryptor ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ==",
             "Started: $now",
-            "Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})",
+            // Many models already start with the maker ("AYN Thor"):
+            // don't print it twice.
+            "Device: " + (
+                if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) {
+                    Build.MODEL
+                } else {
+                    "${Build.MANUFACTURER} ${Build.MODEL}"
+                }
+            ) + " (${Build.DEVICE})",
             "Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), build ${Build.DISPLAY}",
             "ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}",
             "RAM: $mem",
