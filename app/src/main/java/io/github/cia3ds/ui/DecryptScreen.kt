@@ -56,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -120,6 +121,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 enum class InputMode { None, SingleFile, Zip, MultiPick }
@@ -154,6 +157,13 @@ class DecryptUiState : ViewModel() {
     var multiPickEntries by mutableStateOf<List<MultiPickEntryInfo>>(emptyList())
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
+    // Per-file 3DS preview cache for the multi-pick tiles: a Uri
+    // present here (even with a null value) has been fetched once
+    // for this selection and is never re-fetched. NDS tiles need
+    // no entry: their info rides on the entry verdict.
+    val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
+    val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
+    private val multiPickPreviewSemaphore = Semaphore(3)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
@@ -225,6 +235,8 @@ class DecryptUiState : ViewModel() {
         multiPickEntries = emptyList()
         multiPickSkipped = emptyList()
         multiPickScanning = false
+        multiPickPreviews.clear()
+        multiPickPreviewLoading.clear()
         gamePreview = null
         ndsVerdict = NdsVerdict.Unknown
         ndsSniffError = null
@@ -405,6 +417,92 @@ class DecryptUiState : ViewModel() {
                     multiPickScanning = false
                 }
             }
+        }
+    }
+
+    // Fetch the 3DS previews the multi-pick tiles show, through the
+    // same Cia3ds.preview the single-file effect uses, at most
+    // three at a time. Each settled 3DS entry is fetched once per
+    // selection (see multiPickPreviews); a null result is cached
+    // too, so a file with no preview is not re-read on every
+    // recomposition. A fetch landing after its entry was removed
+    // or the input changed is dropped, never cached.
+    fun loadMultiPickPreviews(ctx: Context) {
+        if (inputMode != InputMode.MultiPick) return
+        val loadGeneration = inputGeneration
+        val appCtx = ctx.applicationContext
+        val pending = multiPickEntries.filter { entry ->
+            entry.verdict == NdsVerdict.NotNds &&
+                entry.uri !in multiPickPreviews &&
+                multiPickPreviewLoading[entry.uri] != true
+        }
+        pending.forEach { entry ->
+            multiPickPreviewLoading[entry.uri] = true
+            viewModelScope.launch {
+                try {
+                    val preview = multiPickPreviewSemaphore.withPermit {
+                        runCatchingCancellable { Cia3ds.get(appCtx).preview(entry.uri) }
+                            .getOrNull()
+                    }
+                    if (inputGeneration == loadGeneration &&
+                        entry.uri !in multiPickPreviews &&
+                        multiPickEntries.any { it.uri == entry.uri }
+                    ) {
+                        multiPickPreviews[entry.uri] = preview
+                    }
+                } catch (t: CancellationException) {
+                    throw t
+                } catch (t: Throwable) {
+                    Log.e(TAG, "multi-pick preview failed", t)
+                } finally {
+                    if (inputGeneration == loadGeneration) {
+                        multiPickPreviewLoading.remove(entry.uri)
+                    }
+                }
+            }
+        }
+    }
+
+    // Remove one file from the multi-pick selection (its tile's X).
+    // Removing down to a single entry with nothing skipped turns
+    // the selection into the normal single-file input, through
+    // the same install acceptSingle performs; removing the last
+    // file returns to "Choose a file".
+    fun removeMultiPickEntry(entry: MultiPickEntryInfo) {
+        if (inputMode != InputMode.MultiPick) return
+        val index = multiPickEntries.indexOf(entry)
+        if (index < 0) return
+        multiPickEntries = multiPickEntries.filterIndexed { i, _ -> i != index }
+        if (multiPickEntries.none { it.uri == entry.uri }) {
+            multiPickPreviews.remove(entry.uri)
+            multiPickPreviewLoading.remove(entry.uri)
+        }
+        afterMultiPickRemoval()
+    }
+
+    fun removeMultiPickSkipped(skipped: MultiPickSkippedInfo) {
+        if (inputMode != InputMode.MultiPick) return
+        val index = multiPickSkipped.indexOf(skipped)
+        if (index < 0) return
+        multiPickSkipped = multiPickSkipped.filterIndexed { i, _ -> i != index }
+        afterMultiPickRemoval()
+    }
+
+    private fun afterMultiPickRemoval() {
+        when {
+            multiPickEntries.isEmpty() && multiPickSkipped.isEmpty() -> {
+                resetForNewInput()
+                inputMode = InputMode.None
+            }
+            multiPickEntries.size == 1 && multiPickSkipped.isEmpty() -> {
+                val entry = multiPickEntries.single()
+                resetForNewInput()
+                inputMode = InputMode.SingleFile
+                singleFileUri = entry.uri
+                singleFileName = entry.name
+                previewLoading = true
+            }
+            else -> {}
         }
     }
 
@@ -1126,46 +1224,109 @@ fun DecryptScreen(state: DecryptUiState) {
                 )
                 MetadataLine(metadata)
             } else if (inputMode == InputMode.MultiPick) {
-                // Like a picked zip, the tile names the whole
-                // selection; the files under it carry each one's
-                // settled verdict, and a skipped .zip (or unsupported
-                // name) says so instead of being dropped silently.
-                val pickedCount = multiPickEntries.size + multiPickSkipped.size
-                PreviewCard(
-                    title = pluralStringResource(R.plurals.multi_pick_files_count, pickedCount, pickedCount),
-                    subtitle = if (multiPickScanning) {
-                        stringResource(R.string.multi_pick_scanning)
-                    } else {
-                        ""
-                    },
-                    icon = null,
-                    reserveIconSlot = false,
-                    clear = clear,
-                )
-                multiPickEntries.forEach { entry ->
-                    val verdictLabel = when (entry.verdict) {
-                        is NdsVerdict.Nds -> stringResource(R.string.multi_pick_verdict_nds)
-                        NdsVerdict.NotNds -> stringResource(R.string.multi_pick_verdict_3ds)
-                        NdsVerdict.Unknown -> stringResource(R.string.multi_pick_verdict_unsettled)
+                // Every picked file gets its own tile, grouped by
+                // family like the single-file screen: the 3DS
+                // games first, then the one 3DS output row, then
+                // the NDS/DSi games, then the one NDS output row.
+                // Files whose sniff has not settled (still
+                // scanning, or the sniff failed) belong to
+                // neither family yet and sit after the NDS row;
+                // skipped files (a .zip, or an unsupported name)
+                // close the list. Each group's row appears only
+                // with its group, and each tile's X removes just
+                // that file. Removal is held while the settle
+                // scan runs: it publishes the whole entry list
+                // at once and would resurrect a removed file.
+                val tileClearEnabled = !inputSwitchDisabled && !multiPickScanning
+                val threeDsEntries = multiPickEntries.filter {
+                    it.verdict == NdsVerdict.NotNds
+                }
+                val ndsEntries = multiPickEntries.filter {
+                    it.verdict is NdsVerdict.Nds
+                }
+                val unknownEntries = multiPickEntries.filter {
+                    it.verdict == NdsVerdict.Unknown
+                }
+                threeDsEntries.forEach { entry ->
+                    GamePreviewCard(
+                        preview = state.multiPickPreviews[entry.uri],
+                        loading = state.multiPickPreviewLoading[entry.uri] == true,
+                        fileName = entry.name,
+                        clear = ClearAction(
+                            onClick = { state.removeMultiPickEntry(entry) },
+                            enabled = tileClearEnabled,
+                        ),
+                    )
+                }
+                if (threeDsEntries.isNotEmpty()) {
+                    ThreeDsFormatRow(
+                        label = stringResource(R.string.format_label_3ds),
+                        format = format,
+                        onFormatChange = { format = it },
+                        enabled = !inputSwitchDisabled,
+                    )
+                    if (format != OutputFormat.Cia) {
+                        Text(
+                            stringResource(R.string.batch_format_fallback_warning),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    Text(
-                        "• ${entry.name} — $verdictLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                }
+                ndsEntries.forEach { entry ->
+                    val entryClear = ClearAction(
+                        onClick = { state.removeMultiPickEntry(entry) },
+                        enabled = tileClearEnabled,
+                    )
+                    val entryInfo = (entry.verdict as? NdsVerdict.Nds)?.info
+                    if (entryInfo != null) {
+                        NdsPreviewCard(entryInfo, entryClear)
+                    } else {
+                        PreviewCard(
+                            title = entry.name,
+                            subtitle = stringResource(R.string.multi_pick_verdict_nds),
+                            icon = null,
+                            reserveIconSlot = false,
+                            clear = entryClear,
+                        )
+                    }
+                }
+                if (ndsEntries.isNotEmpty()) {
+                    NdsFormatRow(
+                        label = stringResource(R.string.format_label_nds),
+                        ndsFormat = ndsFormat,
+                        onFormatChange = { ndsFormat = it },
+                        enabled = !inputSwitchDisabled,
+                    )
+                }
+                unknownEntries.forEach { entry ->
+                    PreviewCard(
+                        title = entry.name,
+                        subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
+                        icon = null,
+                        loading = multiPickScanning,
+                        clear = ClearAction(
+                            onClick = { state.removeMultiPickEntry(entry) },
+                            enabled = tileClearEnabled,
+                        ),
                     )
                 }
                 multiPickSkipped.forEach { skipped ->
-                    Text(
-                        stringResource(
+                    PreviewCard(
+                        title = skipped.name,
+                        subtitle = stringResource(
                             if (skipped.isZip) {
-                                R.string.multi_pick_zip_skipped
+                                R.string.multi_pick_skipped_zip_reason
                             } else {
-                                R.string.multi_pick_unsupported_skipped
-                            },
-                            skipped.name,
+                                R.string.multi_pick_skipped_unsupported_reason
+                            }
                         ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary,
+                        icon = null,
+                        reserveIconSlot = false,
+                        clear = ClearAction(
+                            onClick = { state.removeMultiPickSkipped(skipped) },
+                            enabled = tileClearEnabled,
+                        ),
                     )
                 }
                 MetadataLine(metadata)
@@ -1229,57 +1390,24 @@ fun DecryptScreen(state: DecryptUiState) {
                         ) { Text(stringResource(R.string.nds_format_retry)) }
                     }
                 }
-                if (showThreeDsRow) {
-                    FormatHeader(
+                // A multi-pick renders its two rows between its
+                // tile groups above; every other input renders
+                // them here, after its tile.
+                if (showThreeDsRow && inputMode != InputMode.MultiPick) {
+                    ThreeDsFormatRow(
                         label = stringResource(if (bothRows) R.string.format_label_3ds else R.string.format_label),
-                        help = listOf(
-                            stringResource(R.string.format_desc_cia),
-                            stringResource(R.string.format_desc_cci),
-                            stringResource(R.string.format_desc_3ds),
-                        ),
+                        format = format,
+                        onFormatChange = { format = it },
+                        enabled = !inputSwitchDisabled,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    ) {
-                        OutputFormat.entries.forEach { f ->
-                            FilterChip(
-                                selected = format == f,
-                                onClick = { format = f },
-                                enabled = !inputSwitchDisabled,
-                                label = { Text(".${f.extension}") },
-                            )
-                        }
-                    }
                 }
-                if (showNdsRow) {
-                    FormatHeader(
+                if (showNdsRow && inputMode != InputMode.MultiPick) {
+                    NdsFormatRow(
                         label = stringResource(if (bothRows) R.string.format_label_nds else R.string.format_label),
-                        help = listOf(
-                            stringResource(R.string.format_desc_nds_decrypted, "nds"),
-                            stringResource(R.string.format_desc_nds_decrypted, "dsi"),
-                            stringResource(R.string.format_desc_nds_trimmed_help),
-                        ),
+                        ndsFormat = ndsFormat,
+                        onFormatChange = { ndsFormat = it },
+                        enabled = !inputSwitchDisabled,
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                    ) {
-                        NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
-                            FilterChip(
-                                selected = ndsFormat.extension == f.extension,
-                                onClick = { ndsFormat = ndsFormat.withExtension(f.extension) },
-                                enabled = !inputSwitchDisabled,
-                                label = { Text(".${f.extension}") },
-                            )
-                        }
-                        FilterChip(
-                            selected = ndsFormat.trimmed,
-                            onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
-                            enabled = !inputSwitchDisabled,
-                            label = { Text(stringResource(R.string.nds_trimmed)) },
-                        )
-                    }
                 }
 
                 if (isBatch && batchHasUnknown && (batchHasNds || batchHas3ds)) {
@@ -1290,7 +1418,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
 
-                if (isBatch && batchHas3ds && format != OutputFormat.Cia) {
+                if (isBatch && inputMode != InputMode.MultiPick && batchHas3ds && format != OutputFormat.Cia) {
                     Text(
                         stringResource(R.string.batch_format_fallback_warning),
                         style = MaterialTheme.typography.bodySmall,
@@ -1610,6 +1738,17 @@ fun DecryptScreen(state: DecryptUiState) {
             if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         }
         previewLoading = false
+    }
+
+    // The multi-pick tiles' 3DS previews, fetched off the main
+    // thread a few at a time and cached per file in state (see
+    // loadMultiPickPreviews); keyed on the entry list so a
+    // settled scan or a removal starts exactly the missing
+    // fetches, and recomposition alone starts none.
+    LaunchedEffect(multiPickEntries, state.inputGeneration) {
+        if (inputMode == InputMode.MultiPick) {
+            state.loadMultiPickPreviews(ctx)
+        }
     }
 
     LaunchedEffect(incomingUriState.value, inputSwitchDisabled) {
@@ -1993,6 +2132,76 @@ private fun FormatHeader(label: String, help: List<String>) {
                     help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
                 }
             },
+        )
+    }
+}
+
+// The one 3DS output selector: its heading (with help) over the
+// centred format chips. Shared by the single-file and multi-pick
+// layouts so the row reads and behaves identically in both.
+@Composable
+private fun ThreeDsFormatRow(
+    label: String,
+    format: OutputFormat,
+    onFormatChange: (OutputFormat) -> Unit,
+    enabled: Boolean,
+) {
+    FormatHeader(
+        label = label,
+        help = listOf(
+            stringResource(R.string.format_desc_cia),
+            stringResource(R.string.format_desc_cci),
+            stringResource(R.string.format_desc_3ds),
+        ),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        OutputFormat.entries.forEach { f ->
+            FilterChip(
+                selected = format == f,
+                onClick = { onFormatChange(f) },
+                enabled = enabled,
+                label = { Text(".${f.extension}") },
+            )
+        }
+    }
+}
+
+// The one NDS output selector, the NDS twin of ThreeDsFormatRow.
+@Composable
+private fun NdsFormatRow(
+    label: String,
+    ndsFormat: NdsOutputFormat,
+    onFormatChange: (NdsOutputFormat) -> Unit,
+    enabled: Boolean,
+) {
+    FormatHeader(
+        label = label,
+        help = listOf(
+            stringResource(R.string.format_desc_nds_decrypted, "nds"),
+            stringResource(R.string.format_desc_nds_decrypted, "dsi"),
+            stringResource(R.string.format_desc_nds_trimmed_help),
+        ),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+    ) {
+        NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
+            FilterChip(
+                selected = ndsFormat.extension == f.extension,
+                onClick = { onFormatChange(ndsFormat.withExtension(f.extension)) },
+                enabled = enabled,
+                label = { Text(".${f.extension}") },
+            )
+        }
+        FilterChip(
+            selected = ndsFormat.trimmed,
+            onClick = { onFormatChange(ndsFormat.withTrimmed(!ndsFormat.trimmed)) },
+            enabled = enabled,
+            label = { Text(stringResource(R.string.nds_trimmed)) },
         )
     }
 }
