@@ -1,7 +1,9 @@
 #include "lib.h"
 #include <mbedtls/base64.h>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/syscall.h>
+#endif
 
 #define IO_BLOCKSIZE 5*MB
 
@@ -298,23 +300,36 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
 	fread(_buffer, size, 1, fp);
 }
 
+#ifndef _WIN32
 #ifndef SYNC_FILE_RANGE_WRITE
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
+#ifndef SYNC_FILE_RANGE_WAIT_AFTER
+#define SYNC_FILE_RANGE_WAIT_AFTER 4
+#endif
 
-/* Kick writeback of [offset, offset+len) and drop its page-cache pages,
- * so a multi-gigabyte streaming write does not leave gigabytes of dirty
- * pages buffered in cache (Android's lmkd kills other apps under the
- * resulting memory pressure). Best-effort: errors are ignored.
- * sync_file_range goes through the syscall because bionic declares it
- * only from API 26. */
+/* Kick writeback of [offset, offset+len), wait for it, and drop its
+ * page-cache pages, so a multi-gigabyte streaming write does not
+ * leave gigabytes of dirty pages buffered in cache (Android's lmkd
+ * kills other apps under the resulting memory pressure). WRITE alone
+ * would only queue the writeback: the pages would still be dirty at
+ * the posix_fadvise below and could not be evicted. Best-effort:
+ * errors are ignored. sync_file_range goes through the syscall
+ * because bionic declares it only from API 26. Local patch, see
+ * ../../LOCAL-PATCHES.md. */
 void DropCacheBehind(int fd, u64 offset, u64 len)
 {
 #ifdef SYS_sync_file_range
-	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE);
+	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
 	posix_fadvise(fd, (off64_t)offset, (off64_t)len, POSIX_FADV_DONTNEED);
 }
+#else
+void DropCacheBehind(int fd, u64 offset, u64 len)
+{
+	(void)fd; (void)offset; (void)len;
+}
+#endif
 
 int fseek_64(FILE *fp, u64 file_pos)
 {

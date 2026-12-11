@@ -24,6 +24,9 @@
 #ifndef SYNC_FILE_RANGE_WRITE
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
+#ifndef SYNC_FILE_RANGE_WAIT_AFTER
+#define SYNC_FILE_RANGE_WAIT_AFTER 4
+#endif
 
 /* The one streaming-copy implementation for the JNI layer: both
  * entry points (cia3ds_jni.cpp and nds_jni.cpp) stage and write
@@ -105,19 +108,23 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
     return true;
 }
 
-/* Best-effort page-cache hygiene for a streamed range: kick writeback
- * of [off, off+len) and drop its cache pages, so a multi-gigabyte copy
- * does not leave gigabytes of dirty pages buffered in the page cache
- * (Android's lmkd reacts to the resulting memory pressure by killing
- * other background apps while the job runs). sync_file_range goes
- * through the syscall: bionic only declares it from API 26 (minSdk is
- * 24), and the raw syscall works everywhere. Errors are ignored --
- * pipes and SAF/FUSE providers may refuse both calls, and a dropped
- * cache page is only ever a performance concern, never correctness. */
+/* Best-effort page-cache hygiene for a streamed range: write back
+ * [off, off+len), wait for that writeback, then drop its cache pages,
+ * so a multi-gigabyte copy does not leave gigabytes of dirty pages
+ * buffered in the page cache (Android's lmkd reacts to the resulting
+ * memory pressure by killing other background apps while the job
+ * runs). WAIT_AFTER matters: with WRITE alone the writeback is only
+ * queued, the pages are still dirty when FADV_DONTNEED runs and so
+ * cannot be evicted, and the anchor in copy_loop has already moved
+ * past them. sync_file_range goes through the syscall: bionic only
+ * declares it from API 26 (minSdk is 24), and the raw syscall works
+ * everywhere. Errors are ignored -- pipes and SAF/FUSE providers may
+ * refuse both calls, and a dropped cache page is only ever a
+ * performance concern, never correctness. */
 inline void drop_cache_behind(int fd, uint64_t off, uint64_t len) {
 #ifdef SYS_sync_file_range
     ::syscall(SYS_sync_file_range, fd, (off_t)off, (off_t)len,
-              SYNC_FILE_RANGE_WRITE);
+              SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
     posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 }
