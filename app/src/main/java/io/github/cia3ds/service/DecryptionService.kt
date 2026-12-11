@@ -68,9 +68,8 @@ class DecryptionService : Service() {
             try {
                 startForegroundCompat(1, 0, 0)
             } catch (e: Exception) {
-                // The dataSync budget can already be spent
-                // (Android 15); the binder call surfaces that as a
-                // failed job.
+                // Entering the foreground failed here; the binder
+                // call behind it surfaces that as a failed job.
                 android.util.Log.e(TAG, "startForeground on start failed", e)
             }
         }
@@ -85,7 +84,7 @@ class DecryptionService : Service() {
     override fun onTimeout(startId: Int, type: Int) {
         super.onTimeout(startId, type)
         android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
-        LogStream.append("foreground-service time limit reached; cancelling job")
+        LogStream.append("${getString(R.string.error_fg_limit)}; cancelling job")
         cancel()
         stopForegroundCompat()
         stopSelf(startId)
@@ -107,11 +106,13 @@ class DecryptionService : Service() {
         try {
             startForegroundCompat(items.size, 0, 0)
         } catch (e: Exception) {
-            // The dataSync daily budget can already be spent
-            // (Android 15): surface it as a failed job the UI can
-            // show instead of crashing on startForeground.
+            // Could not enter the foreground (background-start
+            // limits, OEM kills, ...): surface it as a failed job
+            // the UI can show instead of crashing on startForeground.
+            // The cause stays in the log; the Android 15 daily
+            // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
-            val msg = getString(R.string.error_fg_limit)
+            val msg = getString(R.string.error_service_start_failed)
             _state.value = BatchState.Done(
                 items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) },
                 format,

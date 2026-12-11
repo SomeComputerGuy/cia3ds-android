@@ -287,7 +287,7 @@ class DecryptUiState : ViewModel() {
             InputMode.None -> return
         }
         if (!DecryptionService.launch(ctx)) {
-            val msg = ctx.getString(R.string.error_fg_limit)
+            val msg = ctx.getString(R.string.error_service_start_failed)
             lastResult = DecryptResult.Failure(msg)
             status = ctx.getString(R.string.error_generic, msg)
             return
@@ -366,7 +366,7 @@ class DecryptUiState : ViewModel() {
                 if (!DecryptionService.launch(ctx)) {
                     status = ctx.getString(
                         R.string.error_generic,
-                        ctx.getString(R.string.error_fg_limit),
+                        ctx.getString(R.string.error_service_start_failed),
                     )
                     return@launch
                 }
