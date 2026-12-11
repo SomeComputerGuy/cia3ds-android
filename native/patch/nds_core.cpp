@@ -159,8 +159,13 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
 
 /* nds_sniff_fd, optionally handing the caller the 0x4000-byte header
  * the sniff read (hdr_out, when non-NULL), so a caller that goes on
- * to transform the file through the same fd need not re-read it. */
-static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out) {
+ * to transform the file through the same fd need not re-read it.
+ * want_modcrypt gates the modcrypt detect pass below: a caller that
+ * will not read out.modcrypt (nds_process_staged without the
+ * modcrypt op) skips the AES+SHA1 pass over the ARM9i/ARM7i
+ * binaries, and out.modcrypt stays at its NONE default. */
+static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
+                             bool want_modcrypt) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
@@ -201,12 +206,12 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out) {
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
-    if (!pread_full(fd, hdr, 0x4000, 0)) { out.truncated = true; return 22; }
+    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) { out.truncated = true; return 22; }
     if (hdr_out) memcpy(hdr_out, hdr, 0x4000);
 
     if (out.arm9_rom_offset >= 0x4000) {
         uint8_t words[8];
-        if (!pread_full(fd, words, sizeof(words), 0x4000)) return 22;
+        if (!pread_full(fd, words, sizeof(words), 0x4000)) { out.truncated = true; return 22; }
         uint32_t w0 = rd_u32_le(words);
         uint32_t w1 = rd_u32_le(words + 4);
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
@@ -221,7 +226,7 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out) {
     out.banner_title = banner_title(fd, rd_u32_le(hdr + 0x68), out.file_size);
 
     struct NdsModcryptArea areas[2];
-    if ((unitcode & 2) != 0 && nds_modcrypt_areas(hdr, areas) > 0) {
+    if (want_modcrypt && (unitcode & 2) != 0 && nds_modcrypt_areas(hdr, areas) > 0) {
         /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
          * binaries say which state the areas are in; digests matching
          * neither form (homebrew) report unknown. */
@@ -264,7 +269,7 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out) {
 }
 
 int nds_sniff_fd(int fd, NdsInfo &out) {
-    return nds_sniff_fd_impl(fd, out, nullptr);
+    return nds_sniff_fd_impl(fd, out, nullptr, true);
 }
 
 int nds_sniff_path(const char *path, NdsInfo &out) {
@@ -404,7 +409,8 @@ int nds_process_staged(const char *path, int ops,
 
     uint8_t hdr[0x4000];
     NdsInfo info;
-    int rc = nds_sniff_fd_impl(fd, info, hdr);
+    int rc = nds_sniff_fd_impl(fd, info, hdr,
+                               (ops & NDS_OP_MODCRYPT_DECRYPT) != 0);
     if (rc == 20) {
         emit("ERR: not an NDS/DSi ROM");
         return 20;

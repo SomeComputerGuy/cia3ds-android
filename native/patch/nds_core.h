@@ -41,11 +41,12 @@ struct NdsInfo {
                                // the 0x88 Download Play signature block
                                // when one follows it
     bool trim_available = false;
-    /* True when the file is shorter than the 0x4000 header, so the
-     * sniff stopped before judging the secure/modcrypt areas: their
-     * fields above still hold the provisional NONE defaults and are
-     * no finding (the info text reports truncated=1 so callers map
-     * them to unknown instead). */
+    /* True when the sniff stopped before judging the secure/modcrypt
+     * areas (the file is shorter than the 0x4000 header, or the secure
+     * words at 0x4000 could not be read): their fields above still
+     * hold the provisional NONE defaults and are no finding (the info
+     * text reports truncated=1 so callers map them to unknown
+     * instead). */
     bool truncated = false;
     bool header_crc_ok = true;   // stored header CRC (0x15E) matches the
                                  // computed one; process warns and
