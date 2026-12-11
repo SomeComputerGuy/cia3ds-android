@@ -27,15 +27,15 @@ namespace ctrtool
  * would only queue the writeback: the pages would still be dirty at
  * the FADV_DONTNEED below and could not be evicted. Best-effort:
  * errors ignored. sync_file_range goes through the syscall because
- * bionic declares it only from API 26. Local patch, see
- * ../../LOCAL-PATCHES.md. */
+ * bionic declares it only from API 26. Off Linux there is no
+ * SYS_sync_file_range (and macOS has no posix_fadvise either), so the
+ * helper is a no-op stub there and the desktop builds keep working.
+ * Local patch, see ../../LOCAL-PATCHES.md. */
 void dropCacheBehind(int fd, int64_t offset, int64_t length)
 {
-#ifndef _WIN32
+#if defined(__linux__) && defined(SYS_sync_file_range)
 	if (fd < 0) return;
-#ifdef SYS_sync_file_range
 	::syscall(SYS_sync_file_range, fd, (off_t)offset, (off_t)length, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
-#endif
 	::posix_fadvise(fd, (off_t)offset, (off_t)length, POSIX_FADV_DONTNEED);
 #else
 	(void)fd; (void)offset; (void)length;

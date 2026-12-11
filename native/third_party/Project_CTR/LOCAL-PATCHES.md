@@ -5,7 +5,7 @@ upstream 3DSGuy/Project_CTR. The app builds it in place for Android, so a
 re-vendor must re-apply every hunk below or the app loses the behaviour
 listed (commit hashes are this repo's, where each hunk landed).
 
-## Page-cache hygiene behind streaming writes (46f9601)
+## Page-cache hygiene behind streaming writes (46f9601, d3c4ba3)
 
 A multi-gigabyte streaming copy otherwise leaves gigabytes of dirty pages
 in the page cache, and Android's lmkd kills other background apps under
@@ -15,17 +15,20 @@ SYNC_FILE_RANGE_WAIT_AFTER` via the raw syscall -- bionic declares
 sync_file_range only from API 26 -- then `POSIX_FADV_DONTNEED`).
 `WAIT_AFTER` is load-bearing: WRITE alone only queues writeback, so the
 pages are still dirty at the fadvise and cannot be evicted. Best-effort;
-errors are ignored, and the helpers are no-ops under `_WIN32` so the
-desktop builds keep working.
+errors are ignored, and the vendored helpers are no-ops off Linux so the
+desktop builds keep working (the app copy is Android-only).
 
 There are deliberately three copies of the helper, because the layering
-allows no shared one: `native/copy_file.h` (app header, outside this
+allows no shared one: `native/jni/copy_file.h` (app header, outside this
 tree), `ctrtool/src/util.cpp` `dropCacheBehind`, and `makerom/src/utils.c`
 `DropCacheBehind` (C, like the rest of makerom). ctrtool and makerom are
 separate upstream tools with standalone builds; sharing code between them
-or with the app header would break those builds. All three copies have
-the same shape (no-op under `_WIN32`, wait for writeback, then drop);
-keep them in step by hand. Files: `ctrtool/src/util.{cpp,h}`, the 64 MiB loops in
+or with the app header would break those builds. The copies are not
+identical: the app copy is Android-only (no `_WIN32` branch) and drops
+both source and destination ranges, ctrtool drops only the destination,
+and makerom drops both input and output; the two vendored copies compile
+to no-op stubs wherever Linux's `sync_file_range` syscall is unavailable
+(`_WIN32`, macOS). Keep them in step by hand. Files: `ctrtool/src/util.{cpp,h}`, the 64 MiB loops in
 `ctrtool/src/util.cpp` and `ctrtool/src/NcchProcess.cpp`, `makerom/src/
 utils.{c,h}` and the 64 MiB loops in `makerom/src/cia.c` and
 `makerom/src/ncsd.c`, plus `FileStream::fd()` in
