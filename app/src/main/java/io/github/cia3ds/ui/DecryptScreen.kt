@@ -373,7 +373,9 @@ class DecryptUiState {
                             runningJob = null
                             status = when (val r = upd.result) {
                                 is DecryptResult.Success -> ctx.getString(
-                                    if (resolvedNdsInfo != null && capturedNdsFormat.trimmed) {
+                                    if (resolvedNdsInfo != null && capturedNdsFormat.trimmed &&
+                                        !metadata.trimFallback
+                                    ) {
                                         R.string.single_done_trimmed
                                     } else {
                                         R.string.single_done
@@ -424,7 +426,7 @@ class DecryptUiState {
                 val zipUri = pickedZipUri ?: return
                 val firstEntry = zipEntries.firstOrNull() ?: return
                 isRunning = true
-                status = "Extracting from zip…"
+                status = ctx.getString(R.string.status_extracting_zip)
                 percent = 0
                 logLines.clear()
                 LogStream.start(ctx)
@@ -447,8 +449,9 @@ class DecryptUiState {
                         LogStream.stop()
                         isRunning = false
                         runningJob = null
-                        lastResult = DecryptResult.Failure("zip extract failed")
-                        status = ctx.getString(R.string.error_generic, "zip extract failed")
+                        val extractFailure = ctx.getString(R.string.error_zip_extract_failed)
+                        lastResult = DecryptResult.Failure(extractFailure)
+                        status = ctx.getString(R.string.error_generic, extractFailure)
                         return@launch
                     }
                     val displayName = firstEntry.name.substringAfterLast('/').ifBlank { "entry.bin" }
@@ -503,7 +506,7 @@ class DecryptUiState {
                     }?.let {
                         runCatchingCancellable { Cia3ds.get(ctx).isNdsRomPrefix(it) }.getOrNull()
                     }
-                    name.substringAfterLast('/').lowercase().endsWith(".cia") -> {
+                    name.isCiaName() -> {
                         val prefix = withContext(Dispatchers.IO) {
                             readUriPrefix(ctx, uri, CIA_PREFIX_BYTES)
                         }
@@ -565,6 +568,20 @@ class DecryptUiState {
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
+        // Check the service before preparation: prep deletes/creates
+        // output files, so it must not run when there is no service
+        // to hand the work to. The start button is disabled until
+        // bound (canStart); this also covers the low-space Continue
+        // path, which can land here after a disconnect.
+        val boundService = service ?: run {
+            val err = "ERR: batch service unavailable"
+            Log.e(TAG, err)
+            status = ctx.getString(
+                R.string.error_generic,
+                ctx.getString(R.string.error_batch_service_unavailable),
+            )
+            return
+        }
         if (preparingBatch) return
         val prepareGeneration = inputGeneration
         preparingBatch = true
@@ -589,33 +606,27 @@ class DecryptUiState {
                 if (items.isEmpty()) {
                     val err = "ERR: no files could be prepared for batch output"
                     Log.e(TAG, err)
-                    logLines += err
-                    LogStream.append(err)
-                    status = ctx.getString(R.string.error_generic, "no files could be prepared")
-                    return@launch
-                }
-                if (service == null) {
-                    val err = "ERR: batch service unavailable"
-                    Log.e(TAG, err)
-                    logLines += err
-                    LogStream.append(err)
-                    status = ctx.getString(R.string.error_generic, "batch service unavailable")
+                    // The batch log panel shows the service log, which
+                    // has not started yet; the status line is the
+                    // visible channel for a preparation failure.
+                    status = ctx.getString(
+                        R.string.error_generic,
+                        ctx.getString(R.string.error_batch_no_files_prepared),
+                    )
                     return@launch
                 }
                 val intent = Intent(ctx, DecryptionService::class.java)
                 ctx.startForegroundService(intent)
-                service.startBatch(items, capturedFormat, capturedNdsFormat)
+                boundService.startBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
                 if (inputGeneration == prepareGeneration) {
                     val err = "ERR: batch preparation failed: ${t.message}"
                     Log.e(TAG, err, t)
-                    logLines += err
-                    LogStream.append(err)
                     status = ctx.getString(
                         R.string.error_generic,
-                        t.message ?: "batch preparation failed",
+                        t.message ?: ctx.getString(R.string.error_batch_prepare_failed),
                     )
                 }
             } finally {
@@ -663,6 +674,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     val batchState = service?.state?.collectAsState()
 
+    // While a job runs (single, batch or batch prep) the input cannot
+    // change: the pickers are disabled on this predicate, and an
+    // incoming VIEW intent is ignored on it too (see the effect at
+    // the bottom of this composable).
+    val inputSwitchDisabled = isRunning ||
+        batchState?.value is BatchState.Running || preparingBatch
+
     var pendingLowSpace by state::pendingLowSpace
 
     val saveLogLauncher = rememberLauncherForActivityResult(
@@ -696,6 +714,45 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     var singleFileError by state::singleFileError
 
+    // The one way a picked or incoming file becomes the current
+    // input: take read permission, reset, then install. The picker
+    // callbacks and the incoming-intent effect both go through
+    // these, so acceptance cannot drift between entry points; only
+    // the rejection wording differs, at the call sites.
+    fun acceptSingle(uri: Uri, name: String?) {
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        resetForNewInput()
+        singleFileError = null
+        inputMode = InputMode.SingleFile
+        singleFileUri = uri
+        singleFileName = name
+    }
+
+    fun acceptZip(uri: Uri, name: String?) {
+        runCatching {
+            ctx.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        resetForNewInput()
+        singleFileError = null
+        inputMode = InputMode.Zip
+        pickedZipUri = uri
+        pickedZipName = name
+        zipScanning = true
+        val scanGeneration = state.inputGeneration
+        appScope.launch {
+            val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
+            if (state.inputGeneration != scanGeneration) return@launch
+            zipEntries = entries
+            zipScanning = false
+        }
+    }
+
     val pickSingleFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -710,16 +767,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 singleFileError = ctx.getString(R.string.single_pick_rejected_other)
                 return@rememberLauncherForActivityResult
             }
-            runCatching {
-                ctx.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            }
-            resetForNewInput()
-            singleFileError = null
-            inputMode = InputMode.SingleFile
-            singleFileUri = uri
-            singleFileName = name
+            acceptSingle(uri, name)
         }
     }
 
@@ -727,23 +775,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                ctx.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            }
-            resetForNewInput()
-            inputMode = InputMode.Zip
-            pickedZipUri = uri
-            pickedZipName = DocumentFile.fromSingleUri(ctx, uri)?.name
-            zipScanning = true
-            val scanGeneration = state.inputGeneration
-            appScope.launch {
-                val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
-                if (state.inputGeneration != scanGeneration) return@launch
-                zipEntries = entries
-                zipScanning = false
-            }
+            acceptZip(uri, DocumentFile.fromSingleUri(ctx, uri)?.name)
         }
     }
 
@@ -838,8 +870,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val controlsContent: @Composable () -> Unit = {
-            val inputSwitchDisabled = isRunning ||
-                batchState?.value is BatchState.Running || preparingBatch
             if (inputMode != InputMode.Zip) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1084,9 +1114,11 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
+                // A batch needs the bound service; a single decrypt does not.
                 val canStart = !isRunning &&
                     !resolvingOutputName &&
                     !preparingBatch &&
+                    (!isBatch || service != null) &&
                     (batchState?.value !is BatchState.Running) &&
                     !zipScanning &&
                     when (inputMode) {
@@ -1363,7 +1395,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     LaunchedEffect(pickedZipUri, zipEntries) {
         if (inputMode != InputMode.Zip || zipEntries.size != 1) return@LaunchedEffect
         val entry = zipEntries.first()
-        if (!entry.name.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
+        if (!entry.name.isCiaName()) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
         val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
@@ -1374,46 +1406,25 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     LaunchedEffect(incomingUriState.value) {
         val uri = incomingUriState.value ?: return@LaunchedEffect
-        val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-        val lower = name?.lowercase() ?: ""
-        when {
-            lower.endsWith(".zip") -> {
-                runCatching {
-                    ctx.contentResolver.takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-                }
-                resetForNewInput()
-                singleFileError = null
-                inputMode = InputMode.Zip
-                pickedZipUri = uri
-                pickedZipName = name
-                zipScanning = true
-                val scanGeneration = state.inputGeneration
-                appScope.launch {
-                    val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
-                    if (state.inputGeneration != scanGeneration) return@launch
-                    zipEntries = entries
-                    zipScanning = false
+        try {
+            // Same gate as the pickers: while a job runs, an incoming
+            // file must not reset the UI (that would orphan the job,
+            // which resetRuntime cannot cancel). Ignore it -- the
+            // user can open the file again once the job finishes.
+            if (!inputSwitchDisabled) {
+                val name = DocumentFile.fromSingleUri(ctx, uri)?.name
+                val lower = name?.lowercase() ?: ""
+                when {
+                    lower.endsWith(".zip") -> acceptZip(uri, name)
+                    lower.isSupportedInputName() -> acceptSingle(uri, name)
+                    else -> {
+                        singleFileError = ctx.getString(R.string.incoming_unsupported)
+                    }
                 }
             }
-            lower.isSupportedInputName() -> {
-                runCatching {
-                    ctx.contentResolver.takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                    )
-                }
-                resetForNewInput()
-                singleFileError = null
-                inputMode = InputMode.SingleFile
-                singleFileUri = uri
-                singleFileName = name
-            }
-            else -> {
-                singleFileError = ctx.getString(R.string.incoming_unsupported)
-            }
+        } finally {
+            incomingUriState.value = null
         }
-        incomingUriState.value = null
     }
 }
 

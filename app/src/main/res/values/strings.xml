@@ -34,6 +34,7 @@
     <string name="single_idle">Pick a file to begin.</string>
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
+    <string name="status_extracting_zip">Extracting from zip…</string>
     <string name="single_share_decrypted">Share decrypted file</string>
     <string name="single_cancel">Cancel</string>
     <string name="single_cancelled">Cancelled.</string>
@@ -103,6 +104,10 @@
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz, libyaml: permissive (MIT-style)\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: community-maintained (ihavamac and contributors)</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
+    <string name="error_zip_extract_failed">zip extract failed</string>
+    <string name="error_batch_no_files_prepared">no files could be prepared</string>
+    <string name="error_batch_service_unavailable">batch service unavailable</string>
+    <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS/CCI.</string>
     <string name="error_unsupported">Unsupported file type.</string>
 
