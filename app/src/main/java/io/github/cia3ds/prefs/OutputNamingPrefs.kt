@@ -35,9 +35,13 @@ private fun applyTemplate(template: String, name: String, token: String, extensi
     var body = raw
         .replace("{name}", name)
         .replace("{format}", token)
-    val trailing = ".$extension"
-    if (body.endsWith(trailing, ignoreCase = true)) {
-        body = body.dropLast(trailing.length)
+    val trailingToken = ".$token"
+    val trailingExtension = ".$extension"
+    when {
+        body.endsWith(trailingToken, ignoreCase = true) ->
+            body = body.dropLast(trailingToken.length)
+        body.endsWith(trailingExtension, ignoreCase = true) ->
+            body = body.dropLast(trailingExtension.length)
     }
     return "$body.$extension"
 }

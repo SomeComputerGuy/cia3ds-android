@@ -724,7 +724,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 } else {
                     val baseName = when (inputMode) {
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
-                        InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
+                        InputMode.Zip -> zipEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
                     } ?: "decrypted"
                     val suggestedName = if (state.isNds()) {

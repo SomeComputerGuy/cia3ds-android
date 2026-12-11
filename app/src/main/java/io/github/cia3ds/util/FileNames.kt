@@ -38,4 +38,4 @@ fun String.isSupportedInputName(): Boolean {
 // no dot. Lets the already-decrypted check tell a same-extension
 // output (a no-op) from a conversion (.nds -> .dsi).
 fun inputExtensionOf(displayName: String): String =
-    displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+    displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.ROOT)
