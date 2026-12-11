@@ -982,26 +982,36 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
                 LogPanel(
-                    lines = (batchState?.value as? BatchState.Running)?.currentLog ?: emptyList(),
+                    lines = (batchState?.value as? BatchState.Running)?.currentLog ?: logLines,
                     modifier = Modifier.weight(1f),
                 )
-                BatchStateBlock(
-                    state = batchState?.value,
-                    onCancel = { service?.cancel() },
-                )
+                when (batchState?.value) {
+                    null, BatchState.Idle -> ProgressCard(
+                        percent = 0,
+                        statusMessage = "",
+                        isRunning = false,
+                        lastResult = null,
+                        idleText = stringResource(R.string.progress_ready),
+                    )
+                    else -> BatchStateBlock(
+                        state = batchState?.value,
+                        onCancel = { service?.cancel() },
+                    )
+                }
             } else {
                 LogPanel(
                     lines = logLines,
                     modifier = Modifier.weight(1f),
                 )
-                if (isRunning || lastResult != null) {
-                    ProgressCard(
-                        percent = percent,
-                        statusMessage = status.ifEmpty { "Working…" },
-                        isRunning = isRunning,
-                        lastResult = lastResult,
-                    )
-                }
+                ProgressCard(
+                    percent = percent,
+                    statusMessage = if (isRunning) status.ifEmpty { "Working…" } else status,
+                    isRunning = isRunning,
+                    lastResult = lastResult,
+                    idleText = stringResource(
+                        if (inputMode == InputMode.None) R.string.progress_pick_file else R.string.progress_ready,
+                    ),
+                )
             }
         }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
