@@ -783,7 +783,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     if (already_decrypted_exit()) return 10;
 
     std::string cdn_seed_hex;
-    if (!info.title_id.empty() && seedFetcherCallback) {
+    if (!info.title_id.empty() && !info.already_decrypted && seedFetcherCallback) {
         sink.emitf("seed-fetch: querying CDN for %s", info.title_id.c_str());
         std::string raw = seedFetcher.fetch(info.title_id);
         if (raw.size() == 16) {
@@ -1224,7 +1224,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     CiaKind kind = classify_kind(sniffed.title_id);
 
     std::string cdn_seed_hex;
-    if (!sniffed.title_id.empty() && seedFetcherCallback) {
+    if (!sniffed.title_id.empty() && !sniffed.already_decrypted && seedFetcherCallback) {
         std::string raw = seedFetcher.fetch(sniffed.title_id);
         if (raw.size() == 16) {
             char buf[33];
