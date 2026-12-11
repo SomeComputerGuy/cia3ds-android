@@ -25,7 +25,7 @@
     <string name="single_pick">Choose a file</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, or a .zip containing them.</string>
+    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or a .zip containing them.</string>
     <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip file.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
@@ -74,6 +74,14 @@
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="batch_result_ok">ok</string>
     <string name="batch_result_already_decrypted">already decrypted</string>
+    <string name="multi_pick_scanning">Checking files…</string>
+    <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
+    <string name="multi_pick_zip_skipped">Skipped: %1$s is a .zip. Pick a .zip on its own to convert the files inside it.</string>
+    <string name="multi_pick_unsupported_skipped">Skipped: %1$s isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
+    <string name="multi_pick_verdict_nds">NDS</string>
+    <string name="multi_pick_verdict_3ds">3DS</string>
+    <string name="multi_pick_verdict_unsettled">Not settled yet</string>
+    <string name="multi_pick_unsettled_all">Could not settle any picked file as 3DS or NDS, so decrypting is not available.</string>
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
@@ -119,6 +127,10 @@
     <plurals name="zip_entries_inside">
         <item quantity="one">%1$d file inside</item>
         <item quantity="other">%1$d files inside</item>
+    </plurals>
+    <plurals name="multi_pick_files_count">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
     </plurals>
     <string name="progress_pick_file">Pick a file to start</string>
     <string name="progress_percent">%1$d%%</string>

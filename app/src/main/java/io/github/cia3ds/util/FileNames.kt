@@ -33,6 +33,48 @@ fun String.isSupportedInputName(): Boolean {
     return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
 }
 
+fun String.isZipName(): Boolean {
+    val lower = substringAfterLast('/').lowercase(Locale.ROOT)
+    return lower.endsWith(".zip")
+}
+
+// How one picked file is treated: a .zip becomes the zip input (or,
+// inside a multi-pick, a skipped entry -- a multi-pick never expands
+// an archive), a supported name becomes a direct input, anything
+// else is rejected (single pick / incoming) or skipped (multi-pick).
+enum class PickFileKind { Zip, Supported, Unsupported }
+
+fun classifyPickedName(name: String?): PickFileKind = when {
+    name == null -> PickFileKind.Unsupported
+    name.isZipName() -> PickFileKind.Zip
+    name.isSupportedInputName() -> PickFileKind.Supported
+    else -> PickFileKind.Unsupported
+}
+
+// The split of one multi-pick by classifyPickedName, as indices into
+// the picked list (in pick order): the supported files that become
+// batch items, and the skipped .zip / unsupported files, listed as
+// skipped instead of expanded or rejected as a whole.
+data class MultiPickSplit(
+    val supportedIndices: List<Int>,
+    val skippedZipIndices: List<Int>,
+    val skippedUnsupportedIndices: List<Int>,
+)
+
+fun multiPickSplit(names: List<String?>): MultiPickSplit {
+    val supported = mutableListOf<Int>()
+    val skippedZip = mutableListOf<Int>()
+    val skippedUnsupported = mutableListOf<Int>()
+    names.forEachIndexed { index, name ->
+        when (classifyPickedName(name)) {
+            PickFileKind.Supported -> supported += index
+            PickFileKind.Zip -> skippedZip += index
+            PickFileKind.Unsupported -> skippedUnsupported += index
+        }
+    }
+    return MultiPickSplit(supported, skippedZip, skippedUnsupported)
+}
+
 // The extension of a picked file name, a zip entry path, or a
 // "<zip> / <entry>" display name: "" when the last path segment has
 // no dot. Lets the already-decrypted check tell a same-extension

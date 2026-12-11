@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.NdsOutputFormat
+import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.applyTemplate
@@ -13,13 +15,64 @@ import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.settleZipEntryVerdict
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
-// Batch prep for a picked zip: creates the (still empty) output file
-// per entry in the chosen folder, named from the entry's settled
-// verdict, and hands the service one BatchItem per created file. The
-// service later extracts each entry (extractZipEntryToTemp, the same
+// One supported file from a multi-pick: its uri and name, its size
+// for the space charges, and the verdict the pick-time settle stamped
+// on it (Unknown until that settle lands, or when its sniff failed --
+// batch prep retries those, as it does unsettled zip entries).
+data class MultiPickEntryInfo(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    val verdict: NdsVerdict = NdsVerdict.Unknown,
+)
+
+// The one output-naming step of batch prep, shared by the zip and
+// multi-pick builders: name from the settled verdict's family,
+// de-duplicate within the batch (lowercased) so a later item never
+// reuses -- and deletes -- an earlier item's output, then create
+// the file (replacing a same-named one from an earlier run) and
+// hand it back. Null when the file cannot be created.
+private fun createBatchOutputFile(
+    targetDir: DocumentFile,
+    baseName: String,
+    verdictIsNds: Boolean,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    template: String,
+    usedOutNames: MutableSet<String>,
+): DocumentFile? {
+    var outName = if (verdictIsNds) {
+        applyTemplate(template, baseName, ndsFormat)
+    } else {
+        applyTemplate(template, baseName, format)
+    }
+    if (outName.lowercase(Locale.ROOT) in usedOutNames) {
+        val stem = outName.substringBeforeLast('.', outName)
+        val ext = outName.substringAfterLast('.', "")
+        var n = 2
+        while (true) {
+            val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+            if (candidate.lowercase(Locale.ROOT) !in usedOutNames) {
+                outName = candidate
+                break
+            }
+            n += 1
+        }
+    }
+    usedOutNames.add(outName.lowercase(Locale.ROOT))
+    return targetDir.findFile(outName)?.also { it.delete() }
+        .let { targetDir.createFile("application/octet-stream", outName) }
+}
+
+// Batch prep for a picked zip or a multi-pick of direct files:
+// creates the (still empty) output file per entry in the chosen
+// folder, named from the entry's settled verdict, and hands the
+// service one BatchItem per created file. The service later
+// extracts each zip entry (extractZipEntryToTemp, the same
 // extraction the settling sniff uses) and sniffs its own temp
 // authoritatively before dispatching.
 //
@@ -28,6 +81,7 @@ import kotlinx.coroutines.ensureActive
 // failure): an empty file under a finished-sounding name must not be
 // left in the user's folder looking like a real decrypt. A grouped
 // subdirectory created here is deleted too once empty.
+
 suspend fun buildBatchItemsForZip(
     ctx: Context,
     zipUri: Uri,
@@ -77,28 +131,15 @@ suspend fun buildBatchItemsForZip(
                     continue
                 }
             }
-            var outName = if (verdict is NdsVerdict.Nds) {
-                applyTemplate(template, baseName, ndsFormat)
-            } else {
-                applyTemplate(template, baseName, format)
-            }
-            if (outName.lowercase(Locale.ROOT) in usedOutNames) {
-                val stem = outName.substringBeforeLast('.', outName)
-                val ext = outName.substringAfterLast('.', "")
-                var n = 2
-                while (true) {
-                    val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
-                    if (candidate.lowercase(Locale.ROOT) !in usedOutNames) {
-                        outName = candidate
-                        break
-                    }
-                    n += 1
-                }
-            }
-            usedOutNames.add(outName.lowercase(Locale.ROOT))
-            val outFile = targetDir.findFile(outName)?.also { it.delete() }
-                .let { targetDir.createFile("application/octet-stream", outName) }
-                ?: continue
+            val outFile = createBatchOutputFile(
+                targetDir = targetDir,
+                baseName = baseName,
+                verdictIsNds = verdict is NdsVerdict.Nds,
+                format = format,
+                ndsFormat = ndsFormat,
+                template = template,
+                usedOutNames = usedOutNames,
+            ) ?: continue
             createdFiles += outFile
             out.add(
                 BatchItem(
@@ -119,6 +160,72 @@ suspend fun buildBatchItemsForZip(
         createdDir?.let { runCatching { it.delete() } }
         throw t
     }
+}
+
+// Batch prep for a multi-pick: the direct-file twin of
+// buildBatchItemsForZip. Outputs go straight into the picked
+// folder (there is no zip to group under), each file keeps its own
+// name as the display name, and an entry still Unknown after the
+// pick-time settle is retried here by sniffing the file itself --
+// skipped, with no output created, when that sniff fails, exactly
+// as an unsettled zip entry is.
+suspend fun buildBatchItemsForDirect(
+    ctx: Context,
+    entries: List<MultiPickEntryInfo>,
+    outDir: DocumentFile,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    template: String,
+): List<BatchItem> {
+    val out = mutableListOf<BatchItem>()
+    val usedOutNames = mutableSetOf<String>()
+    for (entry in entries) {
+        currentCoroutineContext().ensureActive()
+        val baseName = entry.name.substringBeforeLast('.')
+        var verdict = entry.verdict
+        if (verdict == NdsVerdict.Unknown) {
+            verdict = try {
+                when (val sniff = Cia3ds.get(ctx).ndsInfo(entry.uri)) {
+                    is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                    NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                    is NdsSniffResult.Failed -> NdsVerdict.Unknown
+                }
+            } catch (t: Throwable) {
+                // ndsInfo already folds its own failures into Failed
+                // and lets CancellationException through; this catch
+                // is the engine load (Cia3ds.get) failing before the
+                // sniff could run.
+                if (t is CancellationException) throw t
+                NdsVerdict.Unknown
+            }
+            if (verdict == NdsVerdict.Unknown) {
+                Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
+                continue
+            }
+        }
+        val outFile = createBatchOutputFile(
+            targetDir = outDir,
+            baseName = baseName,
+            verdictIsNds = verdict is NdsVerdict.Nds,
+            format = format,
+            ndsFormat = ndsFormat,
+            template = template,
+            usedOutNames = usedOutNames,
+        ) ?: continue
+        out.add(
+            BatchItem(
+                source = BatchSource.Direct(entry.uri),
+                output = outFile.uri,
+                displayName = entry.name,
+                inputSizeBytes = entry.size,
+                ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
+                verdict = verdict,
+                isCia = entry.name.isCiaName(),
+                isThreeDsRom = entry.name.isThreeDsRomName(),
+            )
+        )
+    }
+    return out
 }
 
 // Deletes the outputs prep created for items that will not be
