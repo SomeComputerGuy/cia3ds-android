@@ -291,6 +291,7 @@ void emit_copy_error(const Sink &sink, const char *what, const CopyOutcome &out,
     if (out.phase == CopyPhase::Flush) {
         sink.emit("The data was copied but could not be flushed to the "
                   "destination, so it may not have reached the storage.");
+        return;
     }
     const std::string dest = dest_is_output
         ? "The output you picked"

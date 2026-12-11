@@ -197,6 +197,12 @@ struct WorkGuard {
     ~WorkGuard() { if (!p.empty()) rmtree(p); }
 };
 
+/* Closes an fd the caller opened itself on scope exit. */
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+};
+
 /* Bounded local-ref frame for the duration of a job. */
 struct LocalFrameGuard {
     JNIEnv *e;

@@ -87,6 +87,7 @@ int twl_cia_extract_srl(const std::string &cia_path,
      * 0), so require exactly that file: anything else extracted (or
      * nothing) is an extraction failure, not a guess. */
     std::string found;
+    int matches = 0;
     DIR *d = opendir(work_dir.c_str());
     if (!d) {
         int e = errno;
@@ -97,11 +98,19 @@ int twl_cia_extract_srl(const std::string &cia_path,
     struct dirent *e;
     while ((e = readdir(d)) != nullptr) {
         std::string name = e->d_name;
-        if (name.rfind("c.0000.", 0) == 0) found = name;
+        if (name.rfind("c.0000.", 0) == 0) {
+            found = name;
+            ++matches;
+        }
     }
     closedir(d);
-    if (found.empty()) {
+    if (matches == 0) {
         emit("ERR: no title content was extracted from this DSiWare CIA.");
+        return 24;
+    }
+    if (matches != 1) {
+        emit("ERR: multiple title contents were extracted from this "
+             "DSiWare CIA (expected exactly one).");
         return 24;
     }
 

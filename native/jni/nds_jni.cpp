@@ -34,12 +34,6 @@ namespace {
 /* Jobs are serialized on g_process_mutex (cancel_flag.h), shared
  * with the 3DS entry point; see there for what it guards. */
 
-/* Closes an fd this file opened itself on scope exit. */
-struct FdGuard {
-    int fd = -1;
-    ~FdGuard() { if (fd >= 0) ::close(fd); }
-};
-
 /* Only a regular file can be pread/sniffed in place. Anything else
  * (a pipe-backed SAF fd from a cloud/streaming provider, a socket)
  * must be staged to a regular file first -- copy_file.h reads such
@@ -185,11 +179,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                        && staged_meta.valid && staged_meta.is_twl_cia;
         if (staged_twl) {
             std::string srl_path;
-            int rc = extract_twl_srl(staged_fd.fd, seeddb_path, work,
-                                     staged_meta,
-                                     std::function<void(const std::string &)>(),
-                                     std::function<void(int)>(),
-                                     std::function<bool()>(), srl_path);
+            /* Already staged above: extract straight from the staged
+             * CIA instead of copying the input a second time. */
+            int rc = twl_cia_extract_srl(work + "/input.bin", seeddb_path,
+                                         work, staged_meta.content0_sha256,
+                                         std::function<void(const std::string &)>(),
+                                         std::function<bool()>(), srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
             NdsInfo info;
             int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
@@ -434,7 +429,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
     std::string staged;
     if (is_twl) {
-        progress.post(5, "Extracting DSiWare title");
+        /* Pipe-backed input was already staged above (progress up to
+         * 40): start extraction at that ceiling instead of jumping
+         * back to 5. The regular-fd path has no staging leg yet. */
+        progress.post(staged_input.empty() ? 5 : 40,
+                      "Extracting DSiWare title");
         int erc;
         if (!staged_input.empty()) {
             /* Already staged above: extract straight from the staged

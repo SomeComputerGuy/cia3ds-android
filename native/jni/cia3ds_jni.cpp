@@ -709,10 +709,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         return 10;
     }
 
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } fd_guard;
+    FdGuard fd_guard;
 
     std::string input_path_for_tools;
     {
@@ -1204,10 +1201,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     std::string log_path = work + "/tool.log";
     std::string exefs_path = work + "/exefs.bin";
 
-    struct FdGuard {
-        int fd = -1;
-        ~FdGuard() { if (fd >= 0) ::close(fd); }
-    } fd_guard;
+    FdGuard fd_guard;
     std::string input_for_tools;
     {
         int dup_fd = -1;
