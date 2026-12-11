@@ -383,8 +383,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * only touched on the slow (extraction/staging) paths.
      * Both slow paths run under g_process_mutex (they share g_cancel,
      * ctrtool's stdout redirection and the fixed staging dir with the
-     * job entry points), clear g_cancel at start like every job so a
-     * stale flag cannot fail the sniff, and poll it through the
+     * job entry points), clear g_cancel at start so a stale flag
+     * cannot fail the sniff, and poll it through the
      * staging copy and the extraction checks so the cancel button
      * works during the sniff too. The pure pread sniff of a regular
      * non-TWL fd touches none of that state and stays lock-free. */
@@ -510,11 +510,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     sink.emitf("== cia3ds: process NDS %s (ops=%d) ==",
                orig_name.c_str(), (int)ops);
 
-    /* The one cancel rule, same as nativeDecryptCia: clear the flag
-     * at job start. A cancel pressed while no job was running, or
-     * left set by a cancelled job of either kind, is dropped here
-     * instead of poisoning this job. */
-    g_cancel.store(false, std::memory_order_relaxed);
+    /* The one cancel rule, same as nativeDecryptCia: Kotlin clears
+     * the flag in runNative, under nativeJobMutex before this call
+     * (nativeClearCancel), so a stop pressed while this job waited
+     * for g_process_mutex survives into the polls below. This entry
+     * point never clears it itself after taking the lock. */
     auto cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };

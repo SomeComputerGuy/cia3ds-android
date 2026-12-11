@@ -581,8 +581,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     sink.emitf("aes-backend: %s",
                cia3ds_aes_arm_available() ? "ARMv8 crypto" : "software");
 
-    g_cancel.store(false, std::memory_order_relaxed);
-
+    /* The cancel flag is cleared by Kotlin in runNative, under
+     * nativeJobMutex before this call (see nativeClearCancel): a
+     * stop pressed while this job waits for g_process_mutex must
+     * survive into the poll below, so this entry point never clears
+     * it itself after taking the lock. */
     auto cancelled = [&]() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
@@ -733,10 +736,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (info.info_rc != 0 && info.title_id.empty()) {
             sink.emit("ERR: ctrtool could not identify this file as a CIA, 3DS or CCI.");
             sink.emit("Most common reasons:");
-            sink.emit("  - The file is already decrypted (re-running an output is a no-op).");
             sink.emit("  - The file is not a Nintendo 3DS CIA/3DS/CCI at all.");
             sink.emit("  - The file is corrupt or truncated.");
-            sink.emit("Pick a still-encrypted .cia, .3ds or .cci and try again.");
             return 12;
         }
 
@@ -836,10 +837,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                 closedir(d);
             }
             if (file_count == 0) {
-                sink.emit("ERR: this file appears to already be decrypted.");
-                sink.emit("ctrtool extracted no encrypted partitions, which means the");
-                sink.emit("input has already been processed. Try installing it directly");
-                sink.emit("in your emulator, or pick a still-encrypted CIA/3DS/CCI file.");
+                sink.emit("ERR: ctrtool extracted no contents from this file.");
+                sink.emit("The file is corrupt or uses a layout this build does not support.");
+                sink.emit("Try re-downloading the file, or pick a different one.");
                 return 11;
             }
             if (any_c_prefix) {
@@ -899,23 +899,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         std::string ef_path = region_dir + "/exefs.bin";
         std::string rf_path = region_dir + "/romfs.bin";
 
-        const std::string &region_input = info.is_3ds ? p.path : input_path_for_tools;
-        std::string n_flag = info.is_3ds ? "" : ("-n " + std::to_string(p.slot) + " ");
-        sink.emitf("$ ctrtool %s--exheader=%s --exefs=%s --romfs=%s --seeddb=%s %s",
-                   n_flag.c_str(), eh_path.c_str(), ef_path.c_str(), rf_path.c_str(),
-                   seeddb_path.c_str(), region_input.c_str());
+        /* Decrypt regions from the partition file itself, for CIA
+         * inputs exactly as for NCSD (carved p.path above, no -n):
+         * the --contents pass already titlekey-decrypted this
+         * content into p.path, and ctrtool's bare-NCCH branch takes
+         * the same --seeddb=/--seed= keybag (main.cpp sets it on the
+         * NcchProcess branch too). Going back through the container
+         * with -n <slot> would re-derive the titlekey and re-run the
+         * content AES pass over the whole partition. */
+        sink.emitf("$ ctrtool --exheader=%s --exefs=%s --romfs=%s --seeddb=%s %s",
+                   eh_path.c_str(), ef_path.c_str(), rf_path.c_str(),
+                   seeddb_path.c_str(), p.path.c_str());
         StdoutCapture cap(log_path);
         Argv argv({"ctrtool"});
-        if (!info.is_3ds) {
-            argv.push("-n");
-            argv.push(std::to_string(p.slot));
-        }
         argv.push("--exheader=" + eh_path);
         argv.push("--exefs=" + ef_path);
         argv.push("--romfs=" + rf_path);
         argv.push("--seeddb=" + seeddb_path);
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
-        argv.push(region_input);
+        argv.push(p.path);
         char *empty_envp2[] = {nullptr};
         int rc = ctrtool_main(argv.size(), argv.data(), empty_envp2);
         std::string out = cap.read();
@@ -1150,9 +1152,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
-    /* Clear the cancel flag like the job entry points, so a cancel
-     * left over from a previous job cannot leak into the next one. */
-    g_cancel.store(false, std::memory_order_relaxed);
+    /* Never clear g_cancel here: preview does not poll it (the
+     * staging copy below passes no cancelled callback and ctrtool
+     * does not poll), so clearing would only steal a stop pressed
+     * for a job queued on g_process_mutex behind this preview.
+     * Jobs clear the flag in Kotlin before entering native (see
+     * nativeClearCancel). */
 
     std::string work = tmp_dir + "/pwork";
     WorkGuard work_guard{work};
@@ -1198,37 +1203,48 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     }
     CiaKind kind = classify_kind(sniffed.title_id);
 
-    std::string cdn_seed_hex;
-    if (!sniffed.title_id.empty() && !sniffed.already_decrypted && seedFetcherCallback) {
-        std::string raw = seedFetcher.fetch(sniffed.title_id);
-        if (raw.size() == 16) {
-            char buf[33];
-            for (size_t i = 0; i < 16; ++i)
-                snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
-            cdn_seed_hex = buf;
-        }
-    }
-
-    {
-        StdoutCapture cap(log_path);
-        /* -n 0 selects content 0 of a CIA and partition 0 of an
-         * NCSD alike (CiaProcess/CciProcess setContentIndex), so
-         * ctrtool reads the partition in place through a substream
-         * instead of carving every partition to cache first. */
-        Argv argv({"ctrtool", "-n", "0"});
-        argv.push("--exefs=" + exefs_path);
-        argv.push("--seeddb=" + seeddb_path);
-        if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
-        argv.push(input_for_tools);
-        char *empty_envp[] = {nullptr};
-        int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
-        cap.read();
-        if (rc != 0) return nullptr;
-    }
-
+    /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions, so
+     * there is no ExeFS name/icon to read -- and ctrtool would
+     * refuse the --exefs run outright (CiaProcess throws for a TWL
+     * title with NCCH output requested). Skip both the seed fetch
+     * (a CDN lookup under g_process_mutex for a seed nothing would
+     * use) and that run, and build the result from the sniff alone,
+     * the same early-TWL shape the decrypt path takes. */
     std::string name;
     std::vector<uint8_t> icon;
-    bool parsed = parse_exefs_icon(exefs_path, name, icon);
+    bool parsed = false;
+
+    if (!sniffed.is_twl_cia) {
+        std::string cdn_seed_hex;
+        if (!sniffed.title_id.empty() && !sniffed.already_decrypted && seedFetcherCallback) {
+            std::string raw = seedFetcher.fetch(sniffed.title_id);
+            if (raw.size() == 16) {
+                char buf[33];
+                for (size_t i = 0; i < 16; ++i)
+                    snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
+                cdn_seed_hex = buf;
+            }
+        }
+
+        {
+            StdoutCapture cap(log_path);
+            /* -n 0 selects content 0 of a CIA and partition 0 of an
+             * NCSD alike (CiaProcess/CciProcess setContentIndex), so
+             * ctrtool reads the partition in place through a substream
+             * instead of carving every partition to cache first. */
+            Argv argv({"ctrtool", "-n", "0"});
+            argv.push("--exefs=" + exefs_path);
+            argv.push("--seeddb=" + seeddb_path);
+            if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
+            argv.push(input_for_tools);
+            char *empty_envp[] = {nullptr};
+            int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
+            cap.read();
+            if (rc != 0) return nullptr;
+        }
+
+        parsed = parse_exefs_icon(exefs_path, name, icon);
+    }
 
     jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$PreviewResult");
     if (!cls) return nullptr;
@@ -1264,4 +1280,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeCancel(JNIEnv * /*env*/, jobject /*thiz*/) {
     g_cancel.store(true, std::memory_order_relaxed);
+}
+
+/* Clears the flag from Kotlin, in runNative under nativeJobMutex
+ * immediately before the native call: the one place a stale flag
+ * can be dropped without stealing a stop pressed for the job that
+ * is about to run (a stop after the clear sets it again and the
+ * job polls it; a stop before it is caught by the isCancelled
+ * check that follows). The job entry points themselves never clear
+ * it -- they used to, after taking g_process_mutex, which lost
+ * stops pressed while they waited behind a preview. */
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeClearCancel(JNIEnv * /*env*/, jobject /*thiz*/) {
+    g_cancel.store(false, std::memory_order_relaxed);
 }

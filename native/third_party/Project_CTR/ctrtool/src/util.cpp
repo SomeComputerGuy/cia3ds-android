@@ -5,6 +5,7 @@
 #include <tc/io/IOUtil.h>
 
 #ifndef _WIN32
+#include <cstdint>
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -38,7 +39,14 @@ void dropCacheBehind(int fd, int64_t offset, int64_t length)
 #if defined(__linux__) && (defined(SYS_sync_file_range) || (defined(__arm__) && defined(__NR_arm_sync_file_range)))
 	if (fd < 0) return;
 #if defined(__arm__) && defined(__NR_arm_sync_file_range)
-	::syscall(__NR_arm_sync_file_range, fd, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER, (off_t)offset, (off_t)length);
+	/* 32-bit halves, not 64-bit values: a 64-bit argument to the
+	 * variadic syscall() is padded to an even register and pushed on
+	 * the stack (AAPCS), and bionic's syscall() shifts its arguments
+	 * down one register, so the kernel would read the padding and
+	 * off_lo as the offset. Halves land in registers/stack in the
+	 * order sync_file_range2 (fd, flags, offset, length) expects,
+	 * like musl's __SYSCALL_LL_O split. */
+	::syscall(__NR_arm_sync_file_range, fd, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER, (uint32_t)offset, (uint32_t)((uint64_t)offset >> 32), (uint32_t)length, (uint32_t)((uint64_t)length >> 32));
 #else
 	::syscall(SYS_sync_file_range, fd, (off_t)offset, (off_t)length, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif

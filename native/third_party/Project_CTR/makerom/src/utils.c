@@ -324,7 +324,14 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
 void DropCacheBehind(int fd, u64 offset, u64 len)
 {
 #if defined(__arm__) && defined(__NR_arm_sync_file_range)
-	syscall(__NR_arm_sync_file_range, fd, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER, (off64_t)offset, (off64_t)len);
+	/* 32-bit halves, not 64-bit values: a 64-bit argument to the
+	 * variadic syscall() is padded to an even register and pushed on
+	 * the stack (AAPCS), and bionic's syscall() shifts its arguments
+	 * down one register, so the kernel would read the padding and
+	 * off_lo as the offset. Halves land in registers/stack in the
+	 * order sync_file_range2 (fd, flags, offset, length) expects,
+	 * like musl's __SYSCALL_LL_O split. */
+	syscall(__NR_arm_sync_file_range, fd, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER, (uint32_t)offset, (uint32_t)(offset >> 32), (uint32_t)len, (uint32_t)(len >> 32));
 #else
 	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
