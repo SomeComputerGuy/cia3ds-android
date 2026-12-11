@@ -15,10 +15,16 @@ import java.util.zip.ZipInputStream
 // full sniff of the extracted entry.
 const val CIA_PREFIX_BYTES = 64 * 1024
 
+// Leading bytes of a plain-ROM (.nds/.dsi/.srl) entry kept for the
+// header-only ROM test: the logo CRC and unitcode the sniff checks
+// first live inside the first 0x160 bytes (native nds_core.h).
+const val NDS_HEADER_PREFIX_BYTES = 0x160
+
 // One non-directory zip entry from a pick-time scan: its name, its
 // uncompressed size in bytes (counted while scanning, so entries whose
-// local header carries no size still report their true size), and — for
-// .cia entries only — its leading CIA_PREFIX_BYTES bytes.
+// local header carries no size still report their true size), and —
+// for .cia entries CIA_PREFIX_BYTES of leading bytes, for plain-ROM
+// entries NDS_HEADER_PREFIX_BYTES, otherwise null.
 class ZipEntryInfo(
     val name: String,
     val size: Long,
@@ -40,9 +46,16 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                 if (!entry.isDirectory) {
                     var size = 0L
                     var prefix: ByteArray? = null
-                    if (entry.name.substringAfterLast('/').lowercase().endsWith(".cia")) {
+                    val entryLower = entry.name.substringAfterLast('/').lowercase()
+                    val keepBytes = when {
+                        entryLower.endsWith(".cia") -> CIA_PREFIX_BYTES
+                        entryLower.endsWith(".nds") || entryLower.endsWith(".dsi") ||
+                            entryLower.endsWith(".srl") -> NDS_HEADER_PREFIX_BYTES
+                        else -> 0
+                    }
+                    if (keepBytes > 0) {
                         val buf = ByteArrayOutputStream()
-                        var remaining = CIA_PREFIX_BYTES
+                        var remaining = keepBytes
                         while (remaining > 0) {
                             val read = zin.read(scratch, 0, minOf(scratch.size, remaining))
                             if (read <= 0) break
