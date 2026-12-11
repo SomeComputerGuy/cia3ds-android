@@ -10,6 +10,7 @@ plugins {
 // one copy of each text; these generated assets are copies of them.
 abstract class CopyLicenseAssets : DefaultTask() {
     @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
     abstract val licenseFiles: ConfigurableFileCollection
 
     @get:OutputDirectory
@@ -17,7 +18,12 @@ abstract class CopyLicenseAssets : DefaultTask() {
 
     @TaskAction
     fun copy() {
-        licenseFiles.forEach { it.copyTo(outputDir.get().file(it.name).asFile, overwrite = true) }
+        // Start from an empty directory so a renamed or removed license
+        // file does not keep shipping from an earlier build.
+        val out = outputDir.get().asFile
+        out.deleteRecursively()
+        out.mkdirs()
+        licenseFiles.forEach { it.copyTo(File(out, it.name)) }
     }
 }
 

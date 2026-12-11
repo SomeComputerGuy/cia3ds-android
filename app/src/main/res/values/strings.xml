@@ -20,7 +20,6 @@
 
     <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 
-    <string name="single_title">Decrypt one file</string>
     <string name="single_pick">Choose .cia/.3ds/.cci/.nds/.dsi/.srl</string>
     <string name="action_clear">Clear</string>
     <string name="single_pick_help">Decrypts one file.</string>
@@ -31,7 +30,6 @@
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
-    <string name="single_idle">Pick a file to begin.</string>
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
     <string name="status_extracting_zip">Extracting from zip…</string>
@@ -55,24 +53,16 @@
     <string name="nds_badge_dsi_only">DSi-only</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
-    <string name="batch_title">Batch decrypt a folder</string>
-    <string name="batch_pick_folder">Choose source folder</string>
     <string name="batch_pick_zip">Choose a .zip file</string>
-    <string name="batch_pick_output_folder">Choose output folder</string>
-    <string name="batch_zip_picked">Selected: %1$s</string>
     <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
-    <string name="batch_output_picked">Output folder: %1$s</string>
-    <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
-    <string name="batch_idle">No folder selected.</string>
     <string name="batch_zip_output_label">ZIP output</string>
     <string name="batch_zip_flat">No folder</string>
     <string name="batch_zip_grouped">Grouped</string>
     <string name="batch_zip_flat_help">Files go directly into the folder you pick.</string>
     <string name="batch_zip_grouped_help">Files go into a new subfolder named after the .zip.</string>
-    <string name="batch_output_subfolder">Decrypted</string>
     <string name="batch_progress">%1$d / %2$d</string>
     <string name="batch_preparing">Preparing files…</string>
     <string name="batch_cancel">Cancel</string>
@@ -109,7 +99,6 @@
     <string name="error_batch_service_unavailable">batch service unavailable</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS/CCI.</string>
-    <string name="error_unsupported">Unsupported file type.</string>
 
     <string name="notif_channel_id">decrypt</string>
     <string name="notif_channel_name">Decryption progress</string>

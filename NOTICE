@@ -11,9 +11,9 @@ This product includes software developed by:
 - mbedTLS 2.x (3DSGuy fork, vendored under ctrtool/deps/libmbedtls and
   makerom/deps/libmbedtls), Apache License 2.0
 - ndstool (https://github.com/devkitPro/ndstool), GNU GPL v3
-  Copyright (c) devkitPro contributors (vendored under
-  native/third_party/ndstool/; see the vendored sources for individual
-  authors)
+  by Rafael Vuijk (DarkFader) and devkitPro contributors (vendored under
+  native/third_party/ndstool/; the vendored files carry no copyright
+  line, crc.cpp/crc.h name Rafael Vuijk as author)
 
 The bundled seeddb.bin is a community-maintained encryption-seed database
 maintained by ihavamac and contributors. The original Windows tool that
