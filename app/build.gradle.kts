@@ -7,10 +7,21 @@ plugins {
 // Package the repo-root GPL text as an asset so the About screen can show
 // the full GPL-3.0 next to the MIT text. Releases ship only the APK, so a
 // "see COPYING" pointer in the app would reach nobody.
-val gplLicenseAssetsDir = layout.buildDirectory.dir("generated/assets/gplLicense").get()
-val copyGplLicense by tasks.registering(Copy::class) {
-    from(rootProject.file("COPYING"))
-    into(gplLicenseAssetsDir)
+abstract class CopyGplLicense : DefaultTask() {
+    @get:InputFile
+    abstract val licenseFile: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        licenseFile.get().asFile.copyTo(outputDir.get().file("COPYING").asFile, overwrite = true)
+    }
+}
+
+val copyGplLicense by tasks.registering(CopyGplLicense::class) {
+    licenseFile.set(rootProject.layout.projectDirectory.file("COPYING"))
 }
 
 android {
@@ -98,12 +109,6 @@ android {
         buildConfig = true
     }
 
-    sourceSets {
-        getByName("main") {
-            assets.srcDir(gplLicenseAssetsDir)
-        }
-    }
-
     packaging {
         resources.excludes += setOf(
             "/META-INF/{AL2.0,LGPL2.1}",
@@ -113,8 +118,12 @@ android {
     }
 }
 
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
-    dependsOn(copyGplLicense)
+// Registered as a generated asset source so every task that reads assets
+// (merge, lint) depends on the copy.
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(copyGplLicense, CopyGplLicense::outputDir)
+    }
 }
 
 dependencies {
