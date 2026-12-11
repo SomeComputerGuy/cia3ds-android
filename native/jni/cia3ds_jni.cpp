@@ -29,6 +29,7 @@ extern "C" {
 int makerom_main(int argc, char *argv[]);
 }
 
+#include "argv.h"
 #include "cancel_flag.h"
 #include "copy_file.h"
 #include "jni_util.h"
@@ -84,34 +85,6 @@ struct SeedFetcher {
         env->DeleteLocalRef(jbytes);
         return out;
     }
-};
-
-class Argv {
-public:
-    explicit Argv(std::initializer_list<std::string> list) : owned_(list) {
-        rebuild();
-    }
-
-    void push(const std::string &s) {
-        owned_.push_back(s);
-        rebuild();
-    }
-
-    int size() const { return (int)owned_.size(); }
-    char **data() { return ptrs_.data(); }
-
-private:
-    void rebuild() {
-        ptrs_.clear();
-        ptrs_.reserve(owned_.size() + 1);
-        for (auto &s : owned_) {
-            ptrs_.push_back(const_cast<char *>(s.c_str()));
-        }
-        ptrs_.push_back(nullptr);
-    }
-
-    std::vector<std::string> owned_;
-    std::vector<char *> ptrs_;
 };
 
 std::string try_fd_path(int inFd, int &out_dup_fd) {
@@ -609,15 +582,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
-    const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
-    const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
-    const char *orig_c   = env->GetStringUTFChars(jOriginalName, nullptr);
-    std::string seeddb_path = seeddb_c;
-    std::string tmp_dir = tmp_c;
-    std::string orig_name = orig_c;
-    env->ReleaseStringUTFChars(jSeedDb, seeddb_c);
-    env->ReleaseStringUTFChars(jTmpDir, tmp_c);
-    env->ReleaseStringUTFChars(jOriginalName, orig_c);
+    std::string seeddb_path;
+    std::string tmp_dir;
+    std::string orig_name;
+    if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
+        !jstring_to_string(env, jTmpDir, tmp_dir) ||
+        !jstring_to_string(env, jOriginalName, orig_name)) {
+        return 1;
+    }
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
@@ -704,23 +676,35 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     /* A DSiWare (TWL) CIA holds an SRL, not NCCH partitions: it is
      * handled by the NDS path (nativeProcessNds extracts the title
      * and decrypts/trims it like a cart dump). Never send it down
-     * the NCCH pipeline below. */
+     * the NCCH pipeline below. Refused here with its own code (25),
+     * not the NDS path's 24: nothing was attempted on this path, so
+     * the user is told to use the DS path, not that extraction
+     * failed. */
     if (sniffed_ok && sniffed.is_twl_cia) {
         sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
         rmtree(work);
-        return 24;
+        return 25;
     }
 
     if (info.already_decrypted) {
-        progress.post(100, "Already decrypted; nothing to do.");
         sink.emit("input is already decrypted; copying input to output");
         CopyOutcome copy_out;
         CopyOptions copy_opts;
         copy_opts.flush = true;
+        copy_opts.cancelled = cancelled;
+        copy_opts.progress = [&](int pct) {
+            progress.post(pct, "Copying input to output");
+        };
         if (!copy_fd_to_fd(inFd, outFd, copy_out, copy_opts)) {
+            if (copy_out.cancelled) {
+                sink.emit("Cancelled by user.");
+                rmtree(work);
+                return 13;
+            }
             emit_copy_error(sink, "copy of input to output fd", copy_out, true);
             return 4;
         }
+        progress.post(100, "Already decrypted; nothing to do.");
         rmtree(work);
         return 10;
     }
@@ -742,7 +726,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         } else {
             progress.post(5, "Staging input");
             CopyOutcome copy_out;
-            if (!copy_fd_to_path(inFd, input_path, copy_out)) {
+            CopyOptions copy_opts;
+            copy_opts.cancelled = cancelled;
+            copy_opts.progress = [&](int pct) {
+                progress.post(5 + pct * 5 / 100, "Staging input");
+            };
+            if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts)) {
+                if (copy_out.cancelled) {
+                    sink.emit("Cancelled by user.");
+                    rmtree(work);
+                    return 13;
+                }
                 emit_copy_error(sink, "staging input to work file", copy_out, false);
                 return 2;
             }
@@ -786,7 +780,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (is_twl_title_id_hex(info.title_id)) {
             sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
             rmtree(work);
-            return 24;
+            return 25;
         }
     }
 
@@ -807,15 +801,24 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     }
 
     if (info.already_decrypted) {
-        progress.post(100, "Already decrypted; nothing to do.");
         sink.emit("input is already decrypted; copying input to output");
         CopyOutcome copy_out;
         CopyOptions copy_opts;
         copy_opts.flush = true;
+        copy_opts.cancelled = cancelled;
+        copy_opts.progress = [&](int pct) {
+            progress.post(pct, "Copying input to output");
+        };
         if (!copy_path_to_fd(input_path_for_tools, outFd, copy_out, copy_opts)) {
+            if (copy_out.cancelled) {
+                sink.emit("Cancelled by user.");
+                rmtree(work);
+                return 13;
+            }
             emit_copy_error(sink, "copy of input to output fd", copy_out, true);
             return 4;
         }
+        progress.post(100, "Already decrypted; nothing to do.");
         rmtree(work);
         return 10;
     }
@@ -1140,7 +1143,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     CopyOutcome copy_out;
     CopyOptions copy_opts;
     copy_opts.flush = true;
+    copy_opts.cancelled = cancelled;
+    copy_opts.progress = [&](int pct) {
+        progress.post(90 + pct * 10 / 100, "Saving output");
+    };
     if (!copy_path_to_fd(final_input, outFd, copy_out, copy_opts)) {
+        if (copy_out.cancelled) {
+            sink.emit("Cancelled by user.");
+            rmtree(work);
+            return 13;
+        }
         emit_copy_error(sink, "copy of result to caller fd", copy_out, true);
         rmtree(work);
         return 8;
@@ -1165,12 +1177,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
-    const char *seeddb_c = env->GetStringUTFChars(jSeedDb, nullptr);
-    const char *tmp_c    = env->GetStringUTFChars(jTmpDir, nullptr);
-    std::string seeddb_path = seeddb_c;
-    std::string tmp_dir = tmp_c;
-    env->ReleaseStringUTFChars(jSeedDb, seeddb_c);
-    env->ReleaseStringUTFChars(jTmpDir, tmp_c);
+    std::string seeddb_path;
+    std::string tmp_dir;
+    if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
+        !jstring_to_string(env, jTmpDir, tmp_dir)) {
+        return nullptr;
+    }
 
     SeedFetcher seedFetcher{env, seedFetcherCallback, nullptr};
     if (seedFetcherCallback) {
