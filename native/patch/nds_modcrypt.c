@@ -143,17 +143,65 @@ static void reverse16(const uint8_t in[16], uint8_t out[16]) {
     }
 }
 
-static void increment_be128(uint8_t ctr[16]) {
+/* Add a small block count to a byte-reversed (big-endian) counter. */
+static void add_be128_u64(uint8_t ctr[16], uint64_t v) {
+    unsigned int carry = 0;
     for (int i = 15; i >= 0; i--) {
-        if (++ctr[i] != 0) {
-            break;
-        }
+        unsigned int s = (unsigned int)ctr[i] + (unsigned int)(v & 0xFFu) + carry;
+        ctr[i] = (uint8_t)s;
+        carry = s >> 8;
+        v >>= 8;
     }
 }
 
-int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
+/* The keystream block of modcrypt area a at block_index within the
+ * area, in file byte order: the reversed IV advanced by block_index,
+ * encrypted, and the result reversed. This is the one definition of
+ * the keystream; both the streaming pass in nds_modcrypt_apply and
+ * the segment computation in state detection XOR through it, so the
+ * two cannot drift apart. Returns 0, or -1 on a crypto failure. */
+static int modcrypt_stream_block(mbedtls_aes_context *aes,
+                                 const uint8_t *header, int a,
+                                 uint64_t block_index, uint8_t stream[16]) {
+    uint8_t ctr[16];
+    uint8_t raw[16];
+    reverse16(header + MODCRYPT_AREA1_IV + (a ? 0x14 : 0), ctr);
+    add_be128_u64(ctr, block_index);
+    if (mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT, ctr, raw) != 0) {
+        return -1;
+    }
+    reverse16(raw, stream);
+    return 0;
+}
+
+/* XORs buf[0..len) with area a's keystream at area-relative offset
+ * rel. Returns 0, or -1 on a crypto failure. */
+static int modcrypt_xor_segment(mbedtls_aes_context *aes,
+                                const uint8_t *header, int a, uint64_t rel,
+                                uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        uint8_t stream[16];
+        if (modcrypt_stream_block(aes, header, a, (rel + done) / 16,
+                                  stream) != 0) {
+            return -1;
+        }
+        size_t intra = (size_t)((rel + done) % 16);
+        size_t take = len - done < 16 - intra ? len - done : 16 - intra;
+        for (size_t j = 0; j < take; j++) {
+            buf[done + j] ^= stream[intra + j];
+        }
+        done += take;
+    }
+    return 0;
+}
+
+int nds_modcrypt_apply(int fd, const uint8_t *header, uint64_t file_size,
                        int (*progress)(void *ctx, int percent), void *ctx) {
     struct NdsModcryptArea areas[2];
+    if (fd < 0 || header == NULL) {
+        return EINVAL;
+    }
     if (nds_modcrypt_areas(header, areas) == 0) {
         return EINVAL;
     }
@@ -187,9 +235,6 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
         if (areas[a].size == 0) {
             continue;
         }
-        uint8_t ctr[16];
-        reverse16(header + MODCRYPT_AREA1_IV + (a ? 0x14 : 0), ctr);
-
         uint32_t remaining = areas[a].size;
         uint64_t pos = areas[a].offset;
         while (remaining > 0) {
@@ -199,27 +244,10 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
                 break;
             }
             size_t want = remaining < MODCRYPT_CHUNK ? remaining : MODCRYPT_CHUNK;
-            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
-                fread(buf, 1, want, f) != want) {
-                rc = EIO;
-                break;
-            }
-            for (size_t off = 0; off < want; off += 16) {
-                uint8_t stream[16];
-                if (mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, ctr,
-                                          stream) != 0) {
-                    rc = EIO;
-                    break;
-                }
-                size_t block = want - off < 16 ? want - off : 16;
-                for (size_t j = 0; j < block; j++) {
-                    buf[off + j] ^= stream[15 - j];
-                }
-                increment_be128(ctr);
-            }
-            if (rc != 0) break;
-            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
-                fwrite(buf, 1, want, f) != want || fflush(f) != 0) {
+            if (!pread_full(fd, buf, want, pos) ||
+                modcrypt_xor_segment(&aes, header, a, pos - areas[a].offset,
+                                     buf, want) != 0 ||
+                !pwrite_full(fd, buf, want, pos)) {
                 rc = EIO;
                 break;
             }
@@ -274,23 +302,13 @@ static const uint8_t kHmacSha1Key[64] = {
 /* The HMAC-SHA1 runs through mbedtls_md_hmac_* (the 64-byte key above
  * is exactly the SHA1 block size); only the key itself is ndstool's. */
 
-/* Add a small block count to a byte-reversed (big-endian) counter. */
-static void add_be128_u64(uint8_t ctr[16], uint64_t v) {
-    unsigned int carry = 0;
-    for (int i = 15; i >= 0; i--) {
-        unsigned int s = (unsigned int)ctr[i] + (unsigned int)(v & 0xFFu) + carry;
-        ctr[i] = (uint8_t)s;
-        carry = s >> 8;
-        v >>= 8;
-    }
-}
-
 /* Streams the binary at [region_off, region_off+region_size) once,
  * feeding the stored form to one HMAC and the decrypted form (every
  * byte XORed with the keystream of each modcrypt area overlapping it,
- * composing keystreams exactly as nds_modcrypt_apply applies the areas
- * in turn) to another. Sets *stored_match / *decrypted_match when a
- * form's digest equals the 20 bytes at header+digest_off. Returns 0,
+ * composing keystreams exactly as nds_modcrypt_apply applies the
+ * areas in turn, through the same modcrypt_xor_segment) to another.
+ * Sets *stored_match / *decrypted_match when a form's digest equals
+ * the 20 bytes at header+digest_off. Returns 0,
  * or -1 on a read/crypto failure (caller treats the binary as no
  * evidence). */
 static int binary_digest_matches(int fd, const uint8_t *header,
@@ -340,30 +358,12 @@ static int binary_digest_matches(int fd, const uint8_t *header,
             uint64_t seg = pos > area_begin ? pos : area_begin;
             uint64_t seg_end = pos + want < area_end ? pos + want : area_end;
             if (seg < seg_end) {
-                size_t chunk_off = (size_t)(seg - pos);
-                size_t seg_len = (size_t)(seg_end - seg);
-                uint64_t rel = seg - area_begin;
-                uint8_t ctr[16];
-                reverse16(header + MODCRYPT_AREA1_IV + (a ? 0x14 : 0), ctr);
-                add_be128_u64(ctr, rel / 16);
-                size_t intra = (size_t)(rel % 16);
-                size_t done = 0;
-                while (done < seg_len) {
-                    uint8_t stream[16];
-                    if (mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT, ctr,
-                                              stream) != 0) {
-                        mbedtls_md_free(&stored);
-                        mbedtls_md_free(&decrypted);
-                        return -1;
-                    }
-                    size_t avail = 16 - intra;
-                    size_t take = seg_len - done < avail ? seg_len - done : avail;
-                    for (size_t j = 0; j < take; j++) {
-                        dec[chunk_off + done + j] ^= stream[15 - (intra + j)];
-                    }
-                    increment_be128(ctr);
-                    done += take;
-                    intra = 0;
+                if (modcrypt_xor_segment(aes, header, a, seg - area_begin,
+                                         dec + (seg - pos),
+                                         (size_t)(seg_end - seg)) != 0) {
+                    mbedtls_md_free(&stored);
+                    mbedtls_md_free(&decrypted);
+                    return -1;
                 }
             }
         }

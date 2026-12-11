@@ -533,15 +533,15 @@ int nds_process_staged(const char *path, int ops,
             emit("modcrypt areas already decrypted; nothing to do");
         } else {
             emit("decrypting modcrypt areas");
-            FILE *f = fopen(path, "r+b");
-            if (!f) {
+            int fd = open(path, O_RDWR);
+            if (fd < 0) {
                 emit("ERR: cannot open the staged file for modcrypt");
                 return 22;
             }
             ModcryptProgress mp{&progress, &cancelled};
-            int mrc = nds_modcrypt_apply(f, hdr, info.file_size,
+            int mrc = nds_modcrypt_apply(fd, hdr, info.file_size,
                                          modcrypt_progress, &mp);
-            fclose(f);
+            close(fd);
             if (mrc == ECANCELED) return 13;
             if (mrc != 0) {
                 emit("ERR: modcrypt pass failed (IO error)");
