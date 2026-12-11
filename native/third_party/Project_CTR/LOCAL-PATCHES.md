@@ -1,0 +1,72 @@
+# Local patches to the vendored Project_CTR tree
+
+This tree is vendored (converted from a submodule in 5936da9), not pristine
+upstream 3DSGuy/Project_CTR. The app builds it in place for Android, so a
+re-vendor must re-apply every hunk below or the app loses the behaviour
+listed (commit hashes are this repo's, where each hunk landed).
+
+## Page-cache hygiene behind streaming writes (46f9601)
+
+A multi-gigabyte streaming copy otherwise leaves gigabytes of dirty pages
+in the page cache, and Android's lmkd kills other background apps under
+the pressure. Every 64 MiB streamed, the destination range is written
+back, waited on, and dropped from cache (`SYNC_FILE_RANGE_WRITE |
+SYNC_FILE_RANGE_WAIT_AFTER` via the raw syscall -- bionic declares
+sync_file_range only from API 26 -- then `POSIX_FADV_DONTNEED`).
+`WAIT_AFTER` is load-bearing: WRITE alone only queues writeback, so the
+pages are still dirty at the fadvise and cannot be evicted. Best-effort;
+errors are ignored, and the helpers are no-ops under `_WIN32` so the
+desktop builds keep working.
+
+There are deliberately three copies of the helper, because the layering
+allows no shared one: `native/copy_file.h` (app header, outside this
+tree), `ctrtool/src/util.cpp` `dropCacheBehind`, and `makerom/src/utils.c`
+`DropCacheBehind` (C, like the rest of makerom). ctrtool and makerom are
+separate upstream tools with standalone builds; sharing code between them
+or with the app header would break those builds. All three copies have
+the same shape (no-op under `_WIN32`, wait for writeback, then drop);
+keep them in step by hand. Files: `ctrtool/src/util.{cpp,h}`, the 64 MiB loops in
+`ctrtool/src/util.cpp` and `ctrtool/src/NcchProcess.cpp`, `makerom/src/
+utils.{c,h}` and the 64 MiB loops in `makerom/src/cia.c` and
+`makerom/src/ncsd.c`, plus `FileStream::fd()` in
+`ctrtool/deps/libtoolchain/include/tc/io/FileStream.h` / `src/io/
+FileStream.cpp`, which exposes the underlying descriptor the ctrtool
+loops drop behind.
+
+## makerom: version macros clobbered the title version indices (c310256)
+
+`makerom/src/version.h` named its macros `VER_MAJOR`/`VER_MINOR`/
+`VER_PATCH`, which are also the `title_ver_index` enum in
+`user_settings.h`; as macros they made `user_settings.c` write
+`titleVersion[19]` instead of `titleVersion[VER_MINOR]`, silently
+dropping the minor part of `-ver`/`-minor`. Renamed to `MAKEROM_VER_*`
+with a comment in the header.
+
+## ctrtool: TWL (DSiWare) titles (80607f8, 9b47897)
+
+A TWL CIA holds an SRL instead of NCCH partitions. `CiaProcess.cpp` /
+`CiaProcess.h` (`mIsTwlTitle`, `mNcchOutputRequested`): skip the
+"TWL title processing not supported" throw when only `--contents`
+extraction was requested (already done by then), but still fail callers
+that asked for NCCH regions, whose output would otherwise silently
+never be written.
+
+## makerom: stream file-backed content instead of loading it (d9487f0, 1e940d7, c1e67ef, 86a57bb, 7f21c691, 177d556, 21d4ebc)
+
+CIA/CCI contents can be large, so makerom streams them from disk
+(`cia.c`, `ncsd.c`, the `fileBacked` fields in `cia_build.h` /
+`ncsd_build.h`, `cardinfo.c`, `makerom.c`) instead of loading each NCCH
+into the heap. 21d4ebc fixes a crash in that streaming path.
+
+## makerom: `-content <path>:<index>` parsing (47f2b05)
+
+`makerom/src/user_settings.c` parses the `<path>:<index>` form of
+`-content` (a path may itself contain colons on the Windows drive-letter
+form that prompted the fix).
+
+## mbedtls: ARMv8 AES dispatch hooks (5936da9)
+
+Both vendored mbedtls copies (`ctrtool/deps/libmbedtls/src/aes.c` and
+`makerom/deps/libmbedtls/src/aes.c`) dispatch to the app's ARMv8
+hardware-AES backend in `native/aes_armv8.c` (outside this tree) on
+arm64.
