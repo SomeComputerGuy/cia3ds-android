@@ -10,8 +10,10 @@ import io.github.cia3ds.util.LogStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.flowOn
@@ -304,6 +306,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
+    // The unlimited buffer matters: native emits log and META lines
+    // in bursts while both collectors do full-state work per update
+    // (the service republishes its whole log, the UI recomposes), so
+    // callbackFlow's default 64-slot channel could fill and the bare
+    // trySend below would silently drop lines -- including a Metadata
+    // the finished result is read back from. Fused into the callback
+    // channel, UNLIMITED means trySend only fails once collection is
+    // already gone, where dropping is the right thing.
     private fun engineFlow(
         call: suspend (progressEmit: (Int, String) -> Unit, logEmit: (String) -> Unit) -> DecryptResult,
     ): Flow<DecryptUpdate> = callbackFlow {
@@ -323,7 +333,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         )
         send(DecryptUpdate.Finished(result))
         close()
-    }.flowOn(Dispatchers.IO)
+    }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 
     suspend fun preview(input: Uri): GamePreview? = withContext(Dispatchers.IO) {
         runCatching {
