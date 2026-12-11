@@ -194,8 +194,8 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     out.arm9_rom_offset = rd_u32_le(hdr + 0x20);
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
-    if (st.st_size < 0x4000) return 22;   // valid header, truncated ROM
-    if (!pread_full(fd, hdr, 0x4000, 0)) return 22;
+    if (st.st_size < 0x4000) { out.truncated = true; return 22; }
+    if (!pread_full(fd, hdr, 0x4000, 0)) { out.truncated = true; return 22; }
 
     if (out.arm9_rom_offset >= 0x4000) {
         uint8_t words[8];
@@ -355,6 +355,9 @@ std::string nds_format_info(const NdsInfo &info) {
              (unsigned long long)info.file_size);
     out += sizebuf;
     out += info.trim_available ? "\ntrim_available=1" : "\ntrim_available=0";
+    /* Only truncated ROMs carry the key, so a complete ROM's info
+     * text is unchanged. */
+    if (info.truncated) out += "\ntruncated=1";
     return out;
 }
 

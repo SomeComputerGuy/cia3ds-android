@@ -48,7 +48,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): NdsInfoResult?
+    private external fun nativeNdsInfo(inFd: Int, tmpDir: String): NdsInfoResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
@@ -58,7 +58,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
         inFd: Int,
         outFd: Int,
         tmpDir: String,
-        seedDbPath: String,
         originalName: String,
         ops: Int,
         progress: NativeProgressCallback?,
@@ -150,12 +149,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     // Tri-state sniff: the native call settles NDS vs not-NDS, and
     // anything that stopped the sniff from settling (unreadable
-    // input, seed-db setup, a failed DSiWare extraction inside the
+    // input, a failed DSiWare extraction inside the
     // native call) is Failed -- never folded into NotNds, which
     // callers cache and dispatch on. Cancellation propagates.
     suspend fun ndsInfo(input: Uri): NdsSniffResult = withContext(Dispatchers.IO) {
         try {
-            ensureSeedDb()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext NdsSniffResult.Failed("cannot open input")
@@ -166,7 +164,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 // not-NDS verdict; the failed flag is a sniff that
                 // could not settle either way.
                 val result = nativeNdsInfo(
-                    pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath,
+                    pfd.fd, tmpDir.absolutePath,
                 ) ?: return@use NdsSniffResult.NotNds
                 if (result.failed) {
                     return@use NdsSniffResult.Failed("native NDS sniff failed")
@@ -205,13 +203,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         progressEmit = progressEmit,
         logEmit = logEmit,
         nativeCall = { inFd, outFd, pcb, lcb ->
-            ensureSeedDb()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
             nativeProcessNds(
                 inFd,
                 outFd,
                 tmpDir,
-                seedDbFile().absolutePath,
                 originalName,
                 ops,
                 pcb,
@@ -535,10 +531,10 @@ enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     ThreeDs("3ds", true),
 }
 
-enum class NdsFamily(val display: String, val token: String) {
-    Nds("NDS", "nds"),
-    DsiEnhanced("DSi-enhanced", "dsi-enhanced"),
-    DsiOnly("DSi-only", "dsi-only");
+enum class NdsFamily(val display: String) {
+    Nds("NDS"),
+    DsiEnhanced("DSi-enhanced"),
+    DsiOnly("DSi-only");
 
     val isDsi: Boolean get() = this != Nds
 
@@ -552,11 +548,11 @@ enum class NdsFamily(val display: String, val token: String) {
     }
 }
 
-enum class NdsAreaState(val token: String) {
-    Encrypted("encrypted"),
-    Decrypted("decrypted"),
-    None("none"),
-    Unknown("unknown");
+enum class NdsAreaState {
+    Encrypted,
+    Decrypted,
+    None,
+    Unknown;
 
     companion object {
         fun fromNative(s: String): NdsAreaState = when (s) {
@@ -602,8 +598,6 @@ data class NdsInfo(
     val bannerTitle: String = "",
     val secure: NdsAreaState = NdsAreaState.Unknown,
     val modcrypt: NdsAreaState = NdsAreaState.Unknown,
-    val usedSize: Long = 0,
-    val fileSize: Long = 0,
     val trimAvailable: Boolean = false,
     // True when the ROM came out of a DSiWare CIA container
     // (native "container=twl-cia"): the native job then holds the
@@ -635,12 +629,11 @@ data class NdsInfo(
                 kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
             }
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
-            val fileSize = kv["file_size"]?.toLongOrNull() ?: 0L
-            // A ROM shorter than the 0x4000 header: native fills the
-            // header fields but leaves secure/modcrypt at their
-            // provisional "none". Those are not findings, so report
+            // Native flags a ROM shorter than the 0x4000 header
+            // truncated=1: its secure/modcrypt fields are the
+            // provisional "none" defaults, not findings, so report
             // them unknown instead of a real "no secure area".
-            val truncated = fileSize in 1 until 0x4000
+            val truncated = kv["truncated"] == "1"
             return NdsInfo(
                 family = family,
                 title = kv["title"] ?: "",
@@ -651,8 +644,6 @@ data class NdsInfo(
                     else NdsAreaState.fromNative(kv["secure"] ?: ""),
                 modcrypt = if (truncated) NdsAreaState.Unknown
                     else NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
-                usedSize = kv["used_size"]?.toLongOrNull() ?: 0L,
-                fileSize = fileSize,
                 trimAvailable = kv["trim_available"] == "1",
                 isTwlCia = kv["container"] == "twl-cia",
             )
@@ -689,12 +680,19 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
     }
 
     // True when processing this (already decrypted) ROM into this
-    // format would only reproduce the input: no decrypt or trim op
-    // applies and the output extension is the input's own. A trimmed
-    // output, or an extension change (.nds -> .dsi), is a conversion
-    // the user asked for and still runs. A DSiWare CIA input never
-    // qualifies: its extension is the container's, not the ROM's.
-    fun isNoOp(info: NdsInfo, inputExtension: String): Boolean =
-        info.alreadyDecrypted && !trimmed && opsFor(info) == 0 &&
-            extension == inputExtension.lowercase()
+    // format would only reproduce the input: no decrypt op applies,
+    // the requested trim (if any) cannot actually trim this ROM, and
+    // the output extension is the input's own. A trimmed output whose
+    // trim is available, or an extension change (.nds -> .dsi), is a
+    // conversion the user asked for and still runs. A DSiWare CIA
+    // input never qualifies: its extension is the container's, not
+    // the ROM's.
+    fun isNoOp(info: NdsInfo, inputExtension: String): Boolean {
+        if (!info.alreadyDecrypted || extension != inputExtension.lowercase()) {
+            return false
+        }
+        val decryptOps = opsFor(info) and
+            (Cia3ds.NDS_OP_SECURE_DECRYPT or Cia3ds.NDS_OP_MODCRYPT_DECRYPT)
+        return decryptOps == 0 && (!trimmed || !info.trimAvailable)
+    }
 }
