@@ -16,7 +16,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <vector>
 
 #include "crc.h"
@@ -154,8 +153,7 @@ bool banner_icon_decode(const uint8_t *banner, size_t banner_len,
 /* Reads the banner block (header offset 0x68) once -- bounded by the
  * file size, so a banner cut short by EOF decodes what is whole --
  * and fills out's banner_title and banner_icon from that one read.
- * A failed read leaves both at their defaults (empty/no icon), as
- * the separate title/icon reads did before. */
+ * A failed read leaves both at their defaults (empty/no icon). */
 void sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
                   NdsInfo &out) {
     if (banner_off == 0 || banner_off >= file_size) return;
@@ -170,13 +168,6 @@ void sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
 struct ModcryptProgress {
     const std::function<void(int)> *progress;
     const std::function<bool()> *cancelled;
-};
-
-/* Closes the one staged fd on scope exit, so every return path in
- * nds_process_staged releases it. */
-struct FdGuard {
-    int fd = -1;
-    ~FdGuard() { if (fd >= 0) close(fd); }
 };
 
 int modcrypt_progress(void *ctx, int percent) {
@@ -212,11 +203,11 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
     return unitcode == 0 || unitcode == 2 || unitcode == 3;
 }
 
-/* want_modcrypt gates the modcrypt detect pass below: a caller that
- * will not read out.modcrypt (a process entry without the modcrypt op)
- * skips the AES+SHA1 pass over the ARM9i/ARM7i binaries, and
- * out.modcrypt stays at its NONE default. */
-int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
+/* wants gates the two optional passes below: a caller that will
+ * not read a field (a process entry: no banner consumer, and no
+ * modcrypt consumer without the modcrypt op) skips its read and the
+ * field stays at its default (empty banner, UNCHECKED modcrypt). */
+int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
@@ -236,8 +227,8 @@ int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
 
     /* Fill everything that lives in the first 0x160 bytes before the
      * truncation check, so a truncated ROM with a valid header still
-     * reports what was found; the secure/modcrypt states below stay at
-     * their default NONE for such files. */
+     * reports what was found; secure stays at its NONE default and
+     * modcrypt at UNCHECKED for such files. */
     /* Header CRC (0x15E, over 0x000..0x15D): recorded for process,
      * which warns and recomputes it in the output. Unlike the logo
      * CRC it is not a rejection sanity check: ndstool reports a bad
@@ -256,10 +247,12 @@ int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
     out.arm9_rom_offset = rd_u32_le(hdr + 0x20);
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
-    /* The banner (title + icon) is read here, before the truncation
-     * check below, so a truncated ROM still reports what was found;
-     * one bounded read decodes both. */
-    sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out);
+    /* When wanted, the banner (title + icon) is read here, before
+     * the truncation check below, so a truncated ROM still reports
+     * what was found; one bounded read decodes both. */
+    if (wants & NDS_SNIFF_WANT_BANNER) {
+        sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out);
+    }
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
     if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) return 22;
@@ -280,13 +273,16 @@ int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
     }
 
     struct NdsModcryptArea areas[2] = {};
-    if (want_modcrypt && (unitcode & 2) != 0) {
-        /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
-         * binaries say which state the areas are in; digests matching
-         * neither form (homebrew) report unknown. A failed read or
-         * HMAC is an IO error (22), not an unknown verdict: the state
-         * could not be checked at all. */
-        if (nds_modcrypt_areas(hdr, areas) > 0) {
+    if (wants & NDS_SNIFF_WANT_MODCRYPT) {
+        if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
+            /* Checked: a non-DSi ROM, or a DSi one with no areas. */
+            out.modcrypt = NDS_MODCRYPT_STATE_NONE;
+        } else {
+            /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
+             * binaries say which state the areas are in; digests matching
+             * neither form (homebrew) report unknown. A failed read or
+             * HMAC is an IO error (22), not an unknown verdict: the state
+             * could not be checked at all. */
             enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
             if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
                                           &state) != 0) {
@@ -340,8 +336,19 @@ const char *nds_modcrypt_state_name(enum NdsModcryptState state) {
         case NDS_MODCRYPT_STATE_DECRYPTED: return "decrypted";
         case NDS_MODCRYPT_STATE_UNKNOWN: return "unknown";
         case NDS_MODCRYPT_STATE_NONE: return "none";
+        case NDS_MODCRYPT_STATE_UNCHECKED: return "not-checked";
     }
     return "unknown";
+}
+
+int nds_check_complete(const NdsInfo &info,
+                       const std::function<void(const std::string &)> &log) {
+    if (info.trim_size <= info.file_size) return 0;
+    if (log) {
+        log("ERR: file is shorter than the used size in its header "
+            "(truncated dump?)");
+    }
+    return 23;
 }
 
 std::string nds_format_info(const NdsInfo &info) {
@@ -400,14 +407,22 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     FdGuard staged_fd;
     staged_fd.fd = open(path, O_RDWR);
     if (staged_fd.fd < 0) {
-        emit("ERR: cannot read the file (short file?)");
+        int e = errno;
+        emit("ERR: cannot open the staged file: " +
+             std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
         return 22;
     }
     int fd = staged_fd.fd;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
-        emit("ERR: cannot read the file (short file?)");
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        emit("ERR: cannot stat the staged file: " +
+             std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
+        return 22;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+        emit("ERR: staged file is not a regular file");
         return 22;
     }
     uint64_t file_size = (uint64_t)st.st_size;
@@ -423,7 +438,9 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     uint8_t hdr[0x4000];
     struct NdsModcryptArea modcrypt_areas[2] = {};
     if (!pread_full(fd, hdr, sizeof(hdr), 0)) {
-        emit("ERR: cannot read the file (short file?)");
+        int e = errno;
+        emit("ERR: cannot read the staged file header: " +
+             std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
         return 22;
     }
 
@@ -432,11 +449,7 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
      * plain copy (ops 0), which must not succeed silently on a file
      * its own header says is incomplete. Checked against the staged
      * file's own size (== info.file_size, verified above). */
-    if (info.trim_size > file_size) {
-        emit("ERR: file is shorter than the used size in its header "
-             "(truncated dump?)");
-        return 23;
-    }
+    if (int rc = nds_check_complete(info, log); rc != 0) return rc;
 
     /* Validate the rest before mutating anything. */
     if ((ops & NDS_OP_SECURE_DECRYPT) && info.secure == NDS_SECURE_NONE) {
@@ -446,6 +459,15 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     if ((ops & NDS_OP_SECURE_DECRYPT) && file_size < 0x8000) {
         emit("ERR: file is truncated inside the secure area");
         return 23;
+    }
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
+        info.modcrypt == NDS_MODCRYPT_STATE_UNCHECKED) {
+        /* The sniff never checked the state (the caller skipped the
+         * detect pass): answering with the "no modcrypt areas" NONE
+         * verdict would misreport a caller error as a ROM property.
+         * 21, like the invalid-ops refusal above. */
+        emit("ERR: modcrypt state was not checked for this input");
+        return 21;
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
         info.modcrypt == NDS_MODCRYPT_STATE_NONE) {

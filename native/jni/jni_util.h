@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "io_util.h"
 #include "log.h"
 
 /* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
@@ -241,12 +242,6 @@ inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work
     struct stat st;
     return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
-
-/* Closes an fd the caller opened itself on scope exit. */
-struct FdGuard {
-    int fd = -1;
-    ~FdGuard() { if (fd >= 0) ::close(fd); }
-};
 
 /* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
  * staged copy, when inFd is a seekable regular file whose fd path

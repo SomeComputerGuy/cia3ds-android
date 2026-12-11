@@ -129,10 +129,12 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
     return 22;
 }
 
-/* want_modcrypt is true for the info previews (they report the
- * modcrypt state) and the modcrypt ops bit for the process entries
- * (they hand their info to the core, which reuses that detect). */
-SniffedInput sniff_input_fd(int fd, bool want_modcrypt) {
+/* wants is the sniff mask (nds_core.h): both bits for the info
+ * previews (they report the modcrypt state and the banner), and
+ * the modcrypt bit alone for the process entries when the job
+ * asked for that op (they hand their info to the core, which
+ * reuses that detect; nobody there reads the banner). */
+SniffedInput sniff_input_fd(int fd, int wants) {
     SniffedInput in;
     /* The layout probe settles TWL (and fills content0's hash for a
      * TWL CIA) without sniff_cia's record/NCCH walk: this side never
@@ -140,7 +142,7 @@ SniffedInput sniff_input_fd(int fd, bool want_modcrypt) {
      * the callers that do. */
     bool is_twl = sniff_cia_twl_fd(fd, in.meta) && in.meta.valid &&
                   in.meta.is_twl_cia;
-    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, want_modcrypt);
+    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants);
     in.kind = classify_sniff(is_twl, sniff_rc, in.info);
     return in;
 }
@@ -150,9 +152,9 @@ SniffedInput sniff_input_fd(int fd, bool want_modcrypt) {
  * it (classify_sniff with is_twl false) and it can never classify as
  * Twl. Both the info tail and the process re-sniff go through here
  * on the one fd they hold open. */
-SniffedInput sniff_extracted_srl_fd(int fd, bool want_modcrypt) {
+SniffedInput sniff_extracted_srl_fd(int fd, int wants) {
     SniffedInput in;
-    int sniff_rc = nds_sniff_fd(fd, in.info, want_modcrypt);
+    int sniff_rc = nds_sniff_fd(fd, in.info, wants);
     in.kind = classify_sniff(false, sniff_rc, in.info);
     return in;
 }
@@ -342,7 +344,8 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
     FdGuard srl_fd;
     srl_fd.fd = open(srl_path.c_str(), O_RDONLY);
     if (srl_fd.fd < 0) return make_failed_nds_info_result(env);
-    SniffedInput in = sniff_extracted_srl_fd(srl_fd.fd, true);
+    SniffedInput in = sniff_extracted_srl_fd(
+        srl_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
     if (info_outcome_for_kind(in.kind, true) != InfoOutcome::Report) {
         return make_failed_nds_info_result(env);
     }
@@ -375,7 +378,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         return g_cancel.load(std::memory_order_relaxed);
     };
     if (fd_is_regular((int)inFd)) {
-        SniffedInput in = sniff_input_fd((int)inFd, true);
+        SniffedInput in = sniff_input_fd(
+            (int)inFd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
         if (in.kind == InputKind::Twl) {
             std::lock_guard<std::mutex> lock(g_process_mutex);
             std::string tmp_dir;
@@ -437,7 +441,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         FdGuard staged_fd;
         staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
-        SniffedInput in = sniff_input_fd(staged_fd.fd, true);
+        SniffedInput in = sniff_input_fd(
+            staged_fd.fd, NDS_SNIFF_WANT_MODCRYPT | NDS_SNIFF_WANT_BANNER);
         if (in.kind == InputKind::Twl) {
             std::string srl_path;
             int rc = extract_twl_srl(staged_fd.fd, staged_path,
@@ -536,12 +541,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     };
     /* The process sniffs run the modcrypt detect only when this job
      * asked for the op: the core reuses the info handed to it below,
-     * so a job without the op pays no AES+SHA1 pass (and the log line
-     * further down reports not-checked for it instead of the NONE
-     * default a skipped detect leaves behind). */
+     * so a job without the op pays no AES+SHA1 pass and no banner
+     * read (the log line further down then reports the state's
+     * not-checked text for it). */
     bool want_modcrypt = ((int)ops & NDS_OP_MODCRYPT_DECRYPT) != 0;
+    int sniff_wants = want_modcrypt ? NDS_SNIFF_WANT_MODCRYPT : 0;
     if (regular) {
-        SniffedInput in = sniff_input_fd((int)inFd, want_modcrypt);
+        SniffedInput in = sniff_input_fd((int)inFd, sniff_wants);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -579,7 +585,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                  std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
             return 22;
         }
-        SniffedInput in = sniff_input_fd(staged_fd.fd, want_modcrypt);
+        SniffedInput in = sniff_input_fd(staged_fd.fd, sniff_wants);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -621,7 +627,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         srl_fd.fd = open(staged.c_str(), O_RDONLY);
         SniffedInput in;
         if (srl_fd.fd >= 0) {
-            in = sniff_extracted_srl_fd(srl_fd.fd, want_modcrypt);
+            in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants);
         }
         info = in.info;
         if (int rc = reject_input_kind(sink, in.kind, true); rc != 0) {
@@ -661,18 +667,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                "used=%llu file=%llu",
                info.family.c_str(), info.title.c_str(), info.gamecode.c_str(),
                nds_secure_state_name(info.secure),
-               want_modcrypt ? nds_modcrypt_state_name(info.modcrypt)
-                             : "not-checked",
+               nds_modcrypt_state_name(info.modcrypt),
                (unsigned long long)info.used_size,
                (unsigned long long)info.file_size);
 
     if (direct_copy) {
         /* The core's ops-agnostic truncated-dump check, from the
-         * sniff info in hand (same message and rc as the core). */
-        if (info.trim_size > info.file_size) {
-            sink.emit("ERR: file is shorter than the used size in its "
-                      "header (truncated dump?)");
-            return 23;
+         * sniff info in hand. */
+        auto complete_log = [&](const std::string &line) { sink.emit(line); };
+        if (int rc = nds_check_complete(info, complete_log); rc != 0) {
+            return rc;
         }
         if (cancelled()) {
             sink.emit("Cancelled by user.");

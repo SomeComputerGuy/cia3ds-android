@@ -55,13 +55,16 @@ enum NdsModcryptState {
     NDS_MODCRYPT_STATE_DECRYPTED,    /* stored bytes match the digests */
     NDS_MODCRYPT_STATE_ENCRYPTED,    /* only modcrypt-decrypted bytes match */
     NDS_MODCRYPT_STATE_UNKNOWN,      /* neither form matches */
+    /* The state was not checked at all (the sniff skipped the detect
+     * pass, or a truncated/IO-error stop came first): no finding,
+     * unlike NONE, which is a checked "no areas". */
+    NDS_MODCRYPT_STATE_UNCHECKED,
 };
 
 /* Detects the modcrypt state of the ROM behind fd (read only; the fd
  * position is left alone). header must point to at least 0x4000 bytes
  * and areas[] is the pair nds_modcrypt_areas derived from it (both
- * sizes zero reports NONE, as the disabled case did when this
- * function read the descriptors itself). The ARM9i digest is checked
+ * sizes zero reports NONE). The ARM9i digest is checked
  * over the ARM9i binary (header 0x1C0 / 0x1CC) and the ARM7i digest
  * over the ARM7i binary (0x1D0 / 0x1DC); the decrypted form XORs
  * every byte with the keystream of each modcrypt area overlapping
