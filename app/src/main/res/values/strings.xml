@@ -78,7 +78,7 @@
     <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
-    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0. cia3ds-android\'s own code remains under the MIT License. Both full texts are shown below.</string>
+    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. Both full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>
@@ -92,7 +92,7 @@
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
-    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
+    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_zip_extract_failed">zip extract failed</string>

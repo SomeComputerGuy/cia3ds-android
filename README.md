@@ -128,9 +128,8 @@ even for large archives.
 
 ### Picking from Downloads
 
-Android 11+ blocks granting tree access to the root of `Downloads`. Pick a
-`.zip` file (file picker, not folder) to bypass this, or pick a subfolder
-of Downloads instead of `Downloads` itself.
+Android 11+ will not let an app write to the root of Downloads, so when a
+batch asks for an output folder, pick (or create) a subfolder of Downloads.
 
 ### Android TV / handhelds
 
@@ -155,7 +154,8 @@ Requests for games, ROMs, or download links will be closed without a reply.
 ## License
 
 The combined app is distributed under GPL-3.0, see [COPYING](COPYING): the
-vendored ndstool code is GPL-3.0. cia3ds-android's own existing code remains
+vendored ndstool code is GPL-3.0 and the vendored libblz code is
+GPL-3.0-or-later. cia3ds-android's own existing code remains
 under the MIT License, see [LICENSE](LICENSE). Third-party attributions in
 [NOTICE](NOTICE).
 

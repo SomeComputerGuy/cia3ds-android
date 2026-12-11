@@ -32,7 +32,18 @@ jobs:
           if test -n "$prev"; then
             prevcode=$(git show "$prev:app/build.gradle.kts" | sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p')
             test -n "$prevcode" || { echo "could not read versionCode from $prev"; exit 1; }
-            test "$code" -gt "$prevcode" || { echo "versionCode $code does not increase over $prev ($prevcode)"; exit 1; }
+            if test "$code" -gt "$prevcode"; then
+              :
+            elif test "$code" -eq "$prevcode" && test "$GITHUB_REF_NAME" = "v$name"; then
+              # Promoting a tested rc of this same base version to the final
+              # tag at the same versionCode: rc-to-rc still needs a bump.
+              case "$prev" in
+                "v$name"-?*) ;;
+                *) echo "versionCode $code does not increase over $prev ($prevcode)"; exit 1 ;;
+              esac
+            else
+              echo "versionCode $code does not increase over $prev ($prevcode)"; exit 1
+            fi
           fi
 
       - name: Set up JDK 17
@@ -52,6 +63,12 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Lint debug (full checks)
+        run: ./gradlew :app:lintDebug --no-daemon
 
       - name: Lint release (vital checks)
         run: ./gradlew :app:lintVitalRelease --no-daemon
@@ -103,7 +120,9 @@ jobs:
           CIA3DS_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           CIA3DS_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           CIA3DS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: |
+          suffix=$(printf '%s' "$GITHUB_REF_NAME" | sed -n 's/^v[^-]*-\(.*\)$/-\1/p')
+          ./gradlew :app:assembleRelease --no-daemon -PversionNameSuffix="$suffix"
 
       - name: Name the APK after the tag
         run: |

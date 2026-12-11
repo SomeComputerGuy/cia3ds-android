@@ -88,6 +88,10 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            // CI passes -PversionNameSuffix=-rc1 for a suffix tag (e.g.
+            // v1.0.19-rc1), so the rc APK reads 1.0.19-rc1 while the same
+            // commit tagged v1.0.19 builds as plain 1.0.19.
+            versionNameSuffix = (project.findProperty("versionNameSuffix") as String?) ?: ""
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
