@@ -30,9 +30,9 @@ are emulator/editing images, not for signature-checking hardware paths.
 
 | Start | 3DS game |
 | :---: | :---: |
-| ![Decrypt screen, nothing picked](docs/screenshots/idle.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds.png) |
+| ![Decrypt screen, nothing picked](docs/screenshots/idle-v1.0.17.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds-v1.0.17.png) |
 | **DS/DSi game** | **Done** |
-| ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds.png) | ![DSi-enhanced cart decrypted, share button ready](docs/screenshots/done.png) |
+| ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds-v1.0.17.png) | ![DSi-enhanced cart decrypted, share button ready](docs/screenshots/done-v1.0.17.png) |
 
 ## Status
 
