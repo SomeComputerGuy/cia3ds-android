@@ -165,21 +165,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         std::string tmp_dir;
         if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
             !jstring_to_string(env, jTmpDir, tmp_dir)) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         std::string work = tmp_dir + "/nds-info-work";
         rmtree(work);
         WorkGuard work_guard{work};
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         CopyOutcome stage_out;
         if (!copy_fd_to_path((int)inFd, work + "/input.bin", stage_out)) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         FdGuard staged_fd;
         staged_fd.fd = open((work + "/input.bin").c_str(), O_RDONLY);
-        if (staged_fd.fd < 0) return nullptr;
+        if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
         SniffedMetadata staged_meta;
         bool staged_twl = sniff_metadata_from_fd(staged_fd.fd, staged_meta)
                        && staged_meta.valid && staged_meta.is_twl_cia;
@@ -190,25 +190,28 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                                      std::function<void(const std::string &)>(),
                                      std::function<void(int)>(),
                                      std::function<bool()>(), srl_path);
-            if (rc != 0) return nullptr;
+            if (rc != 0) return make_failed_nds_info_result(env);
             NdsInfo info;
             int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
             if (sniff_rc == 20 || info.family.empty()) {
-                return nullptr;
+                return make_failed_nds_info_result(env);
             }
             uint32_t pixels[32 * 32];
             bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
             std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-            return make_nds_info_result(env, text, pixels, has_icon);
+            return make_nds_info_result(env, text, pixels, has_icon, false);
         }
         NdsInfo info;
         int sniff_rc = nds_sniff_fd(staged_fd.fd, info);
-        if (sniff_rc == 20 || info.family.empty()) {
+        if (sniff_rc == 20) {
             return nullptr;
+        }
+        if (info.family.empty()) {
+            return make_failed_nds_info_result(env);
         }
         uint32_t pixels[32 * 32];
         bool has_icon = nds_banner_icon_fd(staged_fd.fd, pixels);
-        return make_nds_info_result(env, nds_format_info(info), pixels, has_icon);
+        return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
     }
     SniffedMetadata meta;
     if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
