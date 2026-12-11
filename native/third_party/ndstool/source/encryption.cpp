@@ -3,7 +3,9 @@
 #include <string.h>
 #include "ndstool.h"
 
-const unsigned char encr_data[] =
+// cia3ds patch: TU-local like the helpers below -- only
+// DecryptSecureArea is exported from this file.
+static const unsigned char encr_data[] =
 {
 	0x99,0xD5,0x20,0x5F,0x57,0x44,0xF5,0xB9,0x6E,0x19,0xA4,0xD9,0x9E,0x6A,0x5A,0x94,
 	0xD8,0xAE,0xF1,0xEB,0x41,0x75,0xE2,0x3A,0x93,0x82,0xD0,0x32,0x33,0xEE,0x31,0xD5,
@@ -268,7 +270,7 @@ const unsigned char encr_data[] =
 	0x96,0xE7,0xC4,0x18,0x5F,0xAD,0xF5,0x19,
 };
 
-u32 lookup(u32 *magic, u32 v)
+static u32 lookup(u32 *magic, u32 v)
 {
 	u32 a = (v >> 24) & 0xFF;
 	u32 b = (v >> 16) & 0xFF;
@@ -283,7 +285,7 @@ u32 lookup(u32 *magic, u32 v)
 	return d + (c ^ (b + a));
 }
 
-void encrypt(u32 *magic, u32 *arg1, u32 *arg2)
+static void encrypt(u32 *magic, u32 *arg1, u32 *arg2)
 {
 	u32 a,b,c;
 	a = *arg1;
@@ -298,7 +300,7 @@ void encrypt(u32 *magic, u32 *arg1, u32 *arg2)
 	*arg1 = b ^ magic[17];
 }
 
-void decrypt(u32 *magic, u32 *arg1, u32 *arg2)
+static void decrypt(u32 *magic, u32 *arg1, u32 *arg2)
 {
 	u32 a,b,c;
 	a = *arg1;
@@ -313,7 +315,7 @@ void decrypt(u32 *magic, u32 *arg1, u32 *arg2)
 	*arg2 = a ^ magic[1];
 }
 
-void update_hashtable(u32* magic, u8 arg1[8])
+static void update_hashtable(u32* magic, u8 arg1[8])
 {
 	for (int j=0;j<18;j++)
 	{
@@ -342,7 +344,7 @@ void update_hashtable(u32* magic, u8 arg1[8])
 	}
 }
 
-void init2(u32 *magic, u32 a[3])
+static void init2(u32 *magic, u32 a[3])
 {
 	encrypt(magic, a+2, a+1);
 	encrypt(magic, a+1, a+0);
@@ -352,7 +354,7 @@ void init2(u32 *magic, u32 a[3])
 // cia3ds patch: init1 takes the caller's hash table and state words
 // (locals of decrypt_arm9) instead of the upstream file-scope statics,
 // so concurrent decrypts share no mutable state.
-void init1(u32 *magic, u32 a[3], u32 cardheader_gamecode)
+static void init1(u32 *magic, u32 a[3], u32 cardheader_gamecode)
 {
 	memcpy(magic, &encr_data, 4*(1024 + 18));
 	a[0] = *(u32 *)&cardheader_gamecode;
@@ -370,9 +372,10 @@ void init1(u32 *magic, u32 a[3], u32 cardheader_gamecode)
  * decrypt_arm9
  * (cia3ds patch: returns 1 instead of exit()ing when the "encryObj" check
  * fails; the Blowfish hash table and state words are per-call locals,
- * not upstream's file-scope statics)
+ * not upstream's file-scope statics; TU-local like its helpers, so only
+ * DecryptSecureArea is exported)
  */
-int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
+static int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
 {
 	u32 *p = (u32*)data;
 	// cia3ds patch: locals replacing the upstream static card_hash/arg2

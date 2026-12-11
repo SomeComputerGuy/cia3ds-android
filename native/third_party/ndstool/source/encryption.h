@@ -5,8 +5,9 @@
 
 /* cia3ds patch: return 0 on success, 1 on verification failure, -1 on IO error,
  * instead of exit()ing; see README.md in this directory. The filename is
- * const: DecryptSecureArea opens it "r+b" but never modifies the string. */
+ * const: DecryptSecureArea opens it "r+b" but never modifies the string.
+ * decrypt_arm9 stays TU-local in encryption.cpp, like the Blowfish
+ * helpers it drives, so it is not declared here. */
 extern int DecryptSecureArea(const char *ndsfilename);
-extern int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data);
 
 #endif	// __ENCRYPTION_H

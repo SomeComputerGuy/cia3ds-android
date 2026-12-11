@@ -40,11 +40,15 @@ with a `cia3ds patch` comment:
   tables, test patterns and CRC recomputation it wrote) and the
   `u64` `encrypt`/`decrypt` overloads (whose only caller was that
   direction) are removed, leaving `DecryptSecureArea`, the decrypt
-  branch of upstream's function. `DecryptSecureArea` and
-  `decrypt_arm9` return an `int`
+  branch of upstream's function. `DecryptSecureArea` returns an `int`
   (0 = ok / already decrypted, 1 = verification failed, -1 = IO error
   or no secure area) instead of calling `exit(1)`; its filename
-  parameter is `const char *`.
+  parameter is `const char *`. The remaining helpers (`encr_data`,
+  `lookup`, `encrypt`, `decrypt`, `update_hashtable`, `init1`,
+  `init2`, `decrypt_arm9`) are `static` and `decrypt_arm9` is no
+  longer declared in `encryption.h`: `DecryptSecureArea` is the one
+  entry point this vendoring exports, so the generic names cannot
+  collide with future vendored components at static-link time.
   `DecryptSecureArea` checks the result of every
   `fread`/`fseek`/`fputc`/`fwrite` on the staged file, plus
   `fflush`/`ferror` before reporting success, so a failed write
@@ -52,7 +56,10 @@ with a `cia3ds patch` comment:
 - The `printf`/`fprintf` status messages are removed; the caller logs
   through its own callback instead.
 - `little.h` includes `<endian.h>` when `BYTE_ORDER` is not defined yet
-  (Android bionic's `<sys/param.h>` does not define it).
+  (Android bionic's `<sys/param.h>` does not define it); the
+  commented-out template block and the unused `unsigned_long`/
+  `signed_long` wrappers are dropped (`header.h` uses only
+  `unsigned_int`/`unsigned_short`).
 - `crc.h`: upstream's generic `CalcCcitt`/`CalcCrc`/`FCalcCrc`/
   `RevCrc`/`FixCrc`/`FFixCrc` templates are dropped with their
   CCITT-16/CRC-32 instantiations; `CalcCrc16` is the one CRC-16 of
