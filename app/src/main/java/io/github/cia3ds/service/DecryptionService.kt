@@ -29,9 +29,8 @@ import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.inputExtensionOf
+import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
-import io.github.cia3ds.util.spaceHeadroomMultiplier
-import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -225,6 +224,26 @@ class DecryptionService : Service() {
                         )
                     }
 
+                    // The one charge for this item, at every phase
+                    // (pre-extract, pre-sniff, post-sniff): the
+                    // verdict that phase is judging -- the
+                    // prep-settled one before the sniff, the sniffed
+                    // one after it -- through spaceFlagsForVerdict.
+                    // fromZip only at the pre-extract charge: once
+                    // the temp exists its bytes are already out of
+                    // the free total.
+                    fun spaceCharge(verdict: NdsVerdict, fromZip: Boolean): Pair<Long, Long> {
+                        val (isNds, isTwlCia) = spaceFlagsForVerdict(verdict, item.isCia)
+                        return spaceChargeBytes(
+                            item.inputSizeBytes,
+                            isNds = isNds,
+                            isTwlCia = isTwlCia,
+                            fromZip = fromZip,
+                            threeDsRomName = item.isThreeDsRom,
+                            useNcsdRebuild = format.useNcsdRebuild,
+                        )
+                    }
+
                     var tempFile: java.io.File? = null
                     val r = try {
                         val inputUri: Uri = when (val src = item.source) {
@@ -241,16 +260,14 @@ class DecryptionService : Service() {
                                 // gigabytes into cache until ENOSPC
                                 // and report only a generic extract
                                 // failure.
-                                val preExtractLow = checkFreeSpace(this@DecryptionService, spaceNeededBytes(
-                                    item.inputSizeBytes,
-                                    spaceHeadroomMultiplier(
-                                        isNds = item.verdict != NdsVerdict.NotNds,
-                                        isTwlCia = item.isCia,
-                                        fromZip = true,
-                                        threeDsRomName = item.isThreeDsRom,
-                                        useNcsdRebuild = format.useNcsdRebuild,
-                                    ),
-                                ), item.output) as? SpaceCheckResult.Low
+                                val (preExtractCacheBytes, preExtractDestBytes) =
+                                    spaceCharge(item.verdict, fromZip = true)
+                                val preExtractLow = checkFreeSpace(
+                                    this@DecryptionService,
+                                    preExtractCacheBytes,
+                                    preExtractDestBytes,
+                                    item.output,
+                                ) as? SpaceCheckResult.Low
                                 if (preExtractLow != null) {
                                     results += BatchResult(
                                         item.displayName,
@@ -301,17 +318,14 @@ class DecryptionService : Service() {
                         // case). The exact check on the sniffed info
                         // below still gates the engine itself.
                         val preSniffLow = if (item.verdict != NdsVerdict.NotNds) {
-                            val (preSniffIsNds, preSniffIsTwlCia) = spaceFlagsForVerdict(
-                                item.verdict,
-                                item.isCia,
-                            )
-                            checkFreeSpace(this@DecryptionService, spaceNeededBytes(
-                                item.inputSizeBytes,
-                                spaceHeadroomMultiplier(
-                                    isNds = preSniffIsNds,
-                                    isTwlCia = preSniffIsTwlCia,
-                                ),
-                            ), item.output) as? SpaceCheckResult.Low
+                            val (preSniffCacheBytes, preSniffDestBytes) =
+                                spaceCharge(item.verdict, fromZip = false)
+                            checkFreeSpace(
+                                this@DecryptionService,
+                                preSniffCacheBytes,
+                                preSniffDestBytes,
+                                item.output,
+                            ) as? SpaceCheckResult.Low
                         } else {
                             null
                         }
@@ -420,9 +434,9 @@ class DecryptionService : Service() {
                         } catch (t: Throwable) {
                             DecryptResult.Failure(t.message ?: "crash")
                         }
-                        val (sniffIsNds, sniffIsTwlCia) = spaceFlagsForVerdict(
+                        val (cacheBytes, destBytes) = spaceCharge(
                             if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
-                            item.isCia,
+                            fromZip = false,
                         )
                         if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
@@ -454,19 +468,8 @@ class DecryptionService : Service() {
                             DecryptResult.AlreadyDecrypted
                         } else when (val space = checkFreeSpace(
                             this@DecryptionService,
-                            // The zip temp (when any) already exists here,
-                            // so its bytes are out of the free total and
-                            // only the base peak remains: fromZip stays
-                            // false.
-                            spaceNeededBytes(
-                                item.inputSizeBytes,
-                                spaceHeadroomMultiplier(
-                                    isNds = sniffIsNds,
-                                    isTwlCia = sniffIsTwlCia,
-                                    threeDsRomName = item.isThreeDsRom,
-                                    useNcsdRebuild = format.useNcsdRebuild,
-                                ),
-                            ),
+                            cacheBytes,
+                            destBytes,
                             item.output,
                         )) {
                             is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)

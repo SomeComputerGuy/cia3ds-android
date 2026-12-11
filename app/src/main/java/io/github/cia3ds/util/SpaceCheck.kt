@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
+import android.system.Os
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.NdsVerdict
@@ -42,7 +43,10 @@ const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
 // on top of the base peak in every branch -- false once that temp
 // already exists (its bytes are already out of the free-space
 // total). threeDsRomName + useNcsdRebuild pick the NCSD rebuild
-// multiplier.
+// multiplier. spaceChargeBytes splits that total per volume (see
+// below); the split sums back to the multiplier, so a job whose
+// staging and destination share one volume is charged exactly the
+// multiplier as before.
 fun spaceHeadroomMultiplier(
     isNds: Boolean,
     isTwlCia: Boolean = false,
@@ -78,27 +82,90 @@ fun spaceFlagsForVerdict(verdict: NdsVerdict, isCiaName: Boolean): Pair<Boolean,
 fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
     (inputSizeBytes * headroomMultiplier).toLong()
 
-fun checkFreeSpace(
-    ctx: Context,
-    neededBytes: Long,
-    destinationUri: Uri?,
-): SpaceCheckResult {
-    if (neededBytes <= 0L) return SpaceCheckResult.Unknown
-
-    val cacheAvail = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
-        .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
-        .getOrNull()
-
-    val destAvail = destinationUri?.let { availableForUri(ctx, it) }
-
-    val limiting = listOfNotNull(cacheAvail, destAvail).minOrNull()
-        ?: return SpaceCheckResult.Unknown
-
-    return if (limiting < neededBytes) SpaceCheckResult.Low(limiting, neededBytes)
-    else SpaceCheckResult.Ok(limiting, neededBytes)
+// The one per-volume charge, beside the total it splits: returns
+// the (cacheBytes, destinationBytes) pair checkFreeSpace gates on.
+// The destination side is one input-sized output file -- a trimmed
+// NDS output is smaller, a rebuilt NCSD streamed to the destination
+// is the input's own size, a rebuilt CIA is about the input CIA
+// (native/jni/nds_jni.cpp:525, cia3ds_jni.cpp:1021,1122) -- and the
+// cache side takes the rest of the multiplier total: the staged
+// copies, extracted partitions and makerom output the multiplier
+// comment above counts, plus the zip temp when fromZip (a cache
+// copy, already inside that rest).
+fun spaceChargeBytes(
+    inputSizeBytes: Long,
+    isNds: Boolean,
+    isTwlCia: Boolean = false,
+    fromZip: Boolean = false,
+    threeDsRomName: Boolean = false,
+    useNcsdRebuild: Boolean = false,
+): Pair<Long, Long> {
+    val totalNeededBytes = spaceNeededBytes(
+        inputSizeBytes,
+        spaceHeadroomMultiplier(
+            isNds = isNds,
+            isTwlCia = isTwlCia,
+            fromZip = fromZip,
+            threeDsRomName = threeDsRomName,
+            useNcsdRebuild = useNcsdRebuild,
+        ),
+    )
+    val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes).coerceAtLeast(0L)
+    return (totalNeededBytes - destNeededBytes) to destNeededBytes
 }
 
-private fun availableForUri(ctx: Context, uri: Uri): Long? {
+// One volume's free bytes and filesystem id (statvfs f_fsid, null
+// when that call failed): paths on one filesystem share an fsid,
+// which is how checkFreeSpace tells a shared pool from two volumes.
+private data class SpaceVolume(val availableBytes: Long, val fsid: Long?)
+
+private fun fsidOf(path: String): Long? =
+    runCatching { Os.statvfs(path).f_fsid }.getOrNull()
+
+fun checkFreeSpace(
+    ctx: Context,
+    cacheNeededBytes: Long,
+    destNeededBytes: Long,
+    destinationUri: Uri?,
+): SpaceCheckResult {
+    val totalNeededBytes = cacheNeededBytes + destNeededBytes
+    if (totalNeededBytes <= 0L) return SpaceCheckResult.Unknown
+
+    val cacheVolume = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
+        .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
+        .getOrNull()?.let { SpaceVolume(it, fsidOf(ctx.cacheDir.path)) }
+
+    val destVolume = destinationUri?.let { volumeForUri(ctx, it) }
+
+    // The two sides on different volumes (both fsids known and
+    // unequal) are gated against their own pools: the staging peak
+    // against cache, the output against the destination. A Low
+    // reports the failing side's own available/needed. Anything
+    // else -- same volume, or an fsid that could not be read on
+    // either side -- charges the summed total against the smaller
+    // reported pool, as the single-pool gate always has.
+    if (cacheVolume != null && destVolume != null &&
+        cacheVolume.fsid != null && destVolume.fsid != null &&
+        cacheVolume.fsid != destVolume.fsid
+    ) {
+        if (cacheVolume.availableBytes < cacheNeededBytes) {
+            return SpaceCheckResult.Low(cacheVolume.availableBytes, cacheNeededBytes)
+        }
+        if (destVolume.availableBytes < destNeededBytes) {
+            return SpaceCheckResult.Low(destVolume.availableBytes, destNeededBytes)
+        }
+        val limiting = minOf(cacheVolume.availableBytes, destVolume.availableBytes)
+        return SpaceCheckResult.Ok(limiting, totalNeededBytes)
+    }
+
+    val limiting = listOfNotNull(cacheVolume?.availableBytes, destVolume?.availableBytes).minOrNull()
+        ?: return SpaceCheckResult.Unknown
+
+    return if (limiting < totalNeededBytes) SpaceCheckResult.Low(limiting, totalNeededBytes)
+    else SpaceCheckResult.Ok(limiting, totalNeededBytes)
+}
+
+private fun volumeForUri(ctx: Context, uri: Uri): SpaceVolume? {
     runCatching {
         val doc = if (DocumentsContractTreeId(uri)) {
             DocumentFile.fromTreeUri(ctx, uri)
@@ -113,28 +180,29 @@ private fun availableForUri(ctx: Context, uri: Uri): Long? {
             val f = java.io.File(candidate)
             if (f.exists()) {
                 val avail = StatFs(f.path).availableBytes
-                if (avail > 0) return avail
+                if (avail > 0) return SpaceVolume(avail, fsidOf(f.path))
             }
         }
-    }.onFailure { Log.w(TAG, "availableForUri tree path failed", it) }
+    }.onFailure { Log.w(TAG, "volumeForUri tree path failed", it) }
 
     runCatching {
         ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            return statFsFromFd(pfd)
+            return volumeFromFd(pfd)
         }
-    }.onFailure { Log.w(TAG, "availableForUri fd path failed", it) }
+    }.onFailure { Log.w(TAG, "volumeForUri fd path failed", it) }
 
     return null
+}
+
+private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
+    val path = "/proc/self/fd/${pfd.fd}"
+    val avail = runCatching { StatFs(path).availableBytes }.getOrNull() ?: return null
+    return SpaceVolume(avail, fsidOf(path))
 }
 
 private fun DocumentsContractTreeId(uri: Uri): Boolean {
     val segments = uri.pathSegments
     return segments.size >= 2 && segments[0] == "tree"
-}
-
-private fun statFsFromFd(pfd: ParcelFileDescriptor): Long? {
-    return runCatching { StatFs("/proc/self/fd/${pfd.fd}").availableBytes }
-        .getOrNull()
 }
 
 fun formatBytes(bytes: Long): String {
