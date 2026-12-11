@@ -5,10 +5,13 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -26,6 +29,9 @@ import androidx.compose.ui.unit.dp
 // What the bottom bar shows: how full it is and in which colour,
 // its one line of text, and what a tap does (null: not tappable).
 // isButton draws it as a filled start button instead of a track.
+// trailingHint is a short fixed tail (the running pill's "Tap to
+// stop"): it keeps its own width while the label gives way to
+// ellipsis, instead of the hint being cut off the label's end.
 class ProgressPillState(
     val fill: Float,
     val fillColor: Color,
@@ -33,6 +39,7 @@ class ProgressPillState(
     val onClick: (() -> Unit)? = null,
     val onClickLabel: String? = null,
     val isButton: Boolean = false,
+    val trailingHint: String? = null,
 )
 
 @Composable
@@ -80,16 +87,45 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
                     .background(state.fillColor.copy(alpha = 0.35f)),
             )
         }
-        Text(
-            text = state.label,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = textColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .padding(horizontal = 16.dp),
-        )
+        val hint = state.trailingHint
+        if (hint != null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = state.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = hint,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = textColor,
+                    maxLines = 1,
+                )
+            }
+        } else {
+            Text(
+                text = state.label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 16.dp),
+            )
+        }
     }
 }
