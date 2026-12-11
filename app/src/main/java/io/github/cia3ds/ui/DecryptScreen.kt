@@ -71,7 +71,6 @@ import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
 import io.github.cia3ds.jni.GamePreview
-import io.github.cia3ds.jni.NdsFamily
 import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
@@ -101,6 +100,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -498,7 +499,7 @@ class DecryptUiState {
         val prepareGeneration = inputGeneration
         preparingBatch = true
         status = ""
-        appScope.launch {
+        runningJob = appScope.launch {
             try {
                 val items = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return@withContext null
@@ -531,6 +532,9 @@ class DecryptUiState {
                 ctx.startForegroundService(intent)
                 boundService.startBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
+                if (inputGeneration == prepareGeneration) {
+                    status = ctx.getString(R.string.single_cancelled)
+                }
                 throw t
             } catch (t: Throwable) {
                 if (inputGeneration == prepareGeneration) {
@@ -544,6 +548,7 @@ class DecryptUiState {
             } finally {
                 if (inputGeneration == prepareGeneration) {
                     preparingBatch = false
+                    runningJob = null
                 }
             }
         }
@@ -816,13 +821,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                singleFileError?.let { msg ->
-                    Text(
-                        msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
             }
             if (inputMode != InputMode.SingleFile) {
                 Row(
@@ -876,6 +874,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     stringResource(R.string.batch_pick_zip_help),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            // Below both picker branches, so the error shows in
+            // Zip mode too (an unsupported incoming share must not
+            // vanish just because a zip is the current input).
+            singleFileError?.let { msg ->
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
                 )
             }
 
@@ -960,16 +969,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        FilterChip(
-                            selected = ndsFormat.extension == "nds",
-                            onClick = { ndsFormat = ndsFormat.withExtension("nds") },
-                            label = { Text(".nds") },
-                        )
-                        FilterChip(
-                            selected = ndsFormat.extension == "dsi",
-                            onClick = { ndsFormat = ndsFormat.withExtension("dsi") },
-                            label = { Text(".dsi") },
-                        )
+                        NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
+                            FilterChip(
+                                selected = ndsFormat.extension == f.extension,
+                                onClick = { ndsFormat = ndsFormat.withExtension(f.extension) },
+                                label = { Text(".${f.extension}") },
+                            )
+                        }
                         FilterChip(
                             selected = ndsFormat.trimmed,
                             onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
@@ -1087,6 +1093,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    OutlinedButton(
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { runningJob?.cancel() },
+                    ) { Text(stringResource(R.string.batch_cancel)) }
                 }
 
                 if (isRunning && !isBatch) {
@@ -1270,7 +1280,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         )
     }
 
-    LaunchedEffect(singleFileUri) {
+    // Keyed on the generation too: re-picking the file already
+    // current reinstalls the same Uri after resetForNewInput
+    // cleared the verdict, and a Uri-only key would never re-run.
+    LaunchedEffect(singleFileUri, state.inputGeneration) {
         val uri = singleFileUri
         if (uri == null || inputMode != InputMode.SingleFile) {
             gamePreview = null
@@ -1296,13 +1309,18 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         previewLoading = false
     }
 
-    // A single-entry zip holding a .cia may be a DSiWare title; sniff
-    // its entry now so the format rows and save-as name follow the
-    // NDS side before the user taps save.
-    LaunchedEffect(pickedZipUri, zipEntries) {
+    // A single-entry zip may be an NDS title (a plain ROM, or a
+    // .cia holding a DSiWare title); sniff its entry now so the
+    // format rows, preview card and save-as name follow the NDS
+    // side before the user taps save. An entry whose pick-time
+    // hint already settled NotNds needs no sniff: the hint tests
+    // are the ones the full sniff starts with (zipEntryNdsHint).
+    // Keyed on the generation too, like the single-file effect:
+    // re-picking the same zip clears the verdict in reset.
+    LaunchedEffect(pickedZipUri, zipEntries, state.inputGeneration) {
         if (inputMode != InputMode.Zip || zipEntries.size != 1) return@LaunchedEffect
         val entry = zipEntries.first()
-        if (!entry.name.isCiaName()) return@LaunchedEffect
+        if (entry.ndsHint == BatchNdsHint.NotNds) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
         val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
@@ -1354,7 +1372,7 @@ private fun PreviewCard(
     badge: String? = null,
     loading: Boolean = false,
     reserveIconSlot: Boolean = true,
-    iconFilterQuality: FilterQuality? = null,
+    filterQuality: FilterQuality = FilterQuality.Low,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1377,25 +1395,16 @@ private fun PreviewCard(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (icon != null) {
-                        // Null keeps the default filtering (the 3DS
+                        // Low is the bitmap Image default (the 3DS
                         // card); the NDS card passes None for sharp
                         // 32x32 banner pixels.
-                        if (iconFilterQuality != null) {
-                            Image(
-                                bitmap = icon.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                filterQuality = iconFilterQuality,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        } else {
-                            Image(
-                                bitmap = icon.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                        Image(
+                            bitmap = icon.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            filterQuality = filterQuality,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     } else if (loading) {
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                     }
@@ -1461,9 +1470,9 @@ private fun NdsPreviewCard(info: NdsInfo) {
             info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
         }.joinToString("  ·  "),
         icon = info.icon,
-        badge = ndsFamilyBadge(info.family),
+        badge = info.family.display,
         reserveIconSlot = false,
-        iconFilterQuality = FilterQuality.None,
+        filterQuality = FilterQuality.None,
     )
 }
 
@@ -1620,10 +1629,9 @@ private fun titleSubtitleParts(
     titleId?.takeIf { it.isNotBlank() }?.let { add(it) }
 }
 
-@Composable
 private fun DecryptMetadata.subtitleText(): String =
     buildList {
-        ndsFamilyBadge(ndsFamily)?.let { add(it) }
+        ndsFamily?.let { add(it.display) }
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")
 
@@ -1755,6 +1763,7 @@ private suspend fun buildBatchItemsForZip(
     // reuse one, or findFile below would delete the earlier output file.
     val usedOutNames = mutableSetOf<String>()
     for (entry in entries) {
+        currentCoroutineContext().ensureActive()
         val entryName = entry.name
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')

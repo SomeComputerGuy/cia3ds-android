@@ -48,9 +48,6 @@
     <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
     <string name="nds_trimmed">Trimmed</string>
     <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
-    <string name="nds_badge_nds">NDS</string>
-    <string name="nds_badge_dsi_enhanced">DSi-enhanced</string>
-    <string name="nds_badge_dsi_only">DSi-only</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
     <string name="batch_pick_zip">Choose a .zip file</string>
