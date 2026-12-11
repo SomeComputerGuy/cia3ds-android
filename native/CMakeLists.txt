@@ -12,7 +12,9 @@ if(NOT ANDROID)
 endif()
 
 # Silence warnings in vendored third-party code so build logs stay readable.
-add_compile_options(
+# Applied PRIVATE to the vendored targets below only; our own targets
+# (cia3ds, cia3ds_hw_aes_static) build with the compiler's normal warnings.
+set(CIA3DS_VENDORED_WARNINGS
     -Wno-deprecated-declarations
     -Wno-format
     -Wno-unused-parameter
@@ -68,6 +70,7 @@ set(MAKEROM_ROOT ${CTR_ROOT}/makerom)
 set(MBEDTLS_ROOT ${CTRTOOL_ROOT}/deps/libmbedtls)
 file(GLOB MBEDTLS_SOURCES "${MBEDTLS_ROOT}/src/*.c")
 add_library(mbedtls_static STATIC ${MBEDTLS_SOURCES})
+target_compile_options(mbedtls_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(mbedtls_static PUBLIC ${MBEDTLS_ROOT}/include)
 target_include_directories(mbedtls_static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(mbedtls_static PUBLIC cia3ds_hw_aes_static)
@@ -81,6 +84,7 @@ add_library(fmt_static STATIC
     ${FMT_ROOT}/src/os.cc
 )
 target_include_directories(fmt_static PUBLIC ${FMT_ROOT}/include)
+target_compile_options(fmt_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
 # libtoolchain (ByteData, file streams, crypto wrappers, OptionParser, etc.).
@@ -88,6 +92,7 @@ target_include_directories(fmt_static PUBLIC ${FMT_ROOT}/include)
 set(TC_ROOT ${CTRTOOL_ROOT}/deps/libtoolchain)
 file(GLOB_RECURSE TC_SOURCES "${TC_ROOT}/src/*.cpp")
 add_library(toolchain_static STATIC ${TC_SOURCES})
+target_compile_options(toolchain_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(toolchain_static PUBLIC
     ${TC_ROOT}/include
     ${FMT_ROOT}/include
@@ -103,6 +108,7 @@ target_compile_definitions(toolchain_static PUBLIC
 #-----------------------------------------------------------------------------
 set(BES_ROOT ${CTRTOOL_ROOT}/deps/libbroadon-es)
 add_library(broadon_es_static STATIC ${BES_ROOT}/src/Dummy.cpp)
+target_compile_options(broadon_es_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(broadon_es_static PUBLIC ${BES_ROOT}/include)
 target_link_libraries(broadon_es_static PUBLIC toolchain_static)
 
@@ -112,6 +118,7 @@ target_link_libraries(broadon_es_static PUBLIC toolchain_static)
 set(N3DS_ROOT ${CTRTOOL_ROOT}/deps/libnintendo-n3ds)
 file(GLOB_RECURSE N3DS_SOURCES "${N3DS_ROOT}/src/*.cpp")
 add_library(nintendo_n3ds_static STATIC ${N3DS_SOURCES})
+target_compile_options(nintendo_n3ds_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(nintendo_n3ds_static PUBLIC
     ${N3DS_ROOT}/include
     ${TC_ROOT}/include
@@ -146,6 +153,7 @@ target_link_libraries(ctrtool_static PUBLIC
 )
 # Rename main() -> ctrtool_main() at compile time so we can call it in-process.
 target_compile_definitions(ctrtool_static PRIVATE main=ctrtool_main)
+target_compile_options(ctrtool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
 # makerom: vendored mbedtls (separate copy under makerom/deps/libmbedtls),
@@ -157,6 +165,7 @@ if(NOT MAKEROM_MBEDTLS_SOURCES)
     file(GLOB MAKEROM_MBEDTLS_SOURCES "${MAKEROM_MBEDTLS_ROOT}/src/*.c")
 endif()
 add_library(makerom_mbedtls_static STATIC ${MAKEROM_MBEDTLS_SOURCES})
+target_compile_options(makerom_mbedtls_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(makerom_mbedtls_static PUBLIC
     ${MAKEROM_MBEDTLS_ROOT}/include
 )
@@ -166,11 +175,13 @@ target_link_libraries(makerom_mbedtls_static PUBLIC cia3ds_hw_aes_static)
 set(BLZ_ROOT ${MAKEROM_ROOT}/deps/libblz)
 file(GLOB BLZ_SOURCES "${BLZ_ROOT}/src/*.c")
 add_library(blz_static STATIC ${BLZ_SOURCES})
+target_compile_options(blz_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(blz_static PUBLIC ${BLZ_ROOT}/include)
 
 set(YAML_ROOT ${MAKEROM_ROOT}/deps/libyaml)
 file(GLOB YAML_SOURCES "${YAML_ROOT}/src/*.c")
 add_library(yaml_static STATIC ${YAML_SOURCES})
+target_compile_options(yaml_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 target_include_directories(yaml_static PUBLIC ${YAML_ROOT}/include)
 target_compile_definitions(yaml_static PRIVATE
     HAVE_CONFIG_H=0
@@ -204,6 +215,7 @@ target_compile_definitions(makerom_static PRIVATE
     main=makerom_main
     NO_ICONV=1
 )
+target_compile_options(makerom_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
 # ndstool: vendored devkitPro sources reduced to the secure-area Blowfish
@@ -218,6 +230,7 @@ add_library(ndstool_static STATIC
     ${NDSTOOL_ROOT}/source/crc.cpp
 )
 target_include_directories(ndstool_static PUBLIC ${NDSTOOL_ROOT}/source)
+target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
 # Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
