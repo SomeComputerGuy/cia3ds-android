@@ -1,6 +1,7 @@
 #include "metadata_sniff.h"
 
 #include "io_util.h"
+#include "ncsd_header.h"
 
 #include <cerrno>
 #include <cstdint>
@@ -103,7 +104,20 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     uint16_t title_version = rd_u16_be(tmd_hdr + 0x5C);
     uint16_t num_contents = rd_u16_be(tmd_hdr + 0x5E);
 
-    bool tmd_says_encrypted = true;
+    /* Every included content decides the decrypted verdict, the way
+     * ctrtool's CiaProcess imports them: records in TMD order,
+     * contents the CIA header bitarray disables skipped without
+     * advancing (bit i at header+0x20+i/8, mask 1<<(7-i%8) -- the
+     * tc::bn::bitarray<8192,true,false> layout in libnintendo-n3ds
+     * cia.h), each included content at content_off +
+     * align16(cumulative size) (kCiaContentAlignment). The title is
+     * decrypted only when no included content is TMD-encrypted and
+     * every included NCCH carries NoCrypto; for TWL titles (whose
+     * single content is an SRL, no NCCH) the TMD bits decide. */
+    bool any_encrypted = false;
+    bool ncch_decrypted = true;
+    bool saw_ncch = false;
+    bool saw_content = false;
     {
         uint64_t cmd_off = tmd.tmd_body_off + sizeof(tmd_hdr) + 0x920;
         /* sizeof(tmd_hdr) is the 100-byte ESTitleMetaHeader and 0x920
@@ -116,32 +130,44 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
          * field, not assumed to be the first record; when no record
          * carries index 0 (or a read fails) content0_sha256 stays
          * empty and the TMD hash gate in twl_cia refuses extraction. */
+        uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents; ++i) {
             uint8_t cmd[48];
             if (!pread_full(fd, cmd, sizeof(cmd),
                             (off_t)(cmd_off + (uint64_t)i * sizeof(cmd)))) {
+                any_encrypted = true;
                 break;
             }
-            if (rd_u16_be(cmd + 0x04) != 0) continue;
+            uint16_t index = rd_u16_be(cmd + 0x04);
             uint16_t type = rd_u16_be(cmd + 0x06);
-            tmd_says_encrypted = (type & 0x1) != 0;
-            char hbuf[65];
-            for (int j = 0; j < 32; ++j)
-                snprintf(hbuf + j * 2, 3, "%02x", cmd[0x10 + j]);
-            hbuf[64] = '\0';
-            out.content0_sha256 = hbuf;
-            break;
-        }
-    }
-
-    bool ncch_says_encrypted = true;
-    {
-        uint8_t ncch[0x100];
-        if (pread_full(fd, ncch, sizeof(ncch), (off_t)(tmd.content_off + 0x100))) {
-            if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
-                && ncch[3] == 'H') {
-                uint8_t flag7 = ncch[0x88 + 7];
-                ncch_says_encrypted = (flag7 & 0x04) == 0;
+            uint64_t size = rd_u64_be(cmd + 0x08);
+            if (index == 0 && out.content0_sha256.empty()) {
+                char hbuf[65];
+                for (int j = 0; j < 32; ++j)
+                    snprintf(hbuf + j * 2, 3, "%02x", cmd[0x10 + j]);
+                hbuf[64] = '\0';
+                out.content0_sha256 = hbuf;
+            }
+            uint8_t bitbyte = 0;
+            if (!pread_full(fd, &bitbyte, 1, 0x20 + index / 8)) {
+                any_encrypted = true;
+                break;
+            }
+            if ((bitbyte & (1u << (7 - (index % 8)))) == 0) continue;
+            uint64_t off = tmd.content_off + align_up(content_pos, 16);
+            content_pos += size;
+            if (size == 0) continue;
+            saw_content = true;
+            if ((type & 0x1) != 0) {
+                any_encrypted = true;
+            } else if (size >= 0x200) {
+                uint8_t ncch[0x100];
+                if (pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
+                        && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
+                        && ncch[3] == 'H') {
+                    saw_ncch = true;
+                    if ((ncch[0x88 + 7] & 0x04) == 0) ncch_decrypted = false;
+                }
             }
         }
     }
@@ -156,14 +182,14 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)title_version);
     out.title_version = vbuf;
     out.already_decrypted = out.is_twl_cia
-        ? !tmd_says_encrypted
-        : (!tmd_says_encrypted && !ncch_says_encrypted);
+        ? (saw_content && !any_encrypted)
+        : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
     out.valid = true;
     return true;
 }
 
 bool sniff_ncsd(int fd, SniffedMetadata &out) {
-    uint8_t ncsd[0x20];
+    uint8_t ncsd[0x100];
     if (!pread_full(fd, ncsd, sizeof(ncsd), 0x100)) return false;
     if (ncsd[0] != 'N' || ncsd[1] != 'C' || ncsd[2] != 'S' || ncsd[3] != 'D') {
         return false;
@@ -173,21 +199,29 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
         title_id_le |= (uint64_t)ncsd[0x08 + i] << (i * 8);
     }
 
-    uint8_t part_table[0x20];
-    if (!pread_full(fd, part_table, sizeof(part_table), 0x100 + 0x20)) return false;
-    uint32_t blk0_off = rd_u32_le(part_table + 0x00);
-
+    /* Decrypted only when every partition in the table carries an
+     * NCCH with NoCrypto -- the same partition walk
+     * carve_ncsd_partitions makes, through the one header parse. A
+     * partition that cannot be read as an NCCH settles the verdict
+     * as not decrypted (the ctrtool fallback stays available). */
     bool ncch_decrypted = false;
-    if (blk0_off != 0) {
-        uint64_t first_ncch = (uint64_t)blk0_off * 0x200ULL;
-        uint8_t ncch[0x100];
-        if (pread_full(fd, ncch, sizeof(ncch), (off_t)(first_ncch + 0x100))) {
-            if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
-                && ncch[3] == 'H') {
-                uint8_t flag7 = ncch[0x88 + 7];
-                ncch_decrypted = (flag7 & 0x04) != 0;
+    NcsdHeader header;
+    if (parse_ncsd_header(ncsd, header)) {
+        bool any = false;
+        bool all = true;
+        for (int i = 0; i < 8; ++i) {
+            if (header.partitions[i].size_blocks == 0) continue;
+            any = true;
+            uint64_t off = (uint64_t)header.partitions[i].offset_blocks
+                         * header.block_size;
+            uint8_t ncch[0x100];
+            if (!pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
+                    || ncch[0] != 'N' || ncch[1] != 'C' || ncch[2] != 'C'
+                    || ncch[3] != 'H' || (ncch[0x88 + 7] & 0x04) == 0) {
+                all = false;
             }
         }
+        ncch_decrypted = any && all;
     }
 
     out.is_3ds = true;

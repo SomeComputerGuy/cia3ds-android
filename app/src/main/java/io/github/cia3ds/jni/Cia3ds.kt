@@ -120,7 +120,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
             1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
             2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
-            4 -> DecryptResult.Failure("File was already decrypted, but copying it to the chosen output failed (out of storage, or destination unwritable)")
+            4 -> DecryptResult.Failure("Could not write the result to the chosen output (out of storage, or destination unwritable)")
             7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
             8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
             9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
@@ -360,6 +360,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     kind = TitleKind.fromNative(r.kind),
                     version = r.version,
                     icon = icon,
+                    alreadyDecrypted = r.alreadyDecrypted,
                 )
             }
         }.getOrNull()
@@ -399,6 +400,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var kind: String = ""
         @JvmField var version: String = ""
         @JvmField var iconRgba: ByteArray? = null
+        @JvmField var alreadyDecrypted: Boolean = false
     }
 
     class NdsInfoResult {
@@ -433,6 +435,7 @@ data class GamePreview(
     val kind: TitleKind,
     val version: String,
     val icon: Bitmap?,
+    val alreadyDecrypted: Boolean = false,
 )
 
 fun interface NativeProgressCallback {
@@ -460,6 +463,9 @@ data class DecryptMetadata(
     val actualFormat: ActualFormat? = null,
     val ndsFamily: NdsFamily? = null,
     val trimFallback: Boolean = false,
+    // The input was already decrypted and this run only converted
+    // its container (native "META: already_decrypted=1").
+    val alreadyDecrypted: Boolean = false,
 ) {
     fun mergedWith(line: String): DecryptMetadata {
         val m = META_RE.matchEntire(line.trim()) ?: return this
@@ -471,6 +477,7 @@ data class DecryptMetadata(
             "version" -> copy(version = value.takeIf { it.isNotEmpty() })
             "format_actual" -> copy(actualFormat = ActualFormat.fromNative(value))
             "trim_actual" -> copy(trimFallback = value == "untrimmed")
+            "already_decrypted" -> copy(alreadyDecrypted = value == "1")
             "family" -> copy(ndsFamily = NdsFamily.fromNative(value))
             else -> this
         }
@@ -605,6 +612,19 @@ data class NdsInfo(
     val isTwlCia: Boolean = false,
     val icon: Bitmap? = null,
 ) {
+    // Every area the sniff can judge is already decrypted (or has
+    // no area to decrypt) and at least one area actually is
+    // decrypted: the secure area is decrypted or absent, and a
+    // DSi family's modcrypt areas are decrypted or absent. An
+    // unknown anywhere applicable is no finding of decrypted, and
+    // a ROM with no decryptable area at all (homebrew) does not
+    // count either.
+    val alreadyDecrypted: Boolean
+        get() = (secure == NdsAreaState.Decrypted || secure == NdsAreaState.None) &&
+            (!family.isDsi || modcrypt == NdsAreaState.Decrypted ||
+                modcrypt == NdsAreaState.None) &&
+            (secure == NdsAreaState.Decrypted || modcrypt == NdsAreaState.Decrypted)
+
     companion object {
         fun fromNative(raw: String?): NdsInfo? {
             if (raw.isNullOrBlank()) return null
@@ -667,4 +687,14 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM
         return ops
     }
+
+    // True when processing this (already decrypted) ROM into this
+    // format would only reproduce the input: no decrypt or trim op
+    // applies and the output extension is the input's own. A trimmed
+    // output, or an extension change (.nds -> .dsi), is a conversion
+    // the user asked for and still runs. A DSiWare CIA input never
+    // qualifies: its extension is the container's, not the ROM's.
+    fun isNoOp(info: NdsInfo, inputExtension: String): Boolean =
+        info.alreadyDecrypted && !trimmed && opsFor(info) == 0 &&
+            extension == inputExtension.lowercase()
 }

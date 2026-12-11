@@ -481,15 +481,33 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 logLines.clear()
                 logLines.addAll(r.log)
                 status = when (val result = r.result) {
-                    is DecryptResult.Success -> ctx.getString(
-                        if (ndsFormat.trimmed && !r.metadata.trimFallback &&
-                            r.metadata.ndsFamily != null
-                        ) {
-                            R.string.single_done_trimmed
-                        } else {
-                            R.string.single_done
+                    is DecryptResult.Success -> {
+                        // The input was already decrypted and this
+                        // run only converted it (the service logged
+                        // the same line per item): mirror it as the
+                        // status, with the format actually written --
+                        // from the result metadata for a 3DS title,
+                        // the requested NDS format otherwise.
+                        val converted = when {
+                            !r.metadata.alreadyDecrypted -> null
+                            r.metadata.ndsFamily != null -> ndsFormat.extension
+                            r.metadata.actualFormat == ActualFormat.Cia -> "cia"
+                            else -> format.extension
                         }
-                    )
+                        if (converted != null) {
+                            ctx.getString(R.string.already_decrypted_converted, converted)
+                        } else {
+                            ctx.getString(
+                                if (ndsFormat.trimmed && !r.metadata.trimFallback &&
+                                    r.metadata.ndsFamily != null
+                                ) {
+                                    R.string.single_done_trimmed
+                                } else {
+                                    R.string.single_done
+                                }
+                            )
+                        }
+                    }
                     is DecryptResult.AlreadyDecrypted ->
                         ctx.getString(R.string.error_already_decrypted)
                     is DecryptResult.Failure ->
@@ -1299,6 +1317,11 @@ private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
         subtitle = titleSubtitleParts(preview?.kind, preview?.version, preview?.titleId)
             .joinToString("  ·  "),
         icon = preview?.icon,
+        badge = if (preview?.alreadyDecrypted == true) {
+            stringResource(R.string.already_decrypted)
+        } else {
+            null
+        },
         loading = loading,
     )
 }
@@ -1317,7 +1340,10 @@ private fun NdsPreviewCard(info: NdsInfo) {
             info.maker.takeIf { it.isNotBlank() }?.let { add(it) }
         }.joinToString("  ·  "),
         icon = info.icon,
-        badge = info.family.display,
+        badge = buildList {
+            add(info.family.display)
+            if (info.alreadyDecrypted) add(stringResource(R.string.already_decrypted))
+        }.joinToString("  ·  "),
         reserveIconSlot = false,
         filterQuality = FilterQuality.None,
     )
@@ -1399,7 +1425,7 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                 }
                 val tag = when (val rr = r.result) {
                     is DecryptResult.Success -> "ok"
-                    is DecryptResult.AlreadyDecrypted -> "skipped"
+                    is DecryptResult.AlreadyDecrypted -> "already decrypted"
                     is DecryptResult.Failure -> rr.message
                 }
                 Text(
@@ -1472,6 +1498,7 @@ private fun titleSubtitleParts(
 
 private fun DecryptMetadata.subtitleText(): String =
     buildList {
+        if (alreadyDecrypted) add("Already decrypted")
         ndsFamily?.let { add(it.display) }
         addAll(titleSubtitleParts(kind, version, titleId))
     }.joinToString("  ·  ")

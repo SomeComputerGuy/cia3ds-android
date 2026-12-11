@@ -12,7 +12,9 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.R
+import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
@@ -26,6 +28,7 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
@@ -300,9 +303,12 @@ class DecryptionService : Service() {
                         // lands on the BatchResult instead of being
                         // re-scraped out of the "META:" log lines the
                         // batch UI used to parse.
+                        // The requested NDS format for this item,
+                        // resolved once: the no-op check below and
+                        // the engine call read the same value.
+                        val requestedNdsFormat = item.ndsFormat ?: ndsFormat
                         suspend fun runEngine(): DecryptResult {
                             val updates = if (sniffedInfo != null) {
-                                val requestedNdsFormat = item.ndsFormat ?: ndsFormat
                                 engine.processNdsAsFlow(
                                     input = inputUri,
                                     output = item.output,
@@ -341,6 +347,38 @@ class DecryptionService : Service() {
                                     is DecryptUpdate.Finished -> result = upd.result
                                 }
                             }
+                            if (result is DecryptResult.Success &&
+                                (sniffedInfo?.alreadyDecrypted == true ||
+                                    currentMetadata.alreadyDecrypted)
+                            ) {
+                                // Only converted an already-decrypted
+                                // input: say so per item, with the
+                                // format actually written.
+                                if (sniffedInfo != null) {
+                                    currentMetadata =
+                                        currentMetadata.copy(alreadyDecrypted = true)
+                                }
+                                val ext = if (sniffedInfo != null) {
+                                    requestedNdsFormat.extension
+                                } else if (currentMetadata.actualFormat == ActualFormat.Cia) {
+                                    "cia"
+                                } else {
+                                    format.extension
+                                }
+                                val line = "Already decrypted; converted to .$ext."
+                                currentLog += line
+                                LogStream.append(line)
+                                publish()
+                            }
+                            if (result is DecryptResult.AlreadyDecrypted) {
+                                // Nothing was written; take back the
+                                // empty output prep created.
+                                runCatching {
+                                    DocumentFile.fromSingleUri(
+                                        this@DecryptionService, item.output,
+                                    )?.delete()
+                                }
+                            }
                             return result ?: DecryptResult.Failure("engine finished without a result")
                         }
                         // runCatching for the engine call: a
@@ -366,6 +404,26 @@ class DecryptionService : Service() {
                             LogStream.append("ERR: $err")
                             publish()
                             DecryptResult.Failure(err)
+                        } else if (sniffedInfo != null &&
+                            requestedNdsFormat.isNoOp(
+                                sniffedInfo,
+                                inputExtensionOf(item.displayName),
+                            )
+                        ) {
+                            // Already decrypted and the requested
+                            // output is the input's own format
+                            // untrimmed: write nothing (prep already
+                            // created the empty file; take it back).
+                            val line = "Already decrypted, nothing to do."
+                            currentLog += line
+                            LogStream.append(line)
+                            publish()
+                            runCatching {
+                                DocumentFile.fromSingleUri(
+                                    this@DecryptionService, item.output,
+                                )?.delete()
+                            }
+                            DecryptResult.AlreadyDecrypted
                         } else when (val space = checkFreeSpace(
                             this@DecryptionService,
                             // The zip temp (when any) already exists here,

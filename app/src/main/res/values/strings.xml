@@ -95,7 +95,9 @@
     <string name="error_service_unavailable">decrypt service unavailable</string>
     <string name="error_fg_limit">background-service time limit reached for today; try again tomorrow</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
-    <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS/CCI.</string>
+    <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
+    <string name="already_decrypted">Already decrypted</string>
+    <string name="already_decrypted_converted">Already decrypted; converted to .%1$s.</string>
 
     <string name="notif_channel_id">decrypt</string>
     <string name="notif_channel_name">Decryption progress</string>

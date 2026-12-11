@@ -663,35 +663,34 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         return 25;
     }
 
-    /* Both already-decrypted exits copy the input to the output the
-     * same way; only the source differs (the picked fd before
-     * staging, the staged file after the ctrtool fallback). The work
-     * dir is removed by work_guard on every exit. */
-    auto finish_already_decrypted = [&](bool from_staged_path) -> jint {
-        sink.emit("input is already decrypted; copying input to output");
-        CopyOutcome copy_out;
-        CopyOptions copy_opts;
-        copy_opts.flush = true;
-        copy_opts.cancelled = cancelled;
-        copy_opts.progress = [&](int pct) {
-            progress.post(pct, "Copying input to output");
-        };
-        bool ok = from_staged_path
-            ? copy_path_to_fd(input_path_for_tools, outFd, copy_out, copy_opts)
-            : copy_fd_to_fd(inFd, outFd, copy_out, copy_opts);
-        if (!ok) {
-            if (copy_out.cancelled) {
-                sink.emit("Cancelled by user.");
-                return 13;
-            }
-            emit_copy_error(sink, "copy of input to output fd", copy_out, true);
-            return 4;
+    /* Already-decrypted input: when the requested output is the
+     * container the input already is (CIA -> CIA, NCSD -> CCI/3DS --
+     * .cci and .3ds are the same NCSD image) there is nothing to
+     * write, so return 10 without touching the output fd. A
+     * container change is a real conversion: the pipeline below
+     * runs on the decrypted partitions (ctrtool passes NoCrypto
+     * NCCH regions through plain -- the OtherFlag_NoEncryption
+     * branch in NcchProcess.cpp -- and makerom re-marks them), and
+     * already_decrypted=1 reports it so the UI can say the input
+     * was already decrypted. The exit is asked at both sniff
+     * points (the fd sniff here and the ctrtool-info fallback
+     * below); the guard keeps the conversion note to one line. */
+    bool converted_already_decrypted = false;
+    auto already_decrypted_exit = [&]() -> bool {
+        if (!info.already_decrypted || converted_already_decrypted) {
+            return false;
         }
-        progress.post(100, "Already decrypted; nothing to do.");
-        return 10;
+        if (wantCci == info.is_3ds) {
+            sink.emit("Already decrypted, nothing to do.");
+            progress.post(100, "Already decrypted, nothing to do.");
+            return true;
+        }
+        converted_already_decrypted = true;
+        sink.emit("input is already decrypted; converting container");
+        return false;
     };
 
-    if (info.already_decrypted) return finish_already_decrypted(false);
+    if (already_decrypted_exit()) return 10;
 
     FdGuard fd_guard;
 
@@ -777,7 +776,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
-    if (info.already_decrypted) return finish_already_decrypted(true);
+    if (already_decrypted_exit()) return 10;
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1035,6 +1034,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                        static_cast<long long>(source_st.st_size));
         }
         sink.emit("META: format_actual=ncsd");
+        if (converted_already_decrypted) {
+            sink.emit("META: already_decrypted=1");
+        }
         progress.post(100, "Done");
         return 0;
     }
@@ -1105,6 +1107,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                    kind_to_suffix(info.kind));
     }
     sink.emitf("META: format_actual=%s", produced_ncsd ? "ncsd" : "cia");
+    if (converted_already_decrypted) {
+        sink.emit("META: already_decrypted=1");
+    }
 
     progress.post(90, "Saving output");
     CopyOutcome copy_out;
@@ -1246,6 +1251,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     set_string("titleId", sniffed.title_id);
     set_string("kind", kind_to_suffix(kind));
     set_string("version", sniffed.title_version.empty() ? "0" : sniffed.title_version);
+    if (sniffed.already_decrypted) {
+        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
+        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+    }
 
     if (parsed && icon.size() == (size_t)kIconDim * kIconDim * 4) {
         jbyteArray arr = env->NewByteArray((jsize)icon.size());

@@ -32,3 +32,10 @@ fun String.isSupportedInputName(): Boolean {
     val lower = substringAfterLast('/').lowercase(Locale.ROOT)
     return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
 }
+
+// The extension of a picked file name, a zip entry path, or a
+// "<zip> / <entry>" display name: "" when the last path segment has
+// no dot. Lets the already-decrypted check tell a same-extension
+// output (a no-op) from a conversion (.nds -> .dsi).
+fun inputExtensionOf(displayName: String): String =
+    displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase()
