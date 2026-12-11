@@ -407,7 +407,7 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
     mbedtls_aes_init(&aes);
     if (mbedtls_aes_setkey_enc(&aes, key_rev, 128) != 0) {
         mbedtls_aes_free(&aes);
-        return 0;   /* state stays UNKNOWN */
+        return EIO;
     }
 
     static const struct {
@@ -447,7 +447,11 @@ int nds_modcrypt_detect_state(int fd, const uint8_t *header,
         if (binary_digest_matches(fd, header, region_off, region_size,
                                   areas, binaries[i].digest_off, &aes,
                                   &stored_match, &decrypted_match) != 0) {
-            continue;   /* read failure: no evidence */
+            /* A failed read/HMAC is no verdict at all: fail the
+             * detect with EIO rather than let the other binary's
+             * evidence alone decide the state. */
+            mbedtls_aes_free(&aes);
+            return EIO;
         }
         if (stored_match) {
             decrypted_evidence = 1;

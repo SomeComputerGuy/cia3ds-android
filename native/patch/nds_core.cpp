@@ -57,18 +57,17 @@ void append_utf8(std::string &out, uint32_t cp) {
     }
 }
 
-std::string banner_title(int fd, uint64_t banner_off, uint64_t file_size) {
+std::string banner_title(const uint8_t *banner, size_t banner_len) {
     /* Banner: version(2) crc(2) reserved(28) tiles(0x200) palette(0x20),
      * then 6 languages x 128 UTF-16LE code units in the order
      * Japanese, English, French, German, Italian, Spanish (ndstool
      * banner.cpp). The English title is slot 1; its lines are
      * '\n'-separated, last one the publisher; join them below. */
-    const uint64_t title_off = banner_off + 0x240 + 0x100;
-    if (banner_off == 0 || title_off + 0x100 > file_size) return "";
-    uint8_t buf[0x100];
-    if (!pread_full(fd, buf, sizeof(buf), title_off)) return "";
+    if (banner_len < 0x440) return "";
+    const uint8_t *buf = banner + 0x340;
+    const size_t buf_len = 0x100;
     std::string out;
-    for (size_t i = 0; i + 1 < sizeof(buf); i += 2) {
+    for (size_t i = 0; i + 1 < buf_len; i += 2) {
         uint16_t cu = rd_u16_le(buf + i);
         if (cu == 0x0000) break;
         if (cu == 0x000A || cu == 0x000D) {
@@ -78,7 +77,7 @@ std::string banner_title(int fd, uint64_t banner_off, uint64_t file_size) {
         uint32_t cp = cu;
         /* Combine a UTF-16 surrogate pair into one code point;
          * unpaired surrogates fall through to '?' in append_utf8. */
-        if (cu >= 0xD800 && cu <= 0xDBFF && i + 3 < sizeof(buf)) {
+        if (cu >= 0xD800 && cu <= 0xDBFF && i + 3 < buf_len) {
             uint16_t lo = rd_u16_le(buf + i + 2);
             if (lo >= 0xDC00 && lo <= 0xDFFF) {
                 cp = 0x10000u + ((uint32_t)(cu - 0xD800) << 10) +
@@ -110,6 +109,62 @@ std::string banner_title(int fd, uint64_t banner_off, uint64_t file_size) {
         out += lines[i];
     }
     return out;
+}
+
+/* Banner icon (GBATEK "DS Cartridge Icons/Title"): the bitmap at
+ * banner+0x20 (0x200 bytes, 32x32 4bpp in 8x8 tiles) with the palette
+ * at banner+0x220 (16 x RGB555 -- red in bits 0-4, blue in bits 10-14,
+ * the packing ndstool's RGB16(r,g,b) = r | g<<5 | b<<10 uses; colour 0
+ * transparent). Decodes into out_argb (32*32 ARGB8888, row-major) and
+ * returns true; false when banner_len does not hold the icon whole. */
+bool banner_icon_decode(const uint8_t *banner, size_t banner_len,
+                        uint32_t *out_argb) {
+    if (banner_len < 0x240) return false;
+
+    auto expand5 = [](uint16_t c) -> uint32_t {
+        uint32_t v = c & 0x1F;
+        return (v << 3) | (v >> 2);
+    };
+    uint32_t palette[16];
+    palette[0] = 0;   // colour 0 is transparent, whatever its value
+    for (int i = 1; i < 16; i++) {
+        uint16_t c = rd_u16_le(banner + 0x220 + i * 2);
+        palette[i] = 0xFF000000u | (expand5(c) << 16) |
+                     (expand5(c >> 5) << 8) | expand5(c >> 10);
+    }
+    /* 4x4 tiles of 8x8 4bpp pixels, row-major; each tile byte holds
+     * two pixels, the left one in the low nibble (ndstool banner.cpp
+     * writes (right << 4) | left). */
+    for (int ty = 0; ty < 4; ty++) {
+        for (int tx = 0; tx < 4; tx++) {
+            const uint8_t *tile = banner + 0x20 + (ty * 4 + tx) * 32;
+            for (int y = 0; y < 8; y++) {
+                uint32_t *row = out_argb + (ty * 8 + y) * 32 + tx * 8;
+                for (int x = 0; x < 8; x += 2) {
+                    uint8_t byte = tile[y * 4 + x / 2];
+                    row[x] = palette[byte & 0x0F];
+                    row[x + 1] = palette[byte >> 4];
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/* Reads the banner block (header offset 0x68) once -- bounded by the
+ * file size, so a banner cut short by EOF decodes what is whole --
+ * and fills out's banner_title and banner_icon from that one read.
+ * A failed read leaves both at their defaults (empty/no icon), as
+ * the separate title/icon reads did before. */
+void sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
+                  NdsInfo &out) {
+    if (banner_off == 0 || banner_off >= file_size) return;
+    uint8_t banner[0x440];
+    uint64_t avail = file_size - banner_off;
+    size_t want = avail < sizeof(banner) ? (size_t)avail : sizeof(banner);
+    if (!pread_full(fd, banner, want, banner_off)) return;
+    out.banner_title = banner_title(banner, want);
+    out.has_banner_icon = banner_icon_decode(banner, want, out.banner_icon);
 }
 
 struct ModcryptProgress {
@@ -157,18 +212,11 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
     return unitcode == 0 || unitcode == 2 || unitcode == 3;
 }
 
-/* nds_sniff_fd, optionally handing the caller the 0x4000-byte header
- * the sniff read (hdr_out, when non-NULL), so a caller that goes on
- * to transform the file through the same fd need not re-read it,
- * and the modcrypt descriptors the detect pass used (areas_out,
- * when non-NULL; zeroed when no detect ran), so that caller need
- * not re-derive them. want_modcrypt gates the modcrypt detect pass
- * below: a caller that will not read out.modcrypt (a process entry
- * without the modcrypt op) skips the AES+SHA1 pass over the
- * ARM9i/ARM7i binaries, and out.modcrypt stays at its NONE default. */
-static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
-                             struct NdsModcryptArea *areas_out,
-                             bool want_modcrypt) {
+/* want_modcrypt gates the modcrypt detect pass below: a caller that
+ * will not read out.modcrypt (a process entry without the modcrypt op)
+ * skips the AES+SHA1 pass over the ARM9i/ARM7i binaries, and
+ * out.modcrypt stays at its NONE default. */
+int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
@@ -208,9 +256,13 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
     out.arm9_rom_offset = rd_u32_le(hdr + 0x20);
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
+    /* The banner (title + icon) is read here, before the truncation
+     * check below, so a truncated ROM still reports what was found;
+     * one bounded read decodes both. */
+    sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out);
+
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
     if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) return 22;
-    if (hdr_out) memcpy(hdr_out, hdr, 0x4000);
 
     if (out.arm9_rom_offset >= 0x4000) {
         if (st.st_size < 0x4008) { out.truncated = true; return 22; }
@@ -227,24 +279,22 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
         // homebrew layout (arm9 offset below 0x4000) never enters here.
     }
 
-    out.banner_title = banner_title(fd, rd_u32_le(hdr + 0x68), out.file_size);
-
     struct NdsModcryptArea areas[2] = {};
     if (want_modcrypt && (unitcode & 2) != 0) {
         /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
          * binaries say which state the areas are in; digests matching
-         * neither form (homebrew) report unknown. */
+         * neither form (homebrew) report unknown. A failed read or
+         * HMAC is an IO error (22), not an unknown verdict: the state
+         * could not be checked at all. */
         if (nds_modcrypt_areas(hdr, areas) > 0) {
             enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
             if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
-                                          &state) == 0) {
-                out.modcrypt = state;
-            } else {
-                out.modcrypt = NDS_MODCRYPT_STATE_UNKNOWN;
+                                          &state) != 0) {
+                return 22;
             }
+            out.modcrypt = state;
         }
     }
-    if (areas_out) memcpy(areas_out, areas, sizeof(areas));
 
     uint32_t used = rd_u32_le(hdr + 0x80);
     if ((unitcode & 2) && rd_u32_le(hdr + 0x210) != 0) {
@@ -273,56 +323,6 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
     out.trim_available = used >= 0x4000 && used <= out.file_size;
     out.used_size = used >= 0x4000 ? used : out.file_size;
     return 0;
-}
-
-int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
-    return nds_sniff_fd_impl(fd, out, nullptr, nullptr, want_modcrypt);
-}
-
-bool nds_banner_icon_fd(int fd, uint32_t *out_argb) {
-    if (fd < 0 || !out_argb) return false;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    uint64_t file_size = (uint64_t)st.st_size;
-    if (file_size < 0x160) return false;
-    uint8_t at68[4];
-    if (!pread_full(fd, at68, sizeof(at68), 0x68)) return false;
-    /* The bitmap (0x200 bytes at banner+0x20) and the palette (0x20
-     * at banner+0x220) must lie inside the file; offset 0 means the
-     * ROM carries no banner. */
-    uint64_t banner_off = rd_u32_le(at68);
-    if (banner_off == 0 || banner_off + 0x240 > file_size) return false;
-    uint8_t banner[0x240];
-    if (!pread_full(fd, banner, sizeof(banner), banner_off)) return false;
-
-    auto expand5 = [](uint16_t c) -> uint32_t {
-        uint32_t v = c & 0x1F;
-        return (v << 3) | (v >> 2);
-    };
-    uint32_t palette[16];
-    palette[0] = 0;   // colour 0 is transparent, whatever its value
-    for (int i = 1; i < 16; i++) {
-        uint16_t c = rd_u16_le(banner + 0x220 + i * 2);
-        palette[i] = 0xFF000000u | (expand5(c) << 16) |
-                     (expand5(c >> 5) << 8) | expand5(c >> 10);
-    }
-    /* 4x4 tiles of 8x8 4bpp pixels, row-major; each tile byte holds
-     * two pixels, the left one in the low nibble (ndstool banner.cpp
-     * writes (right << 4) | left). */
-    for (int ty = 0; ty < 4; ty++) {
-        for (int tx = 0; tx < 4; tx++) {
-            const uint8_t *tile = banner + 0x20 + (ty * 4 + tx) * 32;
-            for (int y = 0; y < 8; y++) {
-                uint32_t *row = out_argb + (ty * 8 + y) * 32 + tx * 8;
-                for (int x = 0; x < 8; x += 2) {
-                    uint8_t byte = tile[y * 4 + x / 2];
-                    row[x] = palette[byte & 0x0F];
-                    row[x + 1] = palette[byte >> 4];
-                }
-            }
-        }
-    }
-    return true;
 }
 
 const char *nds_secure_state_name(enum NdsSecureState state) {
@@ -369,7 +369,7 @@ std::string nds_format_info(const NdsInfo &info) {
     return out;
 }
 
-int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
+int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
                        const std::function<bool()> &cancelled) {
@@ -389,10 +389,14 @@ int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
     /* The staged file is opened once, O_RDWR, and every step below
      * works through this fd and the header snapshot taken from it;
      * the only other open is inside the vendored
-     * DecryptSecureArea, which keeps its path argument. With a
-     * caller-supplied info the snapshot is one pread and the info's
-     * fields are trusted as the caller's sniff of this same file;
-     * without one the sniff below fills both from this fd. */
+     * DecryptSecureArea, which keeps its path argument. The caller's
+     * info is trusted as its sniff of this same file, but only after
+     * one fstat of the staged fd confirms it: a truncated info is
+     * refused (23, as the caller maps it) and a staged size that
+     * differs from info.file_size is an IO error (22), so a source
+     * that shrank between sniff and staging copy can never be
+     * trusted -- in particular a TRIM ftruncate must not extend a
+     * short staged file with zeros up to the sniffed trim size. */
     FdGuard staged_fd;
     staged_fd.fd = open(path, O_RDWR);
     if (staged_fd.fd < 0) {
@@ -401,33 +405,34 @@ int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
     }
     int fd = staged_fd.fd;
 
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        emit("ERR: cannot read the file (short file?)");
+        return 22;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
+    if (info.truncated) {
+        emit("ERR: input is a truncated ROM (shorter than its header)");
+        return 23;
+    }
+    if (file_size != info.file_size) {
+        emit("ERR: staged file size does not match the sniffed input");
+        return 22;
+    }
+
     uint8_t hdr[0x4000];
-    NdsInfo info;
     struct NdsModcryptArea modcrypt_areas[2] = {};
-    if (info_in) {
-        info = *info_in;
-        if (!pread_full(fd, hdr, sizeof(hdr), 0)) {
-            emit("ERR: cannot read the file (short file?)");
-            return 22;
-        }
-    } else {
-        int rc = nds_sniff_fd_impl(fd, info, hdr, modcrypt_areas,
-                                   (ops & NDS_OP_MODCRYPT_DECRYPT) != 0);
-        if (rc == 20) {
-            emit("ERR: not an NDS/DSi ROM");
-            return 20;
-        }
-        if (rc != 0) {
-            emit("ERR: cannot read the file (short file?)");
-            return 22;
-        }
+    if (!pread_full(fd, hdr, sizeof(hdr), 0)) {
+        emit("ERR: cannot read the file (short file?)");
+        return 22;
     }
 
     /* A file shorter than the used size its own header claims is a
      * truncated dump, for every remaining op set -- including a
      * plain copy (ops 0), which must not succeed silently on a file
-     * its own header says is incomplete. */
-    if (info.trim_size > info.file_size) {
+     * its own header says is incomplete. Checked against the staged
+     * file's own size (== info.file_size, verified above). */
+    if (info.trim_size > file_size) {
         emit("ERR: file is shorter than the used size in its header "
              "(truncated dump?)");
         return 23;
@@ -438,9 +443,9 @@ int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
         emit("ERR: this ROM has no secure area to decrypt");
         return 21;
     }
-    if ((ops & NDS_OP_SECURE_DECRYPT) && info.file_size < 0x8000) {
+    if ((ops & NDS_OP_SECURE_DECRYPT) && file_size < 0x8000) {
         emit("ERR: file is truncated inside the secure area");
-        return 22;
+        return 23;
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
         info.modcrypt == NDS_MODCRYPT_STATE_NONE) {
@@ -463,17 +468,19 @@ int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
      * below is skipped and the file is left untrimmed, so Trimmed
      * output formats still produce a copy. */
 
-    /* The modcrypt areas are sanity-checked once, here: the pair
-     * parsed from the header snapshot, or (fallback sniff) handed
-     * out by that sniff. A ROM with no areas already returned 21
-     * above (modcrypt NONE), so only sanity remains. */
+    /* The modcrypt areas are sanity-checked once, here, against the
+     * pair parsed from the header snapshot and the staged file's own
+     * size. A ROM with no areas already returned 21 above (modcrypt
+     * NONE), so only sanity remains; descriptors that cannot be
+     * applied to this ROM are 21 (op not applicable), not an IO
+     * error. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
-        if (info_in) nds_modcrypt_areas(hdr, modcrypt_areas);
-        if (!nds_modcrypt_areas_sane(modcrypt_areas, info.file_size,
+        nds_modcrypt_areas(hdr, modcrypt_areas);
+        if (!nds_modcrypt_areas_sane(modcrypt_areas, file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
                  "secure area, or lies outside the file");
-            return 22;
+            return 21;
         }
     }
 

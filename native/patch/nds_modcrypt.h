@@ -68,8 +68,9 @@ enum NdsModcryptState {
  * it, mirroring nds_modcrypt_apply. A binary with size 0, one lying
  * outside file_size, or one overlapped by no modcrypt area (its
  * stored and decrypted forms are then identical) gives no evidence.
- * Returns 0 with *state_out set (UNKNOWN on any read failure),
- * EINVAL for NULL arguments. */
+ * Returns 0 with *state_out set (UNKNOWN when the digests match
+ * neither form), EIO on any read or crypto failure (the state could
+ * not be checked), EINVAL for NULL arguments. */
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
                               const struct NdsModcryptArea areas[2],
                               uint64_t file_size,

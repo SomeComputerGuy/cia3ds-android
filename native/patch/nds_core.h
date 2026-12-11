@@ -26,6 +26,11 @@ struct NdsInfo {
     std::string gamecode;      // header 0x0C
     std::string maker;         // header 0x10
     std::string banner_title;  // English banner title, lines but the last
+    /* Decoded banner icon (32x32 ARGB8888, row-major) when the sniff
+     * found one wholly inside the file; the sniff decodes it from the
+     * same single banner read as banner_title (see nds_core.cpp). */
+    uint32_t banner_icon[32 * 32] = {};
+    bool has_banner_icon = false;
     enum NdsSecureState secure = NDS_SECURE_NONE;
     /* UNKNOWN is the provisional value (header HMAC digests match
      * neither the stored nor the decrypted ARM9i/ARM7i bytes); NONE
@@ -33,7 +38,10 @@ struct NdsInfo {
      * are told apart by this field alone. */
     enum NdsModcryptState modcrypt = NDS_MODCRYPT_STATE_NONE;
     uint64_t used_size = 0;    // header used size (0x210 or 0x80 rule;
-                               // file_size when trim is unavailable)
+                               // file_size only when the header used
+                               // size is below 0x4000 -- the raw header
+                               // value is kept otherwise, even past
+                               // the end of a truncated dump)
     uint64_t file_size = 0;
     uint32_t unitcode = 0;
     uint32_t arm9_rom_offset = 0;
@@ -85,29 +93,21 @@ std::string nds_format_info(const NdsInfo &info);
 const char *nds_secure_state_name(enum NdsSecureState state);
 const char *nds_modcrypt_state_name(enum NdsModcryptState state);
 
-/* Banner icon (GBATEK "DS Cartridge Icons/Title"): the bitmap at
- * banner+0x20 (0x200 bytes, 32x32 4bpp in 8x8 tiles) with the palette
- * at banner+0x220 (16 x BGR555; colour 0 transparent), banner itself
- * at the header offset 0x68. On success out_argb holds 32*32
- * ARGB8888 pixels, row-major, and the return is true; false when
- * there is no banner icon wholly inside the file. */
-bool nds_banner_icon_fd(int fd, uint32_t *out_argb);
-
 /* Applies ops to the file at path in place (secure-area decrypt
  * via the vendored ndstool code, modcrypt via patch/nds_modcrypt.c,
  * trim by truncation). log/progress/cancelled may be null (progress is
  * reported 0..100 over this call). Calls on different files
  * may run concurrently: each works on its own staged file, and the
  * secure-area decrypt keeps its state in per-call locals.
- * info, when non-NULL, is the caller's validated sniff of this same
- * file (from nds_sniff_fd on the input fd or its staged copy): the
- * core trusts its secure/modcrypt/trim fields and reads only the
- * 0x4000-byte header snapshot from the staged file, so a modcrypt
- * job detects the state once, in that sniff. With info NULL the
- * core sniffs the staged file itself. A truncated info (its sniff
- * stopped at the header) is the caller's to reject first; here its
- * header read simply fails as a short file. */
-int nds_process_staged(const char *path, int ops, const NdsInfo *info,
+ * info is the caller's validated sniff of this same file (from
+ * nds_sniff_fd on the input fd or its staged copy): the core trusts
+ * its secure/modcrypt/trim fields and reads only the 0x4000-byte
+ * header snapshot from the staged file, so a modcrypt job detects
+ * the state once, in that sniff. The caller rejects a truncated
+ * info first (23); the core refuses one too, and refuses a staged
+ * file whose size differs from info.file_size (22) -- one fstat, so
+ * a short staging copy can never be trusted against the sniff. */
+int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
                        const std::function<bool()> &cancelled);

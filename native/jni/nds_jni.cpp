@@ -333,7 +333,7 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
  * not-a-ROM verdict and gets null; a truncated ROM still reports
  * what was found; IoError reports failed instead of a confident
  * not-NDS. Twl never reaches here (callers branch on it first). */
-jobject make_info_result_from_fd(JNIEnv *env, int fd, const SniffedInput &in) {
+jobject make_info_result_from_fd(JNIEnv *env, const SniffedInput &in) {
     switch (info_outcome_for_kind(in.kind, false)) {
         case InfoOutcome::NotRom:
             return nullptr;
@@ -342,19 +342,20 @@ jobject make_info_result_from_fd(JNIEnv *env, int fd, const SniffedInput &in) {
         case InfoOutcome::Report:
             break;
     }
-    uint32_t pixels[32 * 32];
-    bool has_icon = nds_banner_icon_fd(fd, pixels);
-    return make_nds_info_result(env, nds_format_info(in.info), pixels, has_icon, false);
+    /* The sniff already decoded the banner icon from its one banner
+     * read, so no second read of the fd happens here. */
+    return make_nds_info_result(env, nds_format_info(in.info), in.info.banner_icon,
+                                in.info.has_banner_icon, false);
 }
 
 /* The TWL info tail, shared by both nativeNdsInfo TWL branches: the
  * metadata sniff already settled this as a TWL CIA, so an SRL that
  * does not sniff as a ROM is a failed sniff, not a not-NDS verdict
- * for the 3DS engine to pick up. The SRL is opened once and both
- * reads go through that fd (classify_sniff with is_twl false: the
- * file is a known SRL, so no CIA metadata probe runs on it). The
- * banner icon is decoded here, while the extracted SRL is at hand,
- * so no second icon call or cache is needed. */
+ * for the 3DS engine to pick up. The SRL is opened once for the
+ * sniff (classify_sniff with is_twl false: the file is a known SRL,
+ * so no CIA metadata probe runs on it), and the sniff decodes the
+ * banner icon from its one banner read, so no second icon call or
+ * cache is needed. */
 jobject make_info_result_from_twl_srl(JNIEnv *env,
                                       const std::string &srl_path) {
     FdGuard srl_fd;
@@ -366,10 +367,9 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
     if (info_outcome_for_kind(kind, true) != InfoOutcome::Report) {
         return make_failed_nds_info_result(env);
     }
-    uint32_t pixels[32 * 32];
-    bool has_icon = nds_banner_icon_fd(srl_fd.fd, pixels);
     std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-    return make_nds_info_result(env, text, pixels, has_icon, false);
+    return make_nds_info_result(env, text, info.banner_icon,
+                                info.has_banner_icon, false);
 }
 
 } // namespace
@@ -412,7 +412,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             if (rc != 0) return make_failed_nds_info_result(env);
             return make_info_result_from_twl_srl(env, srl_path);
         }
-        return make_info_result_from_fd(env, (int)inFd, in);
+        return make_info_result_from_fd(env, in);
     }
 
     /* A pipe-backed (non-regular) fd cannot be pread-sniffed. Read
@@ -461,7 +461,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             if (rc != 0) return make_failed_nds_info_result(env);
             return make_info_result_from_twl_srl(env, srl_path);
         }
-        return make_info_result_from_fd(env, staged_fd.fd, in);
+        return make_info_result_from_fd(env, in);
     }
 }
 
@@ -687,7 +687,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         auto core_progress = [&](int pct) {
             progress.post(40 + pct * 45 / 100, "Processing");
         };
-        int rc = nds_process_staged(staged.c_str(), (int)ops, &info,
+        int rc = nds_process_staged(staged.c_str(), (int)ops, info,
                                     core_log, core_progress, cancelled);
         if (rc == 13) {
             sink.emit("Cancelled by user.");
