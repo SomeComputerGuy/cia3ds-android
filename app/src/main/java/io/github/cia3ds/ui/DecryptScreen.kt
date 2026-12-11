@@ -141,14 +141,19 @@ class DecryptUiState : ViewModel() {
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
+    // The formats the current/last job was launched with: completion
+    // rendering reads these, never the live chips above.
+    var requestedFormat by mutableStateOf(OutputFormat.Cia)
+    var requestedNdsFormat by mutableStateOf(NdsOutputFormat.Nds)
     var ndsVerdict by mutableStateOf<NdsVerdict>(NdsVerdict.Unknown)
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
     // True while this state's single-file fields should mirror a
-    // job running in the foreground service (set at launch,
-    // cleared by resetRuntime): a finished job the service still
-    // holds must not resurrect onto a newly picked input.
+    // job running in the foreground service (set at launch or when
+    // a running job is adopted after relaunch, cleared by
+    // resetRuntime): a finished job the service still holds must
+    // not resurrect onto a newly picked input.
     var singleJob by mutableStateOf(false)
     var percent by mutableStateOf(0)
     var status by mutableStateOf("")
@@ -173,6 +178,8 @@ class DecryptUiState : ViewModel() {
     fun resetRuntime() {
         isRunning = false
         singleJob = false
+        requestedFormat = OutputFormat.Cia
+        requestedNdsFormat = NdsOutputFormat.Nds
         preparingBatch = false
         runningJob?.cancel()
         runningJob = null
@@ -300,6 +307,8 @@ class DecryptUiState : ViewModel() {
         lastResult = null
         metadata = DecryptMetadata()
         resetLog()
+        requestedFormat = format
+        requestedNdsFormat = ndsFormat
         boundService.startBatch(listOf(item), format, ndsFormat)
     }
 
@@ -409,6 +418,8 @@ class DecryptUiState : ViewModel() {
                     )
                     return@launch
                 }
+                requestedFormat = capturedFormat
+                requestedNdsFormat = capturedNdsFormat
                 boundService.startBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
@@ -453,6 +464,8 @@ fun DecryptScreen(state: DecryptUiState) {
 
     var format by state::format
     var ndsFormat by state::ndsFormat
+    var requestedFormat by state::requestedFormat
+    var requestedNdsFormat by state::requestedNdsFormat
     var zipGrouped by state::zipGrouped
 
     var isRunning by state::isRunning
@@ -470,7 +483,7 @@ fun DecryptScreen(state: DecryptUiState) {
 
     // While a job runs (single, batch or batch prep) the input cannot
     // change: the pickers are disabled on this predicate, and an
-    // incoming VIEW intent is ignored on it too (see the effect at
+    // incoming VIEW intent waits pending on it (see the effect at
     // the bottom of this composable).
     val inputSwitchDisabled = isRunning ||
         batchState?.value is BatchState.Running || preparingBatch
@@ -486,16 +499,21 @@ fun DecryptScreen(state: DecryptUiState) {
 
     // Mirror a single-file service job into the single fields
     // above. Keyed on the service state (a StateFlow, so a fresh
-    // bind or a recreated activity replays its current value and
-    // re-attaches here); gated on state.singleJob so a finished
-    // job the service still holds cannot resurrect onto a new
-    // input after resetForNewInput clears it.
+    // bind replays its current value and re-attaches here). A
+    // Running job is always adopted: inputSwitchDisabled blocks
+    // any new input while it runs, so it cannot be stale. A held
+    // Done/Cancelled is mirrored only for a job this state
+    // launched or adopted (state.singleJob), or adopted outright
+    // when no input is loaded (relaunch after the job ended);
+    // after resetForNewInput clears singleJob and loads a new
+    // input, a held Done must not resurrect onto it.
     LaunchedEffect(batchState?.value) {
         val bs = batchState?.value ?: return@LaunchedEffect
-        if (isBatch || !state.singleJob) return@LaunchedEffect
+        if (isBatch) return@LaunchedEffect
         when (bs) {
             is BatchState.Running -> {
                 if (bs.total != 1) return@LaunchedEffect
+                state.singleJob = true
                 isRunning = true
                 percent = bs.currentPercent
                 if (bs.statusMessage.isNotEmpty()) status = bs.statusMessage
@@ -504,7 +522,10 @@ fun DecryptScreen(state: DecryptUiState) {
                 logLines.addAll(bs.currentLog)
             }
             is BatchState.Done -> {
+                if (!state.singleJob && inputMode != InputMode.None) return@LaunchedEffect
                 val r = bs.results.singleOrNull() ?: return@LaunchedEffect
+                requestedFormat = bs.requestedFormat
+                requestedNdsFormat = bs.requestedNdsFormat
                 isRunning = false
                 lastResult = r.result
                 metadata = r.metadata
@@ -520,15 +541,15 @@ fun DecryptScreen(state: DecryptUiState) {
                         // the requested NDS format otherwise.
                         val converted = when {
                             !r.metadata.alreadyDecrypted -> null
-                            r.metadata.ndsFamily != null -> ndsFormat.extension
+                            r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
                             r.metadata.actualFormat == ActualFormat.Cia -> "cia"
-                            else -> format.extension
+                            else -> bs.requestedFormat.extension
                         }
                         if (converted != null) {
                             ctx.getString(R.string.already_decrypted_converted, converted)
                         } else {
                             ctx.getString(
-                                if (ndsFormat.trimmed && !r.metadata.trimFallback &&
+                                if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
                                     r.metadata.ndsFamily != null
                                 ) {
                                     R.string.single_done_trimmed
@@ -545,6 +566,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
             }
             BatchState.Cancelled -> {
+                if (!state.singleJob) return@LaunchedEffect
                 isRunning = false
                 lastResult = DecryptResult.Failure(ctx.getString(R.string.single_cancelled))
                 status = ctx.getString(R.string.single_cancelled)
@@ -896,6 +918,7 @@ fun DecryptScreen(state: DecryptUiState) {
                             FilterChip(
                                 selected = format == f,
                                 onClick = { format = f },
+                                enabled = !inputSwitchDisabled,
                                 label = { Text(".${f.extension}") },
                             )
                         }
@@ -918,12 +941,14 @@ fun DecryptScreen(state: DecryptUiState) {
                             FilterChip(
                                 selected = ndsFormat.extension == f.extension,
                                 onClick = { ndsFormat = ndsFormat.withExtension(f.extension) },
+                                enabled = !inputSwitchDisabled,
                                 label = { Text(".${f.extension}") },
                             )
                         }
                         FilterChip(
                             selected = ndsFormat.trimmed,
                             onClick = { ndsFormat = ndsFormat.withTrimmed(!ndsFormat.trimmed) },
+                            enabled = !inputSwitchDisabled,
                             label = { Text(stringResource(R.string.nds_trimmed)) },
                         )
                     }
@@ -951,11 +976,13 @@ fun DecryptScreen(state: DecryptUiState) {
                         FilterChip(
                             selected = !zipGrouped,
                             onClick = { zipGrouped = false },
+                            enabled = !inputSwitchDisabled,
                             label = { Text(stringResource(R.string.batch_zip_flat)) },
                         )
                         FilterChip(
                             selected = zipGrouped,
                             onClick = { zipGrouped = true },
+                            enabled = !inputSwitchDisabled,
                             label = { Text(stringResource(R.string.batch_zip_grouped)) },
                         )
                     }
@@ -968,14 +995,21 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
 
-                FormatFallbackWarning(requested = format, metadata = metadata)
+                FormatFallbackWarning(requested = requestedFormat, metadata = metadata)
 
             }
 
             Box(modifier = Modifier.fillMaxWidth())
         }
         val statusLogContent: @Composable ColumnScope.() -> Unit = {
-            if (isBatch) {
+            // A multi-item service job renders the batch view even
+            // when this state has no zip loaded (relaunched while a
+            // batch runs or after it ended).
+            val bs = batchState?.value
+            val batchJobView = isBatch ||
+                (bs is BatchState.Running && bs.total > 1) ||
+                (bs is BatchState.Done && bs.results.size > 1)
+            if (batchJobView) {
                 if (batchState?.value !is BatchState.Running && status.isNotEmpty()) {
                     Text(
                         text = status,
@@ -1219,22 +1253,22 @@ fun DecryptScreen(state: DecryptUiState) {
         previewLoading = false
     }
 
-    LaunchedEffect(incomingUriState.value) {
+    LaunchedEffect(incomingUriState.value, inputSwitchDisabled) {
         val uri = incomingUriState.value ?: return@LaunchedEffect
+        // Same gate as the pickers: while a job runs, an incoming
+        // file must not reset the UI (that would orphan the job,
+        // which resetRuntime cannot cancel). Leave it pending --
+        // this effect re-runs when the job ends and consumes it
+        // then; clearing it here would drop the open silently.
+        if (inputSwitchDisabled) return@LaunchedEffect
         try {
-            // Same gate as the pickers: while a job runs, an incoming
-            // file must not reset the UI (that would orphan the job,
-            // which resetRuntime cannot cancel). Ignore it -- the
-            // user can open the file again once the job finishes.
-            if (!inputSwitchDisabled) {
-                val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-                val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
-                when {
-                    lower.endsWith(".zip") -> acceptZip(uri, name)
-                    lower.isSupportedInputName() -> acceptSingle(uri, name)
-                    else -> {
-                        singleFileError = ctx.getString(R.string.incoming_unsupported)
-                    }
+            val name = DocumentFile.fromSingleUri(ctx, uri)?.name
+            val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
+            when {
+                lower.endsWith(".zip") -> acceptZip(uri, name)
+                lower.isSupportedInputName() -> acceptSingle(uri, name)
+                else -> {
+                    singleFileError = ctx.getString(R.string.incoming_unsupported)
                 }
             }
         } finally {

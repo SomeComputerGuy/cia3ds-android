@@ -132,6 +132,7 @@ class DecryptionService : Service() {
             _state.value = BatchState.Done(
                 items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) },
                 format,
+                ndsFormat,
             )
             stopSelf()
             return
@@ -157,7 +158,7 @@ class DecryptionService : Service() {
                 LogStream.start(this@DecryptionService, append = false)
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
                 LogStream.stop()
-                _state.value = BatchState.Done(failedResults, format)
+                _state.value = BatchState.Done(failedResults, format, ndsFormat)
                 stopForegroundCompat()
                 postDoneNotification(failedResults)
                 stopSelf()
@@ -502,7 +503,7 @@ class DecryptionService : Service() {
                 LogStream.append("")
                 LogStream.append("== batch done: ${results.size - failed} succeeded, $failed failed ==")
                 LogStream.stop()
-                _state.value = BatchState.Done(results.toList(), format)
+                _state.value = BatchState.Done(results.toList(), format, ndsFormat)
                 stopForegroundCompat()
                 postDoneNotification(results)
             } catch (e: CancellationException) {
@@ -730,6 +731,7 @@ sealed interface BatchState {
     data class Done(
         val results: List<BatchResult>,
         val requestedFormat: OutputFormat,
+        val requestedNdsFormat: NdsOutputFormat,
     ) : BatchState
 }
 
