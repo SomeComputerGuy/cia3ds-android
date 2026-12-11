@@ -300,7 +300,7 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
 	fread(_buffer, size, 1, fp);
 }
 
-#ifndef _WIN32
+#if defined(__linux__) && defined(SYS_sync_file_range)
 #ifndef SYNC_FILE_RANGE_WRITE
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
@@ -315,13 +315,13 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
  * would only queue the writeback: the pages would still be dirty at
  * the posix_fadvise below and could not be evicted. Best-effort:
  * errors are ignored. sync_file_range goes through the syscall
- * because bionic declares it only from API 26. Local patch, see
- * ../../LOCAL-PATCHES.md. */
+ * because bionic declares it only from API 26. Off Linux there is no
+ * SYS_sync_file_range (and macOS has no posix_fadvise either), so the
+ * helper is a no-op stub there and the desktop builds keep working.
+ * Local patch, see ../../LOCAL-PATCHES.md. */
 void DropCacheBehind(int fd, u64 offset, u64 len)
 {
-#ifdef SYS_sync_file_range
 	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
-#endif
 	posix_fadvise(fd, (off64_t)offset, (off64_t)len, POSIX_FADV_DONTNEED);
 }
 #else
