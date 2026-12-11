@@ -119,6 +119,20 @@ CiaKind classify_kind(const std::string &title_id_hex) {
     return CiaKind::Unknown;
 }
 
+/* The container the decrypt pipeline produces for a requested
+ * output: an NCSD when CCI/3DS output is wanted and either the
+ * input already is an NCSD (the streaming rebuild below preserves
+ * its layout) or the title is a Game (the makerom rebuild, which
+ * keeps a CIA -- with a warning -- for every other kind). One rule
+ * shared by the rebuild choices and the already-decrypted no-op
+ * check, so the produced container cannot disagree with the
+ * container that check compares the input against. */
+bool produced_is_ncsd(bool wantCci, bool is_3ds_input, CiaKind kind) {
+    if (!wantCci) return false;
+    if (is_3ds_input) return true;
+    return kind == CiaKind::Game;
+}
+
 CiaInfo run_ctrtool_info(const std::string &input_path,
                          const std::string &seeddb_path,
                          const std::string &capture_path,
@@ -680,7 +694,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         if (!info.already_decrypted || converted_already_decrypted) {
             return false;
         }
-        if (wantCci == info.is_3ds) {
+        if (produced_is_ncsd(wantCci, info.is_3ds, info.kind) == info.is_3ds) {
             sink.emit("Already decrypted, nothing to do.");
             progress.post(100, "Already decrypted, nothing to do.");
             return true;
@@ -1014,7 +1028,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
-    if (info.is_3ds && wantCci) {
+    if (info.is_3ds && produced_is_ncsd(wantCci, info.is_3ds, info.kind)) {
         if (bail_if_cancelled()) return 13;
         progress.post(80, "Rebuilding 3DS");
         sink.emit("rebuild: streaming decrypted partitions into the original NCSD layout");
@@ -1048,7 +1062,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     }
 
     if (bail_if_cancelled()) return 13;
-    bool build_ncsd = wantCci && info.kind == CiaKind::Game;
+    bool build_ncsd = produced_is_ncsd(wantCci, info.is_3ds, info.kind);
     progress.post(75, build_ncsd ? "Rebuilding 3DS" : "Rebuilding CIA");
     {
         Argv argv({
@@ -1162,8 +1176,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
     /* Clear the cancel flag like the job entry points, so a cancel
-     * left over from a previous job cannot fail this preview's carve
-     * and a cancel during it is observed. */
+     * left over from a previous job cannot leak into the next one. */
     g_cancel.store(false, std::memory_order_relaxed);
 
     std::string work = tmp_dir + "/pwork";
@@ -1210,20 +1223,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     }
     CiaKind kind = classify_kind(sniffed.title_id);
 
-    std::string ncch_input = input_for_tools;
-    bool use_n = !sniffed.is_3ds;
-    if (sniffed.is_3ds) {
-        std::vector<Partition> parts;
-        CopyOptions carve_opts;
-        carve_opts.cancelled = [&]() {
-            return g_cancel.load(std::memory_order_relaxed);
-        };
-        if (!carve_ncsd_partitions(input_for_tools, work, parts, carve_opts) || parts.empty()) {
-            return nullptr;
-        }
-        ncch_input = parts[0].path;
-    }
-
     std::string cdn_seed_hex;
     if (!sniffed.title_id.empty() && seedFetcherCallback) {
         std::string raw = seedFetcher.fetch(sniffed.title_id);
@@ -1237,12 +1236,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     {
         StdoutCapture cap(log_path);
-        Argv argv({"ctrtool"});
-        if (use_n) { argv.push("-n"); argv.push("0"); }
+        /* -n 0 selects content 0 of a CIA and partition 0 of an
+         * NCSD alike (CiaProcess/CciProcess setContentIndex), so
+         * ctrtool reads the partition in place through a substream
+         * instead of carving every partition to cache first. */
+        Argv argv({"ctrtool", "-n", "0"});
         argv.push("--exefs=" + exefs_path);
         argv.push("--seeddb=" + seeddb_path);
         if (!cdn_seed_hex.empty()) argv.push("--seed=" + cdn_seed_hex);
-        argv.push(ncch_input);
+        argv.push(input_for_tools);
         char *empty_envp[] = {nullptr};
         int rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         cap.read();
