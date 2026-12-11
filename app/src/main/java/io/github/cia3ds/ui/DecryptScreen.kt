@@ -112,7 +112,6 @@ import io.github.cia3ds.util.scanSettledZip
 import io.github.cia3ds.util.settleZipEntryVerdict
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
-import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -301,7 +300,12 @@ class DecryptUiState : ViewModel() {
     // the background. The fields above only mirror the service's
     // StateFlow back into the single-file display (see the mirror
     // effect in DecryptScreen); there is no second engine path.
-    fun startSingleAfterOutputPicked(ctx: Context, service: DecryptionService?, outUri: Uri) {
+    fun startSingleAfterOutputPicked(
+        ctx: Context,
+        service: DecryptionService?,
+        outUri: Uri,
+        inputBytes: Long,
+    ) {
         // As in startBatch: the bound service is checked before
         // anything is handed to it. The start button is disabled
         // until bound (canStart); this also covers the low-space
@@ -321,7 +325,10 @@ class DecryptUiState : ViewModel() {
                     source = BatchSource.Direct(inUri),
                     output = outUri,
                     displayName = name,
-                    inputSizeBytes = inputSizeForUri(ctx, inUri),
+                    // The size the output-pick space check already
+                    // queried for this uri in the same tap: reuse it
+                    // instead of querying the provider a second time.
+                    inputSizeBytes = inputBytes,
                     verdict = ndsVerdict,
                     isCia = name.isCiaName(),
                     isThreeDsRom = name.isThreeDsRomName(),
@@ -393,27 +400,51 @@ class DecryptUiState : ViewModel() {
     }
 
     // The pick-time multi-pick settle scan: the direct-file twin of
-    // startZipScan, sniffing each picked file once on IO and
-    // stamping its verdict on the entry. A failed sniff leaves the
-    // entry Unknown for batch prep's retry.
-    fun startMultiPickScan(ctx: Context) {
+    // startZipScan. Name and size are gathered here, on IO, alongside
+    // the sniff of each supported file -- the picker callback must
+    // not block the main thread on a provider query per picked file.
+    // The pick is split by those names, entries and skipped land
+    // together, and a failed sniff leaves the entry Unknown for
+    // batch prep's retry.
+    fun startMultiPickScan(ctx: Context, uris: List<Uri>) {
         val scanGeneration = inputGeneration
-        val toSettle = multiPickEntries
         multiPickScanning = true
         viewModelScope.launch {
             try {
-                val settled = withContext(Dispatchers.IO) {
-                    toSettle.map { entry ->
-                        val verdict = when (val sniff = sniffDirectNds(ctx, entry.uri)) {
+                val (entries, skipped) = withContext(Dispatchers.IO) {
+                    val picked = uris.map { uri ->
+                        val doc = runCatchingCancellable {
+                            DocumentFile.fromSingleUri(ctx, uri)
+                        }.getOrNull()
+                        Triple(
+                            uri,
+                            doc?.name ?: uri.lastPathSegment ?: "",
+                            doc?.length()?.takeIf { it > 0 } ?: 0L,
+                        )
+                    }
+                    val split = multiPickSplit(picked.map { it.second })
+                    val supported = split.supportedIndices.map { index ->
+                        val (uri, name, size) = picked[index]
+                        val verdict = when (val sniff = sniffDirectNds(ctx, uri)) {
                             is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
                             NdsSniffResult.NotNds -> NdsVerdict.NotNds
                             is NdsSniffResult.Failed -> NdsVerdict.Unknown
                         }
-                        entry.copy(verdict = verdict)
+                        MultiPickEntryInfo(uri, name, size, verdict)
                     }
+                    val skippedList = picked.indices
+                        .filter { it !in split.supportedIndices.toSet() }
+                        .map { index ->
+                            MultiPickSkippedInfo(
+                                picked[index].second,
+                                isZip = index in split.skippedZipIndices.toSet(),
+                            )
+                        }
+                    supported to skippedList
                 }
                 if (inputGeneration == scanGeneration) {
-                    multiPickEntries = settled
+                    multiPickEntries = entries
+                    multiPickSkipped = skipped
                 }
             } catch (t: CancellationException) {
                 throw t
@@ -793,12 +824,12 @@ fun DecryptScreen(state: DecryptUiState) {
     }
 
     // Two or more picked files: a batch of direct files, worked
-    // like a batch zip (see startBatch). Supported names become
-    // entries; a .zip inside the pick is never expanded -- it is
-    // listed as skipped, as is any unsupported name. Each entry's
-    // verdict is settled here, once, by the same sniff the preview
-    // effect runs, so the format rows read settled verdicts; a
-    // failed sniff leaves the entry Unknown for batch prep's retry.
+    // like a batch zip (see startBatch). The name+size gather, the
+    // supported/skipped split and the settle sniff all run in the
+    // IO scan (startMultiPickScan): supported names become entries,
+    // a .zip inside the pick is never expanded -- it is listed as
+    // skipped, as is any unsupported name. A failed sniff leaves
+    // the entry Unknown for batch prep's retry.
     fun acceptMultiPick(uris: List<Uri>) {
         uris.forEach { uri ->
             runCatching {
@@ -807,33 +838,10 @@ fun DecryptScreen(state: DecryptUiState) {
                 )
             }
         }
-        val picked = uris.map { uri ->
-            val doc = DocumentFile.fromSingleUri(ctx, uri)
-            Triple(
-                uri,
-                doc?.name ?: uri.lastPathSegment ?: "",
-                doc?.length()?.takeIf { it > 0 } ?: 0L,
-            )
-        }
-        val split = multiPickSplit(picked.map { it.second })
         resetForNewInput()
         singleFileError = null
         inputMode = InputMode.MultiPick
-        multiPickEntries = split.supportedIndices.map { index ->
-            val (uri, name, size) = picked[index]
-            MultiPickEntryInfo(uri, name, size)
-        }
-        multiPickSkipped = picked.indices
-            .filter { it !in split.supportedIndices.toSet() }
-            .map { index ->
-                MultiPickSkippedInfo(
-                    picked[index].second,
-                    isZip = index in split.skippedZipIndices.toSet(),
-                )
-            }
-        multiPickScanning = multiPickEntries.isNotEmpty()
-        if (!multiPickScanning) return
-        state.startMultiPickScan(ctx)
+        state.startMultiPickScan(ctx, uris)
     }
 
     // OpenMultipleDocuments: one file lands in exactly the old
@@ -876,9 +884,9 @@ fun DecryptScreen(state: DecryptUiState) {
         }
     }
 
-    fun startSingleAfterOutputPicked(outUri: Uri) {
+    fun startSingleAfterOutputPicked(outUri: Uri, inputBytes: Long) {
         requestNotificationsIfNeeded()
-        state.startSingleAfterOutputPicked(ctx, service, outUri)
+        state.startSingleAfterOutputPicked(ctx, service, outUri, inputBytes)
     }
 
     val pickOutputFile = rememberLauncherForActivityResult(
@@ -914,9 +922,10 @@ fun DecryptScreen(state: DecryptUiState) {
             val check = resolveSpaceVolumes(ctx, uri).checkFreeSpace(spaceCacheBytes, spaceDestBytes)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
+                pendingLowSpace =
+                    PendingSpaceWarning.Single(uri, inputBytes, check.available, check.needed)
             } else {
-                startSingleAfterOutputPicked(uri)
+                startSingleAfterOutputPicked(uri, inputBytes)
             }
         }
     }
@@ -996,7 +1005,12 @@ fun DecryptScreen(state: DecryptUiState) {
         val batchHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
         val batchHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
         val batchHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
-        val batchNoSettled = isBatch && !batchHasNds && !batchHas3ds
+        // An empty entry list is not "nothing settled": a multi-pick
+        // where every file was skipped by name has no entry whose
+        // verdict could settle, and the no-convertible message
+        // already covers it.
+        val batchNoSettled =
+            isBatch && entryVerdicts.isNotEmpty() && !batchHasNds && !batchHas3ds
         // A non-batch input whose verdict is still Unknown: its
         // sniff is still running (detecting) or failed. Neither
         // format row may be shown for it --
@@ -1583,7 +1597,8 @@ fun DecryptScreen(state: DecryptUiState) {
                     val w = pendingLowSpace
                     pendingLowSpace = null
                     when (w) {
-                        is PendingSpaceWarning.Single -> startSingleAfterOutputPicked(w.output)
+                        is PendingSpaceWarning.Single ->
+                            startSingleAfterOutputPicked(w.output, w.inputBytes)
                         is PendingSpaceWarning.Batch -> startBatchAfterTreePicked(w.tree)
                         null -> {}
                     }
@@ -1945,7 +1960,15 @@ sealed interface PendingSpaceWarning {
     val available: Long
     val needed: Long
 
-    data class Single(val output: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
+    // inputBytes is the size the space check already queried for
+    // the input: Continue hands it to the launch instead of
+    // querying the provider again.
+    data class Single(
+        val output: Uri,
+        val inputBytes: Long,
+        override val available: Long,
+        override val needed: Long,
+    ) : PendingSpaceWarning
     data class Batch(val tree: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
 }
 
@@ -1963,11 +1986,6 @@ private fun singleInputSizeBytes(
         InputMode.Zip -> firstZipEntrySize
         else -> 0L
     }
-}
-
-private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
-    "file" -> uri.path?.let { File(it).length() } ?: 0L
-    else -> DocumentFile.fromSingleUri(ctx, uri)?.length()?.takeIf { it > 0 } ?: 0L
 }
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
