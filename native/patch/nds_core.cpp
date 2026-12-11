@@ -159,12 +159,15 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
 
 /* nds_sniff_fd, optionally handing the caller the 0x4000-byte header
  * the sniff read (hdr_out, when non-NULL), so a caller that goes on
- * to transform the file through the same fd need not re-read it.
- * want_modcrypt gates the modcrypt detect pass below: a caller that
- * will not read out.modcrypt (nds_process_staged without the
- * modcrypt op) skips the AES+SHA1 pass over the ARM9i/ARM7i
- * binaries, and out.modcrypt stays at its NONE default. */
+ * to transform the file through the same fd need not re-read it,
+ * and the modcrypt descriptors the detect pass used (areas_out,
+ * when non-NULL; zeroed when no detect ran), so that caller need
+ * not re-derive them. want_modcrypt gates the modcrypt detect pass
+ * below: a caller that will not read out.modcrypt (a process entry
+ * without the modcrypt op) skips the AES+SHA1 pass over the
+ * ARM9i/ARM7i binaries, and out.modcrypt stays at its NONE default. */
 static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
+                             struct NdsModcryptArea *areas_out,
                              bool want_modcrypt) {
     out = NdsInfo{};
     if (fd < 0) return 22;
@@ -206,12 +209,13 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
-    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) { out.truncated = true; return 22; }
+    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) return 22;
     if (hdr_out) memcpy(hdr_out, hdr, 0x4000);
 
     if (out.arm9_rom_offset >= 0x4000) {
+        if (st.st_size < 0x4008) { out.truncated = true; return 22; }
         uint8_t words[8];
-        if (!pread_full(fd, words, sizeof(words), 0x4000)) { out.truncated = true; return 22; }
+        if (!pread_full(fd, words, sizeof(words), 0x4000)) return 22;
         uint32_t w0 = rd_u32_le(words);
         uint32_t w1 = rd_u32_le(words + 4);
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
@@ -225,19 +229,22 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
 
     out.banner_title = banner_title(fd, rd_u32_le(hdr + 0x68), out.file_size);
 
-    struct NdsModcryptArea areas[2];
-    if (want_modcrypt && (unitcode & 2) != 0 && nds_modcrypt_areas(hdr, areas) > 0) {
+    struct NdsModcryptArea areas[2] = {};
+    if (want_modcrypt && (unitcode & 2) != 0) {
         /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
          * binaries say which state the areas are in; digests matching
          * neither form (homebrew) report unknown. */
-        enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
-        if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
-                                      &state) == 0) {
-            out.modcrypt = state;
-        } else {
-            out.modcrypt = NDS_MODCRYPT_STATE_UNKNOWN;
+        if (nds_modcrypt_areas(hdr, areas) > 0) {
+            enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
+            if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
+                                          &state) == 0) {
+                out.modcrypt = state;
+            } else {
+                out.modcrypt = NDS_MODCRYPT_STATE_UNKNOWN;
+            }
         }
     }
+    if (areas_out) memcpy(areas_out, areas, sizeof(areas));
 
     uint32_t used = rd_u32_le(hdr + 0x80);
     if ((unitcode & 2) && rd_u32_le(hdr + 0x210) != 0) {
@@ -268,16 +275,8 @@ static int nds_sniff_fd_impl(int fd, NdsInfo &out, uint8_t *hdr_out,
     return 0;
 }
 
-int nds_sniff_fd(int fd, NdsInfo &out) {
-    return nds_sniff_fd_impl(fd, out, nullptr, true);
-}
-
-int nds_sniff_path(const char *path, NdsInfo &out) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 22;
-    int rc = nds_sniff_fd(fd, out);
-    close(fd);
-    return rc;
+int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt) {
+    return nds_sniff_fd_impl(fd, out, nullptr, nullptr, want_modcrypt);
 }
 
 bool nds_banner_icon_fd(int fd, uint32_t *out_argb) {
@@ -326,14 +325,6 @@ bool nds_banner_icon_fd(int fd, uint32_t *out_argb) {
     return true;
 }
 
-bool nds_banner_icon_path(const char *path, uint32_t *out_argb) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
-    bool ok = nds_banner_icon_fd(fd, out_argb);
-    close(fd);
-    return ok;
-}
-
 const char *nds_secure_state_name(enum NdsSecureState state) {
     switch (state) {
         case NDS_SECURE_ENCRYPTED: return "encrypted";
@@ -378,7 +369,7 @@ std::string nds_format_info(const NdsInfo &info) {
     return out;
 }
 
-int nds_process_staged(const char *path, int ops,
+int nds_process_staged(const char *path, int ops, const NdsInfo *info_in,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
                        const std::function<bool()> &cancelled) {
@@ -396,9 +387,12 @@ int nds_process_staged(const char *path, int ops,
     }
 
     /* The staged file is opened once, O_RDWR, and every step below
-     * works through this fd and the header snapshot the sniff took
-     * from it; the only other open is inside the vendored
-     * DecryptSecureArea, which keeps its path argument. */
+     * works through this fd and the header snapshot taken from it;
+     * the only other open is inside the vendored
+     * DecryptSecureArea, which keeps its path argument. With a
+     * caller-supplied info the snapshot is one pread and the info's
+     * fields are trusted as the caller's sniff of this same file;
+     * without one the sniff below fills both from this fd. */
     FdGuard staged_fd;
     staged_fd.fd = open(path, O_RDWR);
     if (staged_fd.fd < 0) {
@@ -409,15 +403,24 @@ int nds_process_staged(const char *path, int ops,
 
     uint8_t hdr[0x4000];
     NdsInfo info;
-    int rc = nds_sniff_fd_impl(fd, info, hdr,
-                               (ops & NDS_OP_MODCRYPT_DECRYPT) != 0);
-    if (rc == 20) {
-        emit("ERR: not an NDS/DSi ROM");
-        return 20;
-    }
-    if (rc != 0) {
-        emit("ERR: cannot read the file (short file?)");
-        return 22;
+    struct NdsModcryptArea modcrypt_areas[2] = {};
+    if (info_in) {
+        info = *info_in;
+        if (!pread_full(fd, hdr, sizeof(hdr), 0)) {
+            emit("ERR: cannot read the file (short file?)");
+            return 22;
+        }
+    } else {
+        int rc = nds_sniff_fd_impl(fd, info, hdr, modcrypt_areas,
+                                   (ops & NDS_OP_MODCRYPT_DECRYPT) != 0);
+        if (rc == 20) {
+            emit("ERR: not an NDS/DSi ROM");
+            return 20;
+        }
+        if (rc != 0) {
+            emit("ERR: cannot read the file (short file?)");
+            return 22;
+        }
     }
 
     /* A file shorter than the used size its own header claims is a
@@ -427,7 +430,7 @@ int nds_process_staged(const char *path, int ops,
     if (info.trim_size > info.file_size) {
         emit("ERR: file is shorter than the used size in its header "
              "(truncated dump?)");
-        return 22;
+        return 23;
     }
 
     /* Validate the rest before mutating anything. */
@@ -460,15 +463,12 @@ int nds_process_staged(const char *path, int ops,
      * below is skipped and the file is left untrimmed, so Trimmed
      * output formats still produce a copy. */
 
-    /* The modcrypt descriptors are read and validated once, from
-     * the sniff's header snapshot, and the same pair is handed to
-     * the modcrypt pass below. */
-    struct NdsModcryptArea modcrypt_areas[2];
+    /* The modcrypt areas are sanity-checked once, here: the pair
+     * parsed from the header snapshot, or (fallback sniff) handed
+     * out by that sniff. A ROM with no areas already returned 21
+     * above (modcrypt NONE), so only sanity remains. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
-        if (nds_modcrypt_areas(hdr, modcrypt_areas) == 0) {
-            emit("ERR: this ROM has no modcrypt areas");
-            return 21;
-        }
+        if (info_in) nds_modcrypt_areas(hdr, modcrypt_areas);
         if (!nds_modcrypt_areas_sane(modcrypt_areas, info.file_size,
                                      info.arm9_rom_offset >= 0x4000)) {
             emit("ERR: a modcrypt area overlaps the header or the "
@@ -483,18 +483,18 @@ int nds_process_staged(const char *path, int ops,
      * the static area, exactly as ndstool -sd does, except on DSi
      * titles: ndstool zeroes 0x200..0x4000 as part of the NDS static
      * area, which on a DSi ROM holds the DSi header extension
-     * (modcrypt descriptors, HMACs, RSA signature). Those bytes are
-     * saved before the op and restored after it, so a DSi title keeps
-     * its extension; see the extended-header layout in ndstool's
-     * header.h. Modcrypt below reads the preserved fields. */
-    std::vector<uint8_t> dsi_ext;
-    if ((info.unitcode & 2) && (ops & NDS_OP_SECURE_DECRYPT) &&
-        info.secure != NDS_SECURE_DECRYPTED) {
-        dsi_ext.assign(hdr + 0x200, hdr + 0x200 + 0xE00);
-    }
+     * (modcrypt descriptors, HMACs, RSA signature). The hdr snapshot
+     * above still holds those bytes (DecryptSecureArea works
+     * through its own FILE*, and fix_header_crc below touches only
+     * 0x15E/0x15F), so they are restored from it after the op; see
+     * the extended-header layout in ndstool's header.h. Modcrypt
+     * below reads the preserved fields. */
+    bool save_dsi_ext = (info.unitcode & 2) &&
+                        (ops & NDS_OP_SECURE_DECRYPT) &&
+                        info.secure != NDS_SECURE_DECRYPTED;
     auto restore_dsi_ext = [&]() -> bool {
-        if (dsi_ext.empty()) return true;
-        return pwrite_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200);
+        if (!save_dsi_ext) return true;
+        return pwrite_full(fd, hdr + 0x200, 0xE00, 0x200);
     };
     if (ops & NDS_OP_SECURE_DECRYPT) {
         if (info.secure == NDS_SECURE_DECRYPTED) {
