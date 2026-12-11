@@ -157,10 +157,13 @@ class DecryptUiState : ViewModel() {
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
-    // The formats the current/last job was launched with: completion
-    // rendering reads these, never the live chips above.
+    // The 3DS format the current/last job was launched with:
+    // completion rendering (the format-fallback warning) reads
+    // this, never the live chip above. The launched NDS format
+    // needs no mirror here: completion rendering reads it
+    // straight off the service's BatchState.Done, and nothing
+    // reads it while a job runs.
     var requestedFormat by mutableStateOf(OutputFormat.Cia)
-    var requestedNdsFormat by mutableStateOf(NdsOutputFormat.Nds)
     var ndsVerdict by mutableStateOf<NdsVerdict>(NdsVerdict.Unknown)
     // Why the current input's sniff failed, while its verdict is
     // still Unknown; null once a sniff settles or a new input
@@ -191,18 +194,38 @@ class DecryptUiState : ViewModel() {
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
     val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
+    // The service log lines currently mirrored below the header
+    // in logLines: the panel invariant is header lines, then
+    // exactly these. Tracking them lets a publish that did not
+    // change the log skip the panel rebuild (and its header
+    // restamp) entirely.
+    var mirroredLog: List<String> = emptyList()
 
     // Every cleared log starts again from the session header.
     fun resetLog() {
         logLines.clear()
         logLines.addAll(SessionInfo.header())
+        mirroredLog = emptyList()
+    }
+
+    // Replace the mirrored log body under the existing header.
+    // The header is stamped once per job (at launch by
+    // startSingleAfterOutputPicked's resetLog, or by the initial
+    // header above when a running job is adopted after relaunch),
+    // so it does not churn its Started/RAM/storage lines on every
+    // progress publish.
+    fun replaceLogBody(lines: List<String>) {
+        if (lines == mirroredLog) return
+        val headerSize = logLines.size - mirroredLog.size
+        while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
+        logLines.addAll(lines)
+        mirroredLog = lines
     }
 
     fun resetRuntime() {
         isRunning = false
         singleJob = false
         requestedFormat = OutputFormat.Cia
-        requestedNdsFormat = NdsOutputFormat.Nds
         preparingBatch = false
         runningJob?.cancel()
         runningJob = null
@@ -229,6 +252,11 @@ class DecryptUiState : ViewModel() {
         ndsVerdict = NdsVerdict.Unknown
         ndsSniffError = null
         previewLoading = false
+        // The pending warning names this input's output Uri and
+        // its available/needed numbers; a new input must not
+        // inherit either (the incoming-intent path can accept a
+        // file while the dialog is up).
+        pendingLowSpace = null
         resetRuntime()
     }
 
@@ -343,7 +371,6 @@ class DecryptUiState : ViewModel() {
         metadata = DecryptMetadata()
         resetLog()
         requestedFormat = format
-        requestedNdsFormat = ndsFormat
         boundService.startBatch(listOf(item), format, ndsFormat)
     }
 
@@ -556,7 +583,6 @@ class DecryptUiState : ViewModel() {
                     return@launch
                 }
                 requestedFormat = capturedFormat
-                requestedNdsFormat = capturedNdsFormat
                 boundService.startBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
@@ -605,7 +631,6 @@ fun DecryptScreen(state: DecryptUiState) {
     var format by state::format
     var ndsFormat by state::ndsFormat
     var requestedFormat by state::requestedFormat
-    var requestedNdsFormat by state::requestedNdsFormat
     var zipGrouped by state::zipGrouped
 
     var isRunning by state::isRunning
@@ -657,22 +682,24 @@ fun DecryptScreen(state: DecryptUiState) {
                 if (bs.total != 1) return@LaunchedEffect
                 state.singleJob = true
                 isRunning = true
+                // Adopt the launched format too: a job adopted
+                // after relaunch never went through a launch
+                // here, so without this the fallback warning
+                // below would read the Cia default until Done.
+                requestedFormat = bs.requestedFormat
                 percent = bs.currentPercent
                 if (bs.statusMessage.isNotEmpty()) status = bs.statusMessage
                 metadata = bs.currentMetadata
-                state.resetLog()
-                logLines.addAll(bs.currentLog)
+                state.replaceLogBody(bs.currentLog)
             }
             is BatchState.Done -> {
                 if (!state.singleJob && inputMode != InputMode.None) return@LaunchedEffect
                 val r = bs.results.singleOrNull() ?: return@LaunchedEffect
                 requestedFormat = bs.requestedFormat
-                requestedNdsFormat = bs.requestedNdsFormat
                 isRunning = false
                 lastResult = r.result
                 metadata = r.metadata
-                state.resetLog()
-                logLines.addAll(r.log)
+                state.replaceLogBody(r.log)
                 status = when (val result = r.result) {
                     is DecryptResult.Success -> {
                         // The input was already decrypted and this
@@ -715,7 +742,10 @@ fun DecryptScreen(state: DecryptUiState) {
                 lastResult = DecryptResult.Cancelled
                 status = ctx.getString(R.string.single_cancelled)
                 val cancelledLine = ctx.getString(R.string.log_cancelled_by_user)
-                if (logLines.lastOrNull() != cancelledLine) logLines += cancelledLine
+                if (logLines.lastOrNull() != cancelledLine) {
+                    logLines += cancelledLine
+                    state.mirroredLog = state.mirroredLog + cancelledLine
+                }
             }
             BatchState.Idle -> {}
         }

@@ -146,7 +146,11 @@ class DecryptionService : Service() {
         lock.setReferenceCounted(false)
         lock.acquire(WAKE_LOCK_TIMEOUT_MS)
         wakeLock = lock
-        _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
+        _state.value = BatchState.Running(
+            0, items.size, "", emptyList(), emptyList(),
+            requestedFormat = format,
+            requestedNdsFormat = ndsFormat,
+        )
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
             val engine = try {
@@ -202,6 +206,8 @@ class DecryptionService : Service() {
                             currentPercent = currentPercent,
                             currentMetadata = currentMetadata,
                             statusMessage = currentStatus,
+                            requestedFormat = format,
+                            requestedNdsFormat = ndsFormat,
                         )
                     }
                     publish()
@@ -727,6 +733,8 @@ sealed interface BatchState {
         val currentPercent: Int = 0,
         val currentMetadata: DecryptMetadata = DecryptMetadata(),
         val statusMessage: String = "",
+        val requestedFormat: OutputFormat,
+        val requestedNdsFormat: NdsOutputFormat,
     ) : BatchState
     data class Done(
         val results: List<BatchResult>,
