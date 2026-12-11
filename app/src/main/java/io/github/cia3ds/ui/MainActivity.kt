@@ -3,6 +3,7 @@ package io.github.cia3ds.ui
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -158,38 +159,45 @@ private enum class Screen { Decrypt, Settings, About }
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
 // The top bar's log icon: a menu to save or copy the latest job
-// log. Both read LogStream's readable file (the current job's log
-// once it holds more than the session header, else the previous
-// process's log), so this needs nothing from the Decrypt screen's
-// state. The items are disabled while there is no log yet.
+// log. Opening the menu resolves LogStream's readable file once
+// (the current job's log when it exists and is non-empty, else the
+// previous process's log); Save and Copy then read that same file,
+// so the file saved is the file that enabled the item. The items
+// are disabled while there is no log yet, and a failed save or
+// copy is reported instead of failing silently.
 @Composable
 private fun LogMenu() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
-    var hasLog by remember { mutableStateOf(false) }
+    var logFile by remember { mutableStateOf<java.io.File?>(null) }
+    fun showLogError(detail: String) {
+        Toast.makeText(ctx, ctx.getString(R.string.error_generic, detail), Toast.LENGTH_LONG).show()
+    }
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val src = LogStream.readableFile(ctx)
-                    if (src.exists()) {
-                        ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
-                            src.inputStream().use { it.copyTo(os) }
-                        }
-                    }
+                val src = logFile
+                val saved = src != null && runCatching {
+                    val os = ctx.contentResolver.openOutputStream(uri, "wt")
+                        ?: error("no output stream")
+                    os.use { out -> src.inputStream().use { it.copyTo(out) } }
+                }.isSuccess
+                if (!saved) {
+                    withContext(Dispatchers.Main) { showLogError("could not save log") }
                 }
             }
         }
     }
     Box {
         IconButton(onClick = {
-            hasLog = false
+            logFile = null
             expanded = true
             scope.launch(Dispatchers.IO) {
-                hasLog = LogStream.readableFile(ctx).let { it.exists() && it.length() > 0 }
+                val f = LogStream.readableFile(ctx)
+                logFile = if (f.exists() && f.length() > 0) f else null
             }
         }) {
             Icon(
@@ -200,7 +208,7 @@ private fun LogMenu() {
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.log_save)) },
-                enabled = hasLog,
+                enabled = logFile != null,
                 onClick = {
                     expanded = false
                     val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
@@ -210,24 +218,29 @@ private fun LogMenu() {
             )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.log_copy)) },
-                enabled = hasLog,
+                enabled = logFile != null,
                 onClick = {
                     expanded = false
+                    val src = logFile
                     scope.launch {
-                        val text = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val f = LogStream.readableFile(ctx)
-                                java.io.RandomAccessFile(f, "r").use { raf ->
-                                    val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                    raf.seek(start)
-                                    val buf = ByteArray((raf.length() - start).toInt())
-                                    raf.readFully(buf)
-                                    String(buf, Charsets.UTF_8)
-                                }
-                            }.getOrNull()
-                        } ?: return@launch
-                        ctx.getSystemService(android.content.ClipboardManager::class.java)
-                            ?.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                        val text = src?.let { f ->
+                            withContext(Dispatchers.IO) {
+                                runCatching {
+                                    java.io.RandomAccessFile(f, "r").use { raf ->
+                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                        raf.seek(start)
+                                        val buf = ByteArray((raf.length() - start).toInt())
+                                        raf.readFully(buf)
+                                        String(buf, Charsets.UTF_8)
+                                    }
+                                }.getOrNull()
+                            }
+                        }
+                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                        val copied = text != null && clipboard != null && runCatching {
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                        }.isSuccess
+                        if (!copied) showLogError("could not copy log")
                     }
                 },
             )

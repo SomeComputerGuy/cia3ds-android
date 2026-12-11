@@ -38,34 +38,25 @@ object LogStream {
         }
     }
 
-    // The log Save/Copy should offer: the current job's log once
-    // it holds more than the session header, else the previous
-    // log, else the current file (which may not exist yet).
+    // The log Save/Copy should offer: the current job's log when it
+    // exists and is non-empty, else the previous log, else the
+    // current file (which may not exist yet).
     @Synchronized
     fun readableFile(ctx: Context): File {
         val cur = file(ctx)
-        if (cur.exists() && cur.length() > 0 && !isHeaderOnly(cur)) return cur
+        if (cur.exists() && cur.length() > 0) return cur
         val prev = previousFile(ctx)
         if (prev.exists() && prev.length() > 0) return prev
         return cur
     }
 
-    private fun isHeaderOnly(f: File): Boolean {
-        val headerLines = SessionInfo.header().size
-        return runCatching {
-            f.bufferedReader().useLines { lines ->
-                lines.take(headerLines + 1).count() <= headerLines
-            }
-        }.getOrDefault(false)
-    }
-
     @Synchronized
-    fun start(ctx: Context, append: Boolean = false) {
+    fun start(ctx: Context) {
         runCatching { writer?.flush(); writer?.close() }
         val f = file(ctx)
         runCatching { f.parentFile?.mkdirs() }
-        writer = runCatching { PrintWriter(FileWriter(f, append), false) }.getOrNull()
-        if (!append) SessionInfo.header().forEach { line -> this.append(line) }
+        writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
+        SessionInfo.header().forEach { line -> this.append(line) }
     }
 
     @Synchronized
