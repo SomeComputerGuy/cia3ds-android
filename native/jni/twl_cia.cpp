@@ -82,8 +82,12 @@ int twl_cia_extract_srl(const std::string &cia_path,
 
     /* ctrtool writes "<prefix>.<index:04x>.<content id:08x>" files next
      * to the prefix. A TWL CIA carries one content (the SRL at index
-     * 0), so require exactly that file: anything else extracted (or
-     * nothing) is an extraction failure, not a guess. */
+     * 0), so require exactly one c.0000.* file (the fresh-prefix
+     * precondition is in twl_cia.h): none, or several (e.g. a stale
+     * c.0000.<old id> beside this run's file), is an extraction
+     * failure, not a guess. Files at other indices (c.0001.* and up)
+     * are ignored by design -- content 0 is the title, and it is
+     * hash-verified below before anything uses it. */
     std::string found;
     int matches = 0;
     DIR *d = opendir(work_dir.c_str());

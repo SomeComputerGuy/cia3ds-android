@@ -15,8 +15,9 @@
  * The exponent is a raw byte from the picked file, so it is validated
  * here, once: exponents above 24 are rejected instead of shifting by
  * an unchecked amount (undefined behaviour past the width). Real
- * NCSD media units are far below the limit. JNI-free on purpose so
- * the parse can be host-tested against real headers. */
+ * NCSD media units are far below the limit. JNI-free on purpose:
+ * cia3ds_jni.cpp needs only the parse, with no JNI types in the
+ * header. */
 
 struct NcsdPartitionEntry {
     uint32_t offset_blocks;

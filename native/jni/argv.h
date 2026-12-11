@@ -9,8 +9,8 @@
  * char** over them, with size() as the argc (the terminator is not
  * counted). Shared by cia3ds_jni.cpp and twl_cia.cpp so both callers
  * build argv the same way. Kept out of jni_util.h on purpose: it is
- * JNI-free, and twl_cia.cpp must stay buildable in the host test
- * build, which has no JNI headers. */
+ * JNI-free, and twl_cia.cpp (which takes a Log, not JNI types) needs
+ * no JNI headers for it. */
 class Argv {
 public:
     explicit Argv(std::initializer_list<std::string> list) : owned_(list) {

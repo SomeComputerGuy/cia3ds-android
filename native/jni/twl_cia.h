@@ -14,7 +14,13 @@
  * An empty expected hash is an extraction failure, not a skipped
  * check: this re-hash is the only hard content gate (ctrtool runs
  * without --verify), so an unverifiable extraction is refused.
- * work_dir must exist. cancelled may be null. Returns 0 on success,
+ * work_dir must exist and hold no c.* files from an earlier
+ * ctrtool --contents run: the extraction scan counts c.0000.*
+ * files, so a stale one from a reused dir reads as a second title
+ * content. Callers pass a dir just cleared by prepare_work_dir
+ * (jni_util.h, called in nds_jni.cpp before every extraction);
+ * other files in the dir (a staged input, tool.log) are fine.
+ * cancelled may be null. Returns 0 on success,
  * 13 when cancelled, 22 on IO error and 24 when the extraction or
  * the hash verification failed. */
 int twl_cia_extract_srl(const std::string &cia_path,

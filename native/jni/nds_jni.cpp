@@ -48,8 +48,9 @@ bool fd_is_regular(int fd) {
  * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
  * rest. Truncated is a ROM with a valid header whose sniff stopped
  * early (family filled, rc 22): the info tails still report it,
- * process refuses it as unreadable. Each edge maps the kind to its
- * own return code or result exactly once. */
+ * process refuses it as unreadable. The two helpers below map a
+ * kind to its info outcome / process return code exactly once --
+ * every edge calls them instead of switching on the kind itself. */
 enum class InputKind { Rom, Twl, NotRom, IoError, Truncated };
 
 struct SniffedInput {
@@ -65,6 +66,55 @@ InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
         return info.family.empty() ? InputKind::IoError : InputKind::Truncated;
     }
     return InputKind::Rom;
+}
+
+/* The one kind -> info-outcome mapping. NotRom is null (the settled
+ * not-a-ROM verdict the caller may fall through to the 3DS engine
+ * with) -- except from an extracted TWL SRL, where the metadata
+ * sniff already settled this as a DSiWare CIA, so a non-ROM SRL is
+ * a failed sniff instead. Truncated still reports what was found;
+ * IoError (and Twl, which info edges branch on first) is failed. */
+enum class InfoOutcome { NotRom, Report, Failed };
+
+InfoOutcome info_outcome_for_kind(InputKind kind, bool from_twl_srl) {
+    if (kind == InputKind::Rom || kind == InputKind::Truncated) {
+        return InfoOutcome::Report;
+    }
+    if (kind == InputKind::NotRom && !from_twl_srl) {
+        return InfoOutcome::NotRom;
+    }
+    return InfoOutcome::Failed;
+}
+
+/* The one kind -> process-rc mapping for nativeProcessNds: 0 when
+ * the job may proceed (Rom, or Twl before extraction), 20 for
+ * NotRom and 22 for IoError/Truncated everywhere -- including the
+ * post-extraction SRL re-sniff, where an unreadable extracted file
+ * is an IO error, not a not-a-ROM verdict (the header's rc table
+ * above; Kotlin shows different messages for 20 and 22).
+ * Truncated is rejected here at every edge: nds_process_staged
+ * would reject the same sniff with 22 anyway, so accepting it past
+ * this check could never have led to a successful job. Logs the
+ * reason and returns the rc to return, or 0 with nothing logged. */
+int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
+    switch (kind) {
+        case InputKind::Rom:
+        case InputKind::Twl:
+            return 0;
+        case InputKind::NotRom:
+            sink.emit(from_twl_srl
+                          ? "ERR: the title inside this CIA is not a DS/DSi ROM"
+                          : "ERR: not an NDS/DSi ROM");
+            return 20;
+        case InputKind::IoError:
+        case InputKind::Truncated:
+            sink.emit(from_twl_srl
+                          ? "ERR: the title inside this CIA could not be read "
+                            "(short file?)"
+                          : "ERR: cannot read the input (short file?)");
+            return 22;
+    }
+    return 22;
 }
 
 SniffedInput sniff_input_fd(int fd) {
@@ -184,9 +234,13 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
  * what was found; IoError reports failed instead of a confident
  * not-NDS. Twl never reaches here (callers branch on it first). */
 jobject make_info_result_from_fd(JNIEnv *env, int fd, const SniffedInput &in) {
-    if (in.kind == InputKind::NotRom) return nullptr;
-    if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
-        return make_failed_nds_info_result(env);
+    switch (info_outcome_for_kind(in.kind, false)) {
+        case InfoOutcome::NotRom:
+            return nullptr;
+        case InfoOutcome::Failed:
+            return make_failed_nds_info_result(env);
+        case InfoOutcome::Report:
+            break;
     }
     uint32_t pixels[32 * 32];
     bool has_icon = nds_banner_icon_fd(fd, pixels);
@@ -202,7 +256,7 @@ jobject make_info_result_from_fd(JNIEnv *env, int fd, const SniffedInput &in) {
 jobject make_info_result_from_twl_srl(JNIEnv *env,
                                       const std::string &srl_path) {
     SniffedInput in = sniff_input_path(srl_path.c_str());
-    if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
+    if (info_outcome_for_kind(in.kind, true) != InfoOutcome::Report) {
         return make_failed_nds_info_result(env);
     }
     uint32_t pixels[32 * 32];
@@ -388,13 +442,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
-        if (in.kind == InputKind::NotRom) {
-            sink.emit("ERR: not an NDS/DSi ROM");
-            return 20;
-        }
-        if (in.kind == InputKind::IoError || in.kind == InputKind::Truncated) {
-            sink.emit("ERR: cannot read the input (short file?)");
-            return 22;
+        if (int rc = reject_input_kind(sink, in.kind, false); rc != 0) {
+            return rc;
         }
         if (is_twl) emit_twl_meta(meta);
     }
@@ -429,16 +478,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
-        if (is_twl) {
-            emit_twl_meta(meta);
-        } else if (in.kind == InputKind::NotRom) {
-            sink.emit("ERR: not an NDS/DSi ROM");
-            return 20;
-        } else if (in.kind == InputKind::IoError ||
-                   in.kind == InputKind::Truncated) {
-            sink.emit("ERR: cannot read the input (short file?)");
-            return 22;
+        if (int rc = reject_input_kind(sink, in.kind, false); rc != 0) {
+            return rc;
         }
+        if (is_twl) emit_twl_meta(meta);
     }
 
     std::string staged;
@@ -464,9 +507,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         }
         SniffedInput in = sniff_input_path(staged.c_str());
         info = in.info;
-        if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
-            sink.emit("ERR: the title inside this CIA is not a DS/DSi ROM");
-            return 20;
+        if (int rc = reject_input_kind(sink, in.kind, true); rc != 0) {
+            return rc;
         }
         sink.emitf("META: title_id=%s", meta.title_id.c_str());
         sink.emitf("META: kind=TWL");
