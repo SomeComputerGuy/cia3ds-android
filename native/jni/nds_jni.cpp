@@ -1,5 +1,5 @@
 /* JNI surface for NDS/DSi ROMs. The actual transforms live in
- * patch/nds_core.cpp (shared with the host test driver); this file is
+ * patch/nds_core.cpp; this file is
  * the staging/progress/log plumbing around them, mirroring
  * cia3ds_jni.cpp. Return codes (0 ok, 13 cancelled,
  * 20 not an NDS/DSi ROM, 21 op not applicable, 22 IO error,
@@ -494,7 +494,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "
                "used=%llu file=%llu",
                info.family.c_str(), info.title.c_str(), info.gamecode.c_str(),
-               info.secure.c_str(), info.modcrypt.c_str(),
+               nds_secure_state_name(info.secure),
+               nds_modcrypt_state_name(info.modcrypt),
                (unsigned long long)info.used_size,
                (unsigned long long)info.file_size);
 
@@ -503,7 +504,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         progress.post(40 + pct * 45 / 100, "Processing");
     };
     int rc = nds_process_staged(staged.c_str(), (int)ops,
-                                core_log, core_progress, cancelled, nullptr);
+                                core_log, core_progress, cancelled);
     if (rc == 13) {
         sink.emit("Cancelled by user.");
         return 13;

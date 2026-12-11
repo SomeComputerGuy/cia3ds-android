@@ -15,6 +15,8 @@
  */
 #include "nds_modcrypt.h"
 
+#include "io_util.h"
+
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
@@ -38,11 +40,6 @@
 #define HEADER_ARM9_OFFSET 0x20u
 #define SECURE_AREA_OFFSET 0x4000u
 #define SECURE_AREA_SIZE 0x4000u
-
-static uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 
 /* 128-bit addition over little-endian bytes (byte 0 is least
  * significant), as in GBATEK's "Key = ((Key_X XOR Key_Y) + const)". */
@@ -204,13 +201,18 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
             }
             for (size_t off = 0; off < want; off += 16) {
                 uint8_t stream[16];
-                mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, ctr, stream);
+                if (mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, ctr,
+                                          stream) != 0) {
+                    rc = EIO;
+                    break;
+                }
                 size_t block = want - off < 16 ? want - off : 16;
                 for (size_t j = 0; j < block; j++) {
                     buf[off + j] ^= stream[15 - j];
                 }
                 increment_be128(ctr);
             }
+            if (rc != 0) break;
             if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
                 fwrite(buf, 1, want, f) != want || fflush(f) != 0) {
                 rc = EIO;
@@ -263,18 +265,6 @@ static const uint8_t kHmacSha1Key[64] = {
     0x32, 0x67, 0x8D, 0xFE, 0xCA, 0x83, 0x64, 0x98,
     0xAC, 0xFD, 0x3E, 0x37, 0x87, 0x46, 0x58, 0x24,
 };
-
-static int pread_full(int fd, void *buf, size_t n, uint64_t off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
-        got += (size_t)r;
-    }
-    return 0;
-}
 
 /* The HMAC-SHA1 runs through mbedtls_md_hmac_* (the 64-byte key above
  * is exactly the SHA1 block size); only the key itself is ndstool's. */
@@ -333,7 +323,7 @@ static int binary_digest_matches(int fd, const uint8_t *header,
     uint32_t remaining = region_size;
     while (remaining > 0 && rc == 0) {
         size_t want = remaining < HMAC_CHUNK ? remaining : HMAC_CHUNK;
-        if (pread_full(fd, buf, want, pos) != 0) {
+        if (!pread_full(fd, buf, want, pos)) {
             rc = -1;
             break;
         }
@@ -355,7 +345,12 @@ static int binary_digest_matches(int fd, const uint8_t *header,
                 size_t done = 0;
                 while (done < seg_len) {
                     uint8_t stream[16];
-                    mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT, ctr, stream);
+                    if (mbedtls_aes_crypt_ecb(aes, MBEDTLS_AES_ENCRYPT, ctr,
+                                              stream) != 0) {
+                        mbedtls_md_free(&stored);
+                        mbedtls_md_free(&decrypted);
+                        return -1;
+                    }
                     size_t avail = 16 - intra;
                     size_t take = seg_len - done < avail ? seg_len - done : avail;
                     for (size_t j = 0; j < take; j++) {

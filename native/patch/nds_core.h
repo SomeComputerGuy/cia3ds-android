@@ -4,12 +4,21 @@
 #include <functional>
 #include <string>
 
+#include "nds_modcrypt.h"
+
 /* Shared NDS/DSi core: header sniffing and in-place transforms on a
- * staged copy of the ROM. Used by the JNI layer (nds_jni.cpp) and by
- * the host test driver; contains no JNI. Operation bits and return
+ * staged copy of the ROM. Used by the JNI layer (nds_jni.cpp);
+ * contains no JNI. Operation bits and return
  * codes (0 ok, 13 cancelled, 20 not an NDS/DSi ROM,
  * 21 op not applicable, 22 IO error, 23 secure-area verification
  * failed). */
+
+/* Secure-area state, from the first two words at 0x4000. */
+enum NdsSecureState {
+    NDS_SECURE_NONE = 0,     /* no secure area (homebrew/multiboot) */
+    NDS_SECURE_ENCRYPTED,
+    NDS_SECURE_DECRYPTED,
+};
 
 struct NdsInfo {
     std::string family;        // "nds" | "dsi-enhanced" | "dsi-only"
@@ -17,11 +26,12 @@ struct NdsInfo {
     std::string gamecode;      // header 0x0C
     std::string maker;         // header 0x10
     std::string banner_title;  // English banner title, lines but the last
-    std::string secure;        // "encrypted" | "decrypted" | "none"
-    std::string modcrypt;      // "encrypted" | "decrypted" | "unknown" |
-                               // "none" (unknown = header HMAC digests
-                               // match neither the stored nor the
-                               // decrypted ARM9i/ARM7i bytes)
+    enum NdsSecureState secure = NDS_SECURE_NONE;
+    /* UNKNOWN is the provisional value (header HMAC digests match
+     * neither the stored nor the decrypted ARM9i/ARM7i bytes); NONE
+     * means modcrypt is disabled or has no areas, so the two states
+     * are told apart by this field alone. */
+    enum NdsModcryptState modcrypt = NDS_MODCRYPT_STATE_NONE;
     uint64_t used_size = 0;    // header used size (0x210 or 0x80 rule;
                                // file_size when trim is unavailable)
     uint64_t file_size = 0;
@@ -31,17 +41,11 @@ struct NdsInfo {
                                // the 0x88 Download Play signature block
                                // when one follows it
     bool trim_available = false;
-    bool modcrypt_present = false;
     bool header_crc_ok = true;   // stored header CRC (0x15E) matches the
                                  // computed one; process warns and
-                                 // recomputes it in the output when it
-                                 // does not (info never rejects on it)
-};
-
-struct NdsOutcome {
-    std::string secure;
-    std::string modcrypt;
-    bool trimmed = false;
+                                 // recomputes it in the output when an
+                                 // op was requested and it does not
+                                 // (info never rejects on it)
 };
 
 /* Sniffs an open fd (read from offset 0 via pread; the fd position is
@@ -62,6 +66,12 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len);
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 
+/* The text forms of the two area states ("none"/"encrypted"/
+ * "decrypted", plus "unknown" for modcrypt), for the JNI text
+ * protocol; the core itself compares the enums. */
+const char *nds_secure_state_name(enum NdsSecureState state);
+const char *nds_modcrypt_state_name(enum NdsModcryptState state);
+
 /* Banner icon (GBATEK "DS Cartridge Icons/Title"): the bitmap at
  * banner+0x20 (0x200 bytes, 32x32 4bpp in 8x8 tiles) with the palette
  * at banner+0x220 (16 x BGR555; colour 0 transparent), banner itself
@@ -74,15 +84,13 @@ bool nds_banner_icon_path(const char *path, uint32_t *out_argb);
 /* Applies ops to the file at path in place (secure-area decrypt
  * via the vendored ndstool code, modcrypt via patch/nds_modcrypt.c,
  * trim by truncation). log/progress/cancelled may be null (progress is
- * reported 0..100 over this call). On success, outcome (when given)
- * holds the resulting secure/modcrypt states. Calls on different files
+ * reported 0..100 over this call). Calls on different files
  * may run concurrently: each works on its own staged file, and the
  * secure-area decrypt keeps its state in per-call locals. */
 int nds_process_staged(const char *path, int ops,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
-                       const std::function<bool()> &cancelled,
-                       NdsOutcome *outcome);
+                       const std::function<bool()> &cancelled);
 
 /* Operation bits (same values as the Kotlin constants). Bits 2 and 8
  * are invalid: there is no re-encryption. */

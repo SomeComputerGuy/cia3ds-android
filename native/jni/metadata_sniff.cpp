@@ -1,5 +1,7 @@
 #include "metadata_sniff.h"
 
+#include "io_util.h"
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -9,25 +11,6 @@
 
 namespace {
 
-bool pread_full(int fd, void *buf, size_t n, off_t off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
-
-uint16_t rd_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 uint64_t rd_u64_be(const uint8_t *p) {
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) v = (v << 8) | p[i];

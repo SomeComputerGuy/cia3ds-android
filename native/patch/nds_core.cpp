@@ -21,40 +21,9 @@
 
 #include "crc.h"
 #include "encryption.h"
+#include "io_util.h"
 
 namespace {
-
-bool pread_full(int fd, void *buf, size_t n, uint64_t off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, p + got, n - got, (off_t)(off + got));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
-
-bool pwrite_full(int fd, const void *buf, size_t n, uint64_t off) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0;
-    while (done < n) {
-        ssize_t r = pwrite(fd, p + done, n - done, (off_t)(off + done));
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        done += (size_t)r;
-    }
-    return true;
-}
-
-uint16_t rd_u16_le(const uint8_t *p) {
-    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-uint32_t rd_u32_le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
 
 std::string ascii_field(const uint8_t *p, size_t n, bool stop_at_nul) {
     std::string out;
@@ -180,7 +149,7 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
     if (!hdr || len < 0x160) return false;
     /* Logo CRC sanity: a ROM whose logo does not check out is not an
      * NDS/DSi ROM (GBATEK: the stored value is always 0xCF56). */
-    if (CalcCrc16(const_cast<uint8_t *>(hdr + 0xC0), 156) != rd_u16_le(hdr + 0x15C)) return false;
+    if (CalcCrc16(hdr + 0xC0, 156) != rd_u16_le(hdr + 0x15C)) return false;
     uint32_t unitcode = hdr[0x12];
     return unitcode == 0 || unitcode == 2 || unitcode == 3;
 }
@@ -206,7 +175,7 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     /* Fill everything that lives in the first 0x160 bytes before the
      * truncation check, so a truncated ROM with a valid header still
      * reports what was found; the secure/modcrypt states below stay at
-     * their provisional "none" for such files. */
+     * their default NONE for such files. */
     /* Header CRC (0x15E, over 0x000..0x15D): recorded for process,
      * which warns and recomputes it in the output. Unlike the logo
      * CRC it is not a rejection sanity check: ndstool reports a bad
@@ -223,48 +192,37 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     out.gamecode = ascii_field(hdr + 0x0C, 4, false);
     out.maker = ascii_field(hdr + 0x10, 2, false);
     out.arm9_rom_offset = rd_u32_le(hdr + 0x20);
-    out.secure = "none";
-    out.modcrypt = "none";
     out.used_size = out.file_size;   // trim size unknown until 0x4000 is read
 
     if (st.st_size < 0x4000) return 22;   // valid header, truncated ROM
     if (!pread_full(fd, hdr, 0x4000, 0)) return 22;
 
-    if (out.arm9_rom_offset < 0x4000) {
-        out.secure = "none";   // homebrew layout: no secure area
-    } else {
+    if (out.arm9_rom_offset >= 0x4000) {
         uint8_t words[8];
         if (!pread_full(fd, words, sizeof(words), 0x4000)) return 22;
         uint32_t w0 = rd_u32_le(words);
         uint32_t w1 = rd_u32_le(words + 4);
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
-            out.secure = "decrypted";
-        } else if (w0 == 0 && w1 == 0) {
-            out.secure = "none";   // multiboot stub, no secure area
-        } else {
-            out.secure = "encrypted";
+            out.secure = NDS_SECURE_DECRYPTED;
+        } else if (w0 != 0 || w1 != 0) {
+            out.secure = NDS_SECURE_ENCRYPTED;
         }
+        // Both words zero is a multiboot stub: secure stays NONE; a
+        // homebrew layout (arm9 offset below 0x4000) never enters here.
     }
 
     out.banner_title = banner_title(fd, rd_u32_le(hdr + 0x68), out.file_size);
 
     struct NdsModcryptArea areas[2];
-    out.modcrypt_present =
-        (unitcode & 2) != 0 && nds_modcrypt_areas(hdr, areas) > 0;
-    out.modcrypt = "none";
-    if (out.modcrypt_present) {
+    if ((unitcode & 2) != 0 && nds_modcrypt_areas(hdr, areas) > 0) {
         /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
          * binaries say which state the areas are in; digests matching
          * neither form (homebrew) report unknown. */
         enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
-        int detect_rc = nds_modcrypt_detect_state(fd, hdr, out.file_size,
-                                                  &state);
-        if (detect_rc == 0 && state == NDS_MODCRYPT_STATE_DECRYPTED) {
-            out.modcrypt = "decrypted";
-        } else if (detect_rc == 0 && state == NDS_MODCRYPT_STATE_ENCRYPTED) {
-            out.modcrypt = "encrypted";
+        if (nds_modcrypt_detect_state(fd, hdr, out.file_size, &state) == 0) {
+            out.modcrypt = state;
         } else {
-            out.modcrypt = "unknown";
+            out.modcrypt = NDS_MODCRYPT_STATE_UNKNOWN;
         }
     }
 
@@ -359,6 +317,25 @@ bool nds_banner_icon_path(const char *path, uint32_t *out_argb) {
     return ok;
 }
 
+const char *nds_secure_state_name(enum NdsSecureState state) {
+    switch (state) {
+        case NDS_SECURE_ENCRYPTED: return "encrypted";
+        case NDS_SECURE_DECRYPTED: return "decrypted";
+        case NDS_SECURE_NONE: return "none";
+    }
+    return "none";
+}
+
+const char *nds_modcrypt_state_name(enum NdsModcryptState state) {
+    switch (state) {
+        case NDS_MODCRYPT_STATE_ENCRYPTED: return "encrypted";
+        case NDS_MODCRYPT_STATE_DECRYPTED: return "decrypted";
+        case NDS_MODCRYPT_STATE_UNKNOWN: return "unknown";
+        case NDS_MODCRYPT_STATE_NONE: return "none";
+    }
+    return "unknown";
+}
+
 std::string nds_format_info(const NdsInfo &info) {
     char sizebuf[64];
     std::string out;
@@ -367,8 +344,10 @@ std::string nds_format_info(const NdsInfo &info) {
     out += "\ngamecode=" + info.gamecode;
     out += "\nmaker=" + info.maker;
     out += "\nbanner_title=" + info.banner_title;
-    out += "\nsecure=" + info.secure;
-    out += "\nmodcrypt=" + info.modcrypt;
+    out += "\nsecure=";
+    out += nds_secure_state_name(info.secure);
+    out += "\nmodcrypt=";
+    out += nds_modcrypt_state_name(info.modcrypt);
     snprintf(sizebuf, sizeof(sizebuf), "\nused_size=%llu",
              (unsigned long long)info.used_size);
     out += sizebuf;
@@ -382,8 +361,7 @@ std::string nds_format_info(const NdsInfo &info) {
 int nds_process_staged(const char *path, int ops,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
-                       const std::function<bool()> &cancelled,
-                       NdsOutcome *outcome) {
+                       const std::function<bool()> &cancelled) {
     auto emit = [&](const std::string &s) { if (log) log(s); };
     auto cancelled_now = [&]() -> bool { return cancelled && cancelled(); };
 
@@ -396,11 +374,6 @@ int nds_process_staged(const char *path, int ops,
     if (rc != 0) {
         emit("ERR: cannot read the file (short file?)");
         return 22;
-    }
-    if (outcome) {
-        outcome->secure = info.secure;
-        outcome->modcrypt = info.modcrypt;
-        outcome->trimmed = false;
     }
 
     /* Validate the flag combination before anything file-dependent:
@@ -424,7 +397,7 @@ int nds_process_staged(const char *path, int ops,
     }
 
     /* Validate the rest before mutating anything. */
-    if ((ops & NDS_OP_SECURE_DECRYPT) && info.secure == "none") {
+    if ((ops & NDS_OP_SECURE_DECRYPT) && info.secure == NDS_SECURE_NONE) {
         emit("ERR: this ROM has no secure area to decrypt");
         return 21;
     }
@@ -432,11 +405,13 @@ int nds_process_staged(const char *path, int ops,
         emit("ERR: file is truncated inside the secure area");
         return 22;
     }
-    if ((ops & NDS_OP_MODCRYPT_DECRYPT) && !info.modcrypt_present) {
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
+        info.modcrypt == NDS_MODCRYPT_STATE_NONE) {
         emit("ERR: this ROM has no modcrypt areas");
         return 21;
     }
-    if ((ops & NDS_OP_MODCRYPT_DECRYPT) && info.modcrypt == "unknown") {
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
+        info.modcrypt == NDS_MODCRYPT_STATE_UNKNOWN) {
         /* The header digests match neither the stored nor the decrypted
          * ARM9i/ARM7i bytes (e.g. homebrew with zeroed digests), so
          * toggling the areas could as easily encrypt plain binaries as
@@ -482,7 +457,7 @@ int nds_process_staged(const char *path, int ops,
      * header.h. Modcrypt below reads the preserved fields. */
     std::vector<uint8_t> dsi_ext;
     if ((info.unitcode & 2) && (ops & NDS_OP_SECURE_DECRYPT) &&
-        info.secure != "decrypted") {
+        info.secure != NDS_SECURE_DECRYPTED) {
         int fd = open(path, O_RDONLY);
         dsi_ext.resize(0xE00);
         if (fd < 0 || !pread_full(fd, dsi_ext.data(), dsi_ext.size(), 0x200)) {
@@ -501,7 +476,7 @@ int nds_process_staged(const char *path, int ops,
         return ok;
     };
     if (ops & NDS_OP_SECURE_DECRYPT) {
-        if (info.secure == "decrypted") {
+        if (info.secure == NDS_SECURE_DECRYPTED) {
             emit("secure area already decrypted; nothing to do");
         } else {
             emit("decrypting secure area");
@@ -524,16 +499,17 @@ int nds_process_staged(const char *path, int ops,
             if (progress) progress(20);
             emit("secure area decrypted");
         }
-        if (outcome) outcome->secure = "decrypted";
     }
     if (cancelled_now()) return 13;
 
     /* Header CRC: a bad stored value never refuses the ROM (ndstool
      * decrypts regardless and preserves it on decrypt, leaving the
-     * output's header CRC wrong). Recompute it here whenever the
-     * sniff found it bad, so a successful process writes a header
-     * CRC that checks out. */
-    if (!info.header_crc_ok) {
+     * output's header CRC wrong). Recompute it here when an op was
+     * requested and the sniff found it bad, so a successful process
+     * writes a header CRC that checks out. A plain copy (ops 0) is
+     * the one case that must stay byte-faithful: it was not asked to
+     * fix anything, so it copies the bad value as-is. */
+    if (!info.header_crc_ok && ops != 0) {
         emit("WARNING: header CRC mismatch; the ROM will still be "
              "processed and the header CRC recomputed in the output");
         if (!fix_header_crc(path)) {
@@ -550,7 +526,7 @@ int nds_process_staged(const char *path, int ops,
      * The header fields it reads (0x300, 0x314, 0x350) sit in the
      * preserved DSi extension. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
-        if (info.modcrypt == "decrypted") {
+        if (info.modcrypt == NDS_MODCRYPT_STATE_DECRYPTED) {
             emit("modcrypt areas already decrypted; nothing to do");
         } else {
             emit("decrypting modcrypt areas");
@@ -569,7 +545,6 @@ int nds_process_staged(const char *path, int ops,
                 return 22;
             }
             emit("modcrypt areas done");
-            if (outcome) outcome->modcrypt = "decrypted";
         }
     }
 
@@ -585,7 +560,6 @@ int nds_process_staged(const char *path, int ops,
                 emit("ERR: trimming the staged file failed");
                 return 22;
             }
-            if (outcome) outcome->trimmed = info.trim_size < info.file_size;
         }
     }
 
