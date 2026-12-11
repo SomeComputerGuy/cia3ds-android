@@ -122,12 +122,18 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
  * queued, the pages are still dirty when FADV_DONTNEED runs and so
  * cannot be evicted, and the anchor in copy_loop has already moved
  * past them. sync_file_range goes through the syscall: bionic only
- * declares it from API 26 (minSdk is 24), and the raw syscall works
- * everywhere. Errors are ignored -- pipes and SAF/FUSE providers may
+ * declares it from API 26 (minSdk is 24). 32-bit ARM has no
+ * __NR_sync_file_range at all -- only __NR_arm_sync_file_range (341),
+ * which is sync_file_range2: fd first, then flags, then offset and
+ * length. Errors are ignored -- pipes and SAF/FUSE providers may
  * refuse both calls, and a dropped cache page is only ever a
  * performance concern, never correctness. */
 inline void drop_cache_behind(int fd, uint64_t off, uint64_t len) {
-#ifdef SYS_sync_file_range
+#if defined(__arm__) && defined(__NR_arm_sync_file_range)
+    ::syscall(__NR_arm_sync_file_range, fd,
+              SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
+              (off_t)off, (off_t)len);
+#elif defined(SYS_sync_file_range)
     ::syscall(SYS_sync_file_range, fd, (off_t)off, (off_t)len,
               SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
