@@ -171,6 +171,27 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext NdsSniffResult.Failed("cannot open input")
             pfd.use { pfd ->
+                // Drop any stale cancel flag before the native call,
+                // under nativeJobMutex and with the isCancelled check
+                // after it, exactly as runNative does for jobs: this
+                // wrapper bypasses runNative, and nativeNdsInfo's
+                // slow paths poll the flag but never clear it (a
+                // clear after g_process_mutex would steal a stop
+                // pressed for a job queued behind this sniff). Only
+                // the clear needs the mutex -- runNative holds it
+                // across its own clear and native call, so this
+                // clear can never land in between; a stop landing
+                // after it is seen by the sniff's polls, which abort
+                // the sniff without clearing it away from the job.
+                nativeJobMutex.lock()
+                try {
+                    runCatching { nativeClearCancel() }
+                    if (currentCoroutineContext().job.isCancelled) {
+                        throw CancellationException()
+                    }
+                } finally {
+                    nativeJobMutex.unlock()
+                }
                 // Info and banner icon arrive from the one native call
                 // that sniffed the ROM (for a DSiWare CIA, from the one
                 // extraction it made). A native null is the settled

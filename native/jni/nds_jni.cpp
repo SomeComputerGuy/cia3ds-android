@@ -134,18 +134,26 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
  * (they hand their info to the core, which reuses that detect). */
 SniffedInput sniff_input_fd(int fd, bool want_modcrypt) {
     SniffedInput in;
-    bool is_twl = sniff_metadata_from_fd(fd, in.meta) && in.meta.valid &&
+    /* The layout probe settles TWL (and fills content0's hash for a
+     * TWL CIA) without sniff_cia's record/NCCH walk: this side never
+     * reads already_decrypted, and preview runs the full sniff for
+     * the callers that do. */
+    bool is_twl = sniff_cia_twl_fd(fd, in.meta) && in.meta.valid &&
                   in.meta.is_twl_cia;
     int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, want_modcrypt);
     in.kind = classify_sniff(is_twl, sniff_rc, in.info);
     return in;
 }
 
-SniffedInput sniff_input_path(const char *path, bool want_modcrypt) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return SniffedInput{};
-    SniffedInput in = sniff_input_fd(fd, want_modcrypt);
-    close(fd);
+/* Sniffs an already-extracted SRL on an open fd: the file is known
+ * to be the title inside a TWL CIA, so no CIA metadata probe runs on
+ * it (classify_sniff with is_twl false) and it can never classify as
+ * Twl. Both the info tail and the process re-sniff go through here
+ * on the one fd they hold open. */
+SniffedInput sniff_extracted_srl_fd(int fd, bool want_modcrypt) {
+    SniffedInput in;
+    int sniff_rc = nds_sniff_fd(fd, in.info, want_modcrypt);
+    in.kind = classify_sniff(false, sniff_rc, in.info);
     return in;
 }
 
@@ -210,40 +218,13 @@ int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
  * returning a confident not-NDS for a real DSiWare CIA. */
 bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
     if (nds_looks_like_rom_header(prefix.data(), prefix.size())) return true;
-    if (sniff_cia_twl_prefix(prefix.data(), prefix.size()) == 1) return true;
+    int twl = sniff_cia_twl_prefix(prefix.data(), prefix.size());
+    if (twl == 1) return true;
+    /* Settled: a CIA, but not TWL. Staging it whole could only
+     * confirm not-NDS after a full download. */
+    if (twl == 0) return false;
     return !eof && prefix.size() >= 4 && prefix[0] == 0x20 && prefix[1] == 0 &&
            prefix[2] == 0 && prefix[3] == 0;
-}
-
-/* Stages dest as the already-read prefix followed by the rest of
- * fd (whose sequential offset sits just past the prefix), polling
- * cancelled through the copy. Returns 0 on success, 13 when
- * cancelled and 22 on IO error. */
-int stage_prefix_and_rest(int fd, const std::vector<uint8_t> &prefix,
-                          const std::string &dest,
-                          const std::function<bool()> &cancelled) {
-    int out_fd = open(dest.c_str(),
-                      O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE | O_CLOEXEC,
-                      0600);
-    if (out_fd < 0) return 22;
-    size_t written = 0;
-    while (written < prefix.size()) {
-        ssize_t n = ::write(out_fd, prefix.data() + written,
-                            prefix.size() - written);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            ::close(out_fd);
-            return 22;
-        }
-        written += (size_t)n;
-    }
-    CopyOutcome out;
-    CopyOptions opts;
-    opts.cancelled = cancelled;
-    bool ok = copy_fd_to_fd(fd, out_fd, out, opts);
-    if (::close(out_fd) != 0) ok = false;
-    if (!ok) return out.cancelled ? 13 : 22;
-    return 0;
 }
 
 /* Extracts the SRL of a DSiWare (TWL) CIA under work (which must
@@ -360,15 +341,13 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
     FdGuard srl_fd;
     srl_fd.fd = open(srl_path.c_str(), O_RDONLY);
     if (srl_fd.fd < 0) return make_failed_nds_info_result(env);
-    NdsInfo info;
-    int sniff_rc = nds_sniff_fd(srl_fd.fd, info, true);
-    InputKind kind = classify_sniff(false, sniff_rc, info);
-    if (info_outcome_for_kind(kind, true) != InfoOutcome::Report) {
+    SniffedInput in = sniff_extracted_srl_fd(srl_fd.fd, true);
+    if (info_outcome_for_kind(in.kind, true) != InfoOutcome::Report) {
         return make_failed_nds_info_result(env);
     }
     uint32_t pixels[32 * 32];
     bool has_icon = nds_banner_icon_fd(srl_fd.fd, pixels);
-    std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
+    std::string text = nds_format_info(in.info) + "\ncontainer=twl-cia";
     return make_nds_info_result(env, text, pixels, has_icon, false);
 }
 
@@ -383,11 +362,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * only touched on the slow (extraction/staging) paths.
      * Both slow paths run under g_process_mutex (they share g_cancel,
      * ctrtool's stdout redirection and the fixed staging dir with the
-     * job entry points), clear g_cancel at start so a stale flag
-     * cannot fail the sniff, and poll it through the
-     * staging copy and the extraction checks so the cancel button
-     * works during the sniff too. The pure pread sniff of a regular
-     * non-TWL fd touches none of that state and stays lock-free. */
+     * job entry points) and poll g_cancel through the staging copy
+     * and the extraction checks so the cancel button works during
+     * the sniff too -- but never clear it here: clearing after
+     * taking the lock would steal a stop pressed for a job queued
+     * on the lock behind this sniff. Kotlin drops any stale flag
+     * before calling in, under nativeJobMutex (see ndsInfo), the
+     * one cancel rule every entry point follows. The pure pread
+     * sniff of a regular non-TWL fd touches none of that state and
+     * stays lock-free. */
     auto cancelled = []() -> bool {
         return g_cancel.load(std::memory_order_relaxed);
     };
@@ -395,7 +378,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         SniffedInput in = sniff_input_fd((int)inFd, true);
         if (in.kind == InputKind::Twl) {
             std::lock_guard<std::mutex> lock(g_process_mutex);
-            g_cancel.store(false, std::memory_order_relaxed);
             std::string tmp_dir;
             if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
                 return make_failed_nds_info_result(env);
@@ -428,7 +410,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * the staged file. */
     {
         std::lock_guard<std::mutex> lock(g_process_mutex);
-        g_cancel.store(false, std::memory_order_relaxed);
         std::vector<uint8_t> prefix;
         bool at_eof = false;
         int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
@@ -445,9 +426,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             return make_failed_nds_info_result(env);
         }
         std::string staged_path = work + "/input.bin";
-        int src = stage_prefix_and_rest((int)inFd, prefix, staged_path,
-                                        cancelled);
-        if (src != 0) return make_failed_nds_info_result(env);
+        CopyOutcome copy_out;
+        CopyOptions copy_opts;
+        copy_opts.cancelled = cancelled;
+        if (!copy_prefix_then_fd_to_path((int)inFd, prefix.data(),
+                                         prefix.size(), staged_path,
+                                         copy_out, copy_opts)) {
+            return make_failed_nds_info_result(env);
+        }
         FdGuard staged_fd;
         staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
@@ -626,7 +612,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         if (erc != 0) {
             return erc;
         }
-        SniffedInput in = sniff_input_path(staged.c_str(), want_modcrypt);
+        /* Re-sniff the extracted SRL on the one open fd, exactly as
+         * the info tail does: a known SRL gets no CIA/NCSD probe, so
+         * it can never classify as Twl and slip past the reject with
+         * an empty info. A failed open keeps the default IoError
+         * kind, which reject reports as the IO error it is. */
+        FdGuard srl_fd;
+        srl_fd.fd = open(staged.c_str(), O_RDONLY);
+        SniffedInput in;
+        if (srl_fd.fd >= 0) {
+            in = sniff_extracted_srl_fd(srl_fd.fd, want_modcrypt);
+        }
         info = in.info;
         if (int rc = reject_input_kind(sink, in.kind, true); rc != 0) {
             return rc;
