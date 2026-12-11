@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -76,33 +77,6 @@ struct LogSink : Log {
         env->CallVoidMethod(callback, onLine, jline);
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jline);
-    }
-
-    /* Same line split as Log::emitBlock, bounded by local frames so a
-     * long captured block cannot exhaust the local reference table. */
-    void emitBlock(const std::string &text) const override {
-        if (env) env->PushLocalFrame(16);
-        size_t start = 0;
-        size_t emitted = 0;
-        while (start < text.size()) {
-            size_t nl = text.find('\n', start);
-            std::string line = (nl == std::string::npos)
-                               ? text.substr(start)
-                               : text.substr(start, nl - start);
-            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-                line.pop_back();
-            }
-            if (!line.empty()) {
-                emit(line);
-                if (env && (++emitted % 64) == 0) {
-                    env->PopLocalFrame(nullptr);
-                    env->PushLocalFrame(16);
-                }
-            }
-            if (nl == std::string::npos) break;
-            start = nl + 1;
-        }
-        if (env) env->PopLocalFrame(nullptr);
     }
 };
 
@@ -273,6 +247,37 @@ struct FdGuard {
     int fd = -1;
     ~FdGuard() { if (fd >= 0) ::close(fd); }
 };
+
+/* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
+ * staged copy, when inFd is a seekable regular file whose fd path
+ * opens cleanly: the returned path works only while the dup (out
+ * param) stays open -- park it in an FdGuard for the tool call.
+ * Returns "" (out = -1) for pipes and anything non-seekable, where
+ * the caller stages a copy instead. Seeking inFd to its start is
+ * part of the deal: the dup shares the file offset, and a tool
+ * opening the path reads from the start. */
+inline std::string try_fd_path(int inFd, int &out_dup_fd) {
+    out_dup_fd = -1;
+    if (inFd < 0) return "";
+    struct stat st;
+    if (fstat(inFd, &st) != 0) return "";
+    if (!S_ISREG(st.st_mode)) return "";
+    if (lseek(inFd, 0, SEEK_CUR) == (off_t)-1) return "";
+    if (lseek(inFd, 0, SEEK_SET) == (off_t)-1) return "";
+    int dup_fd = dup(inFd);
+    if (dup_fd < 0) return "";
+    posix_fadvise(dup_fd, 0, 0, POSIX_FADV_RANDOM);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);
+    int probe = open(buf, O_RDONLY);
+    if (probe < 0) {
+        close(dup_fd);
+        return "";
+    }
+    close(probe);
+    out_dup_fd = dup_fd;
+    return buf;
+}
 
 /* Bounded local-ref frame for the duration of a job. */
 struct LocalFrameGuard {

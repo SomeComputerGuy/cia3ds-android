@@ -63,29 +63,6 @@ enum class CiaKind {
     Unknown = 6,
 };
 
-std::string try_fd_path(int inFd, int &out_dup_fd) {
-    out_dup_fd = -1;
-    if (inFd < 0) return "";
-    struct stat st;
-    if (fstat(inFd, &st) != 0) return "";
-    if (!S_ISREG(st.st_mode)) return "";
-    if (lseek(inFd, 0, SEEK_CUR) == (off_t)-1) return "";
-    if (lseek(inFd, 0, SEEK_SET) == (off_t)-1) return "";
-    int dup_fd = dup(inFd);
-    if (dup_fd < 0) return "";
-    posix_fadvise(dup_fd, 0, 0, POSIX_FADV_RANDOM);
-    char buf[64];
-    snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);
-    int probe = open(buf, O_RDONLY);
-    if (probe < 0) {
-        close(dup_fd);
-        return "";
-    }
-    close(probe);
-    out_dup_fd = dup_fd;
-    return buf;
-}
-
 struct CiaInfo {
     std::string title_id;
     std::string title_version;
