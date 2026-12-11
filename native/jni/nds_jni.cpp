@@ -12,10 +12,14 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include "cancel_flag.h"
@@ -29,6 +33,40 @@ namespace {
 
 /* Jobs are serialized on g_process_mutex (cancel_flag.h), shared
  * with the 3DS entry point; see there for what it guards. */
+
+/* Closes an fd this file opened itself on scope exit. */
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+};
+
+/* Only a regular file can be pread/sniffed in place. Anything else
+ * (a pipe-backed SAF fd from a cloud/streaming provider, a socket)
+ * must be staged to a regular file first -- copy_file.h reads such
+ * fds sequentially, so staging works exactly like the copy the 3DS
+ * path already does before sniffing. */
+bool fd_is_regular(int fd) {
+    struct stat st;
+    return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+/* emit_copy_error needs a sink with emit/emitf; this adapts the
+ * plain log callback extract_twl_srl was handed. A null/empty log
+ * (the info sniff passes none) makes it a no-op. */
+struct FnSink {
+    const std::function<void(const std::string &)> *log;
+    void emit(const std::string &line) const {
+        if (log && *log) (*log)(line);
+    }
+    void emitf(const char *fmt, ...) const {
+        char buf[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        emit(buf);
+    }
+};
 
 /* Stages a DSiWare (TWL) CIA fd under work (which must exist) and
  * extracts its SRL content there, verifying it against the TMD hash
@@ -48,6 +86,10 @@ int extract_twl_srl(int fd, const std::string &seeddb_path,
     stage_opts.progress = stage_progress;
     stage_opts.cancelled = cancelled;
     if (!copy_fd_to_path(fd, work + "/input.cia", stage_out, stage_opts)) {
+        if (!stage_out.cancelled) {
+            emit_copy_error(FnSink{&log}, "staging input to the working file",
+                            stage_out, false);
+        }
         return stage_out.cancelled ? 13 : 22;
     }
     if (progress) progress(40);
@@ -101,6 +143,61 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * a cart dump of the same title would: stage the CIA, extract the
      * title (ctrtool --contents) and sniff the SRL. The seeddb/tmp
      * params are only touched on this branch. */
+    /* A pipe-backed (non-regular) fd cannot be pread-sniffed: stage
+     * it to a regular file first (copy_file.h reads it sequentially,
+     * like the 3DS path's staging copy), then run the same tests on
+     * the staged file. */
+    if (!fd_is_regular((int)inFd)) {
+        std::lock_guard<std::mutex> lock(g_process_mutex);
+        std::string seeddb_path;
+        std::string tmp_dir;
+        if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
+            !jstring_to_string(env, jTmpDir, tmp_dir)) {
+            return nullptr;
+        }
+        std::string work = tmp_dir + "/nds-info-work";
+        rmtree(work);
+        WorkGuard work_guard{work};
+        if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
+            return nullptr;
+        }
+        CopyOutcome stage_out;
+        if (!copy_fd_to_path((int)inFd, work + "/input.bin", stage_out)) {
+            return nullptr;
+        }
+        FdGuard staged_fd;
+        staged_fd.fd = open((work + "/input.bin").c_str(), O_RDONLY);
+        if (staged_fd.fd < 0) return nullptr;
+        SniffedMetadata staged_meta;
+        bool staged_twl = sniff_metadata_from_fd(staged_fd.fd, staged_meta)
+                       && staged_meta.valid && staged_meta.is_twl_cia;
+        if (staged_twl) {
+            std::string srl_path;
+            int rc = extract_twl_srl(staged_fd.fd, seeddb_path, work,
+                                     staged_meta,
+                                     std::function<void(const std::string &)>(),
+                                     std::function<void(int)>(),
+                                     std::function<bool()>(), srl_path);
+            if (rc != 0) return nullptr;
+            NdsInfo info;
+            int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
+            if (sniff_rc == 20 || info.family.empty()) {
+                return nullptr;
+            }
+            uint32_t pixels[32 * 32];
+            bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
+            std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
+            return make_nds_info_result(env, text, pixels, has_icon);
+        }
+        NdsInfo info;
+        int sniff_rc = nds_sniff_fd(staged_fd.fd, info);
+        if (sniff_rc == 20 || info.family.empty()) {
+            return nullptr;
+        }
+        uint32_t pixels[32 * 32];
+        bool has_icon = nds_banner_icon_fd(staged_fd.fd, pixels);
+        return make_nds_info_result(env, nds_format_info(info), pixels, has_icon);
+    }
     SniffedMetadata meta;
     if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
         std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -222,30 +319,33 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     /* A DSiWare (TWL) CIA is handled like the cart dump of the title
      * inside it: the SRL is extracted first (below), then the usual
      * NDS transforms run on it. Detection is the TMD title id's
-     * TWL flag, before any ctrtool NCCH step. */
+     * TWL flag, before any ctrtool NCCH step. A regular fd is
+     * sniffed in place. A pipe-backed (non-regular) fd cannot be
+     * pread, so it is staged to a regular file first (below, once
+     * the work dir exists) and sniffed there -- the same
+     * stage-then-sniff the 3DS path does -- instead of failing as
+     * a short file. */
+    bool regular = fd_is_regular((int)inFd);
     SniffedMetadata meta;
-    bool is_twl = sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia;
+    bool is_twl = false;
     NdsInfo info;
-    if (!is_twl) {
-        int sniff_rc = nds_sniff_fd((int)inFd, info);
-        if (sniff_rc == 20) {
-            sink.emit("ERR: not an NDS/DSi ROM");
-            return 20;
+    if (regular) {
+        is_twl = sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia;
+        if (!is_twl) {
+            int sniff_rc = nds_sniff_fd((int)inFd, info);
+            if (sniff_rc == 20) {
+                sink.emit("ERR: not an NDS/DSi ROM");
+                return 20;
+            }
+            if (sniff_rc != 0) {
+                sink.emit("ERR: cannot read the input (short file?)");
+                return 22;
+            }
+        } else {
+            sink.emitf("twl: DSiWare CIA title=%s version=%s",
+                       meta.title_id.c_str(),
+                       meta.title_version.empty() ? "0" : meta.title_version.c_str());
         }
-        if (sniff_rc != 0) {
-            sink.emit("ERR: cannot read the input (short file?)");
-            return 22;
-        }
-        sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "
-                   "used=%llu file=%llu",
-                   info.family.c_str(), info.title.c_str(), info.gamecode.c_str(),
-                   info.secure.c_str(), info.modcrypt.c_str(),
-                   (unsigned long long)info.used_size,
-                   (unsigned long long)info.file_size);
-    } else {
-        sink.emitf("twl: DSiWare CIA title=%s version=%s",
-                   meta.title_id.c_str(),
-                   meta.title_version.empty() ? "0" : meta.title_version.c_str());
     }
 
     if (!make_dir_p(tmp_dir)) {
@@ -259,15 +359,73 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         sink.emitf("ERR: cannot create work dir %s", work.c_str());
         return 22;
     }
+
+    /* Pipe-backed input: stage it now, then sniff the staged file
+     * and carry on from there (staged_input below). */
+    std::string staged_input;
+    if (!regular) {
+        staged_input = work + "/input.bin";
+        progress.post(5, "Staging input");
+        auto staging_progress = [&](int pct) {
+            progress.post(5 + pct * 35 / 100, "Staging input");
+        };
+        CopyOutcome stage_out;
+        CopyOptions stage_opts;
+        stage_opts.progress = staging_progress;
+        stage_opts.cancelled = cancelled;
+        if (!copy_fd_to_path((int)inFd, staged_input, stage_out, stage_opts)) {
+            if (stage_out.cancelled) {
+                sink.emit("Cancelled by user.");
+                return 13;
+            }
+            emit_copy_error(sink, "staging input to the working file",
+                            stage_out, false);
+            return 22;
+        }
+        FdGuard staged_fd;
+        staged_fd.fd = open(staged_input.c_str(), O_RDONLY);
+        if (staged_fd.fd < 0) {
+            sink.emit("ERR: cannot read the input (short file?)");
+            return 22;
+        }
+        is_twl = sniff_metadata_from_fd(staged_fd.fd, meta) && meta.valid && meta.is_twl_cia;
+        if (is_twl) {
+            sink.emitf("twl: DSiWare CIA title=%s version=%s",
+                       meta.title_id.c_str(),
+                       meta.title_version.empty() ? "0" : meta.title_version.c_str());
+        } else {
+            int sniff_rc = nds_sniff_path(staged_input.c_str(), info);
+            if (sniff_rc == 20) {
+                sink.emit("ERR: not an NDS/DSi ROM");
+                return 20;
+            }
+            if (sniff_rc != 0) {
+                sink.emit("ERR: cannot read the input (short file?)");
+                return 22;
+            }
+        }
+    }
+
     std::string staged;
     if (is_twl) {
         progress.post(5, "Extracting DSiWare title");
-        auto extract_progress = [&](int pct) {
-            progress.post(5 + pct * 35 / 100, "Extracting DSiWare title");
-        };
-        int erc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
+        int erc;
+        if (!staged_input.empty()) {
+            /* Already staged above: extract straight from the staged
+             * CIA instead of copying the input a second time. */
+            erc = twl_cia_extract_srl(staged_input, seeddb_path, work,
+                                      meta.content0_sha256,
+                                      [&](const std::string &line) { sink.emit(line); },
+                                      cancelled, staged);
+            progress.post(40, "Extracting DSiWare title");
+        } else {
+            auto extract_progress = [&](int pct) {
+                progress.post(5 + pct * 35 / 100, "Extracting DSiWare title");
+            };
+            erc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
                                   [&](const std::string &line) { sink.emit(line); },
                                   extract_progress, cancelled, staged);
+        }
         if (erc == 13) {
             sink.emit("Cancelled by user.");
             return 13;
@@ -284,12 +442,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         sink.emitf("META: kind=TWL");
         sink.emitf("META: version=%s",
                    meta.title_version.empty() ? "0" : meta.title_version.c_str());
-        sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "
-                   "used=%llu file=%llu",
-                   info.family.c_str(), info.title.c_str(), info.gamecode.c_str(),
-                   info.secure.c_str(), info.modcrypt.c_str(),
-                   (unsigned long long)info.used_size,
-                   (unsigned long long)info.file_size);
+    } else if (!staged_input.empty()) {
+        staged = staged_input;
     } else {
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
@@ -310,6 +464,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
             return 22;
         }
     }
+
+    sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "
+               "used=%llu file=%llu",
+               info.family.c_str(), info.title.c_str(), info.gamecode.c_str(),
+               info.secure.c_str(), info.modcrypt.c_str(),
+               (unsigned long long)info.used_size,
+               (unsigned long long)info.file_size);
 
     auto core_log = [&](const std::string &line) { sink.emit(line); };
     auto core_progress = [&](int pct) {

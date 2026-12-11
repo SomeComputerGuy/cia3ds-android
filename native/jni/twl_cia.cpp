@@ -7,10 +7,10 @@
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 
 #include <mbedtls/sha256.h>
 
+#include "argv.h"
 #include "stdout_capture.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
@@ -63,12 +63,9 @@ int twl_cia_extract_srl(const std::string &cia_path,
     std::string captured;
     {
         StdoutCapture cap(work_dir + "/tool.log");
-        std::string prog = "ctrtool";
-        std::vector<char *> argv{prog.data(), seeddb_arg.data(),
-                                 contents_arg.data(),
-                                 const_cast<char *>(cia_path.c_str()), nullptr};
+        Argv argv({"ctrtool", seeddb_arg, contents_arg, cia_path});
         char *empty_envp[] = {nullptr};
-        rc = ctrtool_main((int)argv.size() - 1, argv.data(), empty_envp);
+        rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         captured = cap.read();
     }
     {
@@ -91,7 +88,12 @@ int twl_cia_extract_srl(const std::string &cia_path,
      * nothing) is an extraction failure, not a guess. */
     std::string found;
     DIR *d = opendir(work_dir.c_str());
-    if (!d) return 22;
+    if (!d) {
+        int e = errno;
+        emit("ERR: cannot read the extracted contents in " + work_dir +
+             ": " + strerror(e) + " (errno " + std::to_string(e) + ").");
+        return 22;
+    }
     struct dirent *e;
     while ((e = readdir(d)) != nullptr) {
         std::string name = e->d_name;
@@ -106,7 +108,11 @@ int twl_cia_extract_srl(const std::string &cia_path,
     std::string extracted = work_dir + "/" + found;
     if (!expected_sha256_hex.empty()) {
         std::string actual;
-        if (!sha256_file_hex(extracted, actual)) return 22;
+        if (!sha256_file_hex(extracted, actual)) {
+            emit("ERR: cannot read the extracted title content to verify "
+                 "its hash.");
+            return 22;
+        }
         if (actual != expected_sha256_hex) {
             emit("ERR: extracted title does not match the CIA's TMD hash "
                  "(file may be corrupt, truncated, or missing keys/seed).");
@@ -116,6 +122,11 @@ int twl_cia_extract_srl(const std::string &cia_path,
     }
 
     out_srl_path = work_dir + "/content.srl";
-    if (rename(extracted.c_str(), out_srl_path.c_str()) != 0) return 22;
+    if (rename(extracted.c_str(), out_srl_path.c_str()) != 0) {
+        int e = errno;
+        emit("ERR: cannot move the extracted title content into place: " +
+             std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
+        return 22;
+    }
     return 0;
 }
