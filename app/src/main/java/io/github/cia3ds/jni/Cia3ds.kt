@@ -69,7 +69,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     // The engine version is the app version, so it cannot drift from
     // the release the user installed.
-    fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom)"
+    fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom+ndstool)"
 
     fun cancel() {
         runCatching { nativeCancel() }
