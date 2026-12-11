@@ -13,13 +13,18 @@ the pressure. Every 64 MiB streamed, the destination range is written
 back, waited on, and dropped from cache (`SYNC_FILE_RANGE_WRITE |
 SYNC_FILE_RANGE_WAIT_AFTER` via the raw syscall -- bionic declares
 sync_file_range only from API 26 -- then `POSIX_FADV_DONTNEED`).
+32-bit ARM (armeabi-v7a) has no `__NR_sync_file_range`: there the
+syscall is `__NR_arm_sync_file_range` (341), which is
+sync_file_range2 and takes (fd, flags, offset, length) instead of
+(fd, offset, length, flags); all three helpers use it under
+`__arm__` so the writeback is not compiled out on v7a.
 `WAIT_AFTER` is load-bearing: WRITE alone only queues writeback, so the
 pages are still dirty at the fadvise and cannot be evicted. Best-effort;
 errors are ignored, and the helpers are no-ops under `_WIN32` so the
 desktop builds keep working.
 
 There are deliberately three copies of the helper, because the layering
-allows no shared one: `native/copy_file.h` (app header, outside this
+allows no shared one: `native/jni/copy_file.h` (app header, outside this
 tree), `ctrtool/src/util.cpp` `dropCacheBehind`, and `makerom/src/utils.c`
 `DropCacheBehind` (C, like the rest of makerom). ctrtool and makerom are
 separate upstream tools with standalone builds; sharing code between them

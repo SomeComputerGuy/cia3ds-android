@@ -315,11 +315,15 @@ void ReadFile64(void *outbuff, u64 size, u64 offset, FILE *fp)
  * would only queue the writeback: the pages would still be dirty at
  * the posix_fadvise below and could not be evicted. Best-effort:
  * errors are ignored. sync_file_range goes through the syscall
- * because bionic declares it only from API 26. Local patch, see
+ * because bionic declares it only from API 26. 32-bit ARM has no
+ * __NR_sync_file_range -- only __NR_arm_sync_file_range (341), which
+ * is sync_file_range2 (fd, flags, offset, length). Local patch, see
  * ../../LOCAL-PATCHES.md. */
 void DropCacheBehind(int fd, u64 offset, u64 len)
 {
-#ifdef SYS_sync_file_range
+#if defined(__arm__) && defined(__NR_arm_sync_file_range)
+	syscall(__NR_arm_sync_file_range, fd, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER, (off64_t)offset, (off64_t)len);
+#elif defined(SYS_sync_file_range)
 	syscall(SYS_sync_file_range, fd, (off64_t)offset, (off64_t)len, SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
 #endif
 	posix_fadvise(fd, (off64_t)offset, (off64_t)len, POSIX_FADV_DONTNEED);
