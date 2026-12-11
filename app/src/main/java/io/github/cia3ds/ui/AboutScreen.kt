@@ -47,7 +47,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun AboutScreen() {
     val ctx = LocalContext.current
-    val engineVersion = remember { runCatching { Cia3ds.get(ctx).version() }.getOrDefault("?") }
+    val engineVersion = Cia3ds.version()
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
     // Both full texts are generated assets (see app/build.gradle.kts),
     // read off the composition thread only while the section is shown.
