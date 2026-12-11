@@ -6,6 +6,7 @@ import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import io.github.cia3ds.jni.NdsVerdict
 
 sealed interface SpaceCheckResult {
     data class Ok(val available: Long, val needed: Long) : SpaceCheckResult
@@ -57,6 +58,22 @@ fun spaceHeadroomMultiplier(
     }
     return if (fromZip) base + ZIP_TEMP_EXTRA_MULTIPLIER else base
 }
+
+// The one verdict-to-charge mapping, next to the multiplier it feeds:
+// returns the (isNds, isTwlCia) pair for spaceHeadroomMultiplier. A
+// settled verdict charges what it settled as -- a full sniff's info
+// carries isTwlCia, a prefix-settled Nds carries none, so a .cia
+// name is its only signal and is charged as DSiWare. Unknown charges
+// its worst case by name: a .cia as DSiWare (the TWL multiplier wins
+// in spaceHeadroomMultiplier), any other name at the plain base,
+// which is also the NDS multiplier and still leaves a 3DS ROM name
+// reaching the NCSD-rebuild branch.
+fun spaceFlagsForVerdict(verdict: NdsVerdict, isCiaName: Boolean): Pair<Boolean, Boolean> =
+    when (verdict) {
+        NdsVerdict.NotNds -> false to false
+        is NdsVerdict.Nds -> true to (verdict.info?.isTwlCia ?: isCiaName)
+        NdsVerdict.Unknown -> false to isCiaName
+    }
 
 fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
     (inputSizeBytes * headroomMultiplier).toLong()

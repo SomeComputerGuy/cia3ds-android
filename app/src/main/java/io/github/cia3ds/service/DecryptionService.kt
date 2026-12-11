@@ -26,6 +26,7 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
@@ -269,11 +270,15 @@ class DecryptionService : Service() {
                         // case). The exact check on the sniffed info
                         // below still gates the engine itself.
                         val preSniffLow = if (item.verdict != NdsVerdict.NotNds) {
+                            val (preSniffIsNds, preSniffIsTwlCia) = spaceFlagsForVerdict(
+                                item.verdict,
+                                item.isCia,
+                            )
                             checkFreeSpace(this@DecryptionService, spaceNeededBytes(
                                 item.inputSizeBytes,
                                 spaceHeadroomMultiplier(
-                                    isNds = true,
-                                    isTwlCia = item.isCia,
+                                    isNds = preSniffIsNds,
+                                    isTwlCia = preSniffIsTwlCia,
                                 ),
                             ), item.output) as? SpaceCheckResult.Low
                         } else {
@@ -349,6 +354,10 @@ class DecryptionService : Service() {
                         } catch (t: Throwable) {
                             DecryptResult.Failure(t.message ?: "crash")
                         }
+                        val (sniffIsNds, sniffIsTwlCia) = spaceFlagsForVerdict(
+                            if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
+                            item.isCia,
+                        )
                         if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
@@ -366,8 +375,8 @@ class DecryptionService : Service() {
                             spaceNeededBytes(
                                 item.inputSizeBytes,
                                 spaceHeadroomMultiplier(
-                                    isNds = sniffedInfo != null,
-                                    isTwlCia = sniffedInfo?.isTwlCia == true,
+                                    isNds = sniffIsNds,
+                                    isTwlCia = sniffIsTwlCia,
                                     threeDsRomName = item.isThreeDsRom,
                                     useNcsdRebuild = format.useNcsdRebuild,
                                 ),

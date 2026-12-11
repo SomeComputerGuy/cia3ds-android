@@ -97,6 +97,7 @@ import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isSupportedInputName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.scanZip
+import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
@@ -151,7 +152,6 @@ class DecryptUiState : ViewModel() {
     // Bumped on every new input; async work snapshots it at click and
     // drops its result when the input has since changed.
     var inputGeneration by mutableStateOf(0)
-    var resolvingOutputName by mutableStateOf(false)
     var preparingBatch by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
@@ -160,7 +160,6 @@ class DecryptUiState : ViewModel() {
     fun resetRuntime() {
         isRunning = false
         singleJob = false
-        resolvingOutputName = false
         preparingBatch = false
         runningJob?.cancel()
         runningJob = null
@@ -201,20 +200,24 @@ class DecryptUiState : ViewModel() {
         }
     }
 
-    // The one answer to "is this NDS?" for a single input: the
-    // settled sniff verdict when one has run (reset with every new
-    // input, so it always belongs to the current one), otherwise --
-    // for a single-entry zip still awaiting its preview sniff --
-    // the verdict the pick-time index scan stamped on that entry.
     // No name fallback: a single file's sniff runs at pick time (the
-    // preview effect), and dispatch re-sniffs authoritatively. The
-    // format rows, naming and the pick-time space check all read
-    // this one verdict.
-    fun isNds(): Boolean = when (val v = ndsVerdict) {
-        is NdsVerdict.Nds -> true
-        NdsVerdict.NotNds -> false
-        NdsVerdict.Unknown -> zipEntries.singleOrNull()?.verdict is NdsVerdict.Nds
+    // preview effect), and dispatch re-sniffs authoritatively.
+    // The verdict rows, naming and the pick-time space check all
+    // read for this input: the settled sniff when one has run
+    // (reset with every new input, so it always belongs to the
+    // current one), otherwise -- for a single-entry zip -- the
+    // verdict the pick-time index scan stamped on that entry. A
+    // single file still settling (or whose sniff failed) stays
+    // Unknown here; canStart waits out previewLoading, and an
+    // Unknown that survives a failed sniff charges worst-case at
+    // pick time (spaceFlagsForVerdict) while the service's
+    // authoritative sniff decides dispatch.
+    fun effectiveNdsVerdict(): NdsVerdict = when (val v = ndsVerdict) {
+        NdsVerdict.Unknown -> zipEntries.singleOrNull()?.verdict ?: NdsVerdict.Unknown
+        else -> v
     }
+
+    fun isNds(): Boolean = effectiveNdsVerdict() is NdsVerdict.Nds
 
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
@@ -259,11 +262,11 @@ class DecryptUiState : ViewModel() {
                     output = outUri,
                     displayName = "${pickedZipName ?: "zip"} / $entryBase",
                     inputSizeBytes = entry.size,
-                    // The hint the service sniffs from: this input's
-                    // settled verdict when one has run (the
-                    // single-entry zip preview effect), otherwise
-                    // the entry's pick-time verdict.
-                    verdict = if (ndsVerdict == NdsVerdict.Unknown) entry.verdict else ndsVerdict,
+                    // The hint the service sniffs from: the entry's
+                    // pick-time verdict. The service extracts the
+                    // entry and sniffs it authoritatively; this only
+                    // tells it whether a sniff is needed at all.
+                    verdict = entry.verdict,
                     isCia = entry.name.isCiaName(),
                     isThreeDsRom = entry.name.isThreeDsRomName(),
                 )
@@ -408,7 +411,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var metadata by state::metadata
     var gamePreview by state::gamePreview
     var previewLoading by state::previewLoading
-    var resolvingOutputName by state::resolvingOutputName
     var preparingBatch by state::preparingBatch
     val logLines = state.logLines
 
@@ -602,11 +604,12 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 zipEntries.firstOrNull()?.size ?: 0L,
             )
             val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
-            // The one display verdict (see isNds). The service
-            // re-checks space on its authoritative sniff.
-            val spaceIsNds = state.isNds()
-            val spaceIsTwlCia = (state.ndsVerdict as? NdsVerdict.Nds)?.info?.isTwlCia
-                ?: (spaceIsNds && spaceName.isCiaName())
+            // The one display verdict (see effectiveNdsVerdict). The
+            // service re-checks space on its authoritative sniff.
+            val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
+                state.effectiveNdsVerdict(),
+                spaceName.isCiaName(),
+            )
             val check = checkFreeSpace(ctx, spaceNeededBytes(inputBytes, spaceHeadroomMultiplier(
                 isNds = spaceIsNds,
                 isTwlCia = spaceIsTwlCia,
@@ -646,10 +649,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // an unsettled .cia is charged as DSiWare, its worst
             // case), not a multiplier of the summed sizes.
             val peakNeededBytes = zipEntries.maxOfOrNull { entry ->
-                val verdict = entry.verdict
+                val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
+                    entry.verdict,
+                    entry.name.isCiaName(),
+                )
                 spaceNeededBytes(entry.size, spaceHeadroomMultiplier(
-                    isNds = verdict is NdsVerdict.Nds,
-                    isTwlCia = verdict != NdsVerdict.NotNds && entry.name.isCiaName(),
+                    isNds = entryIsNds,
+                    isTwlCia = entryIsTwlCia,
                     fromZip = true,
                     threeDsRomName = entry.name.isThreeDsRomName(),
                     useNcsdRebuild = format.useNcsdRebuild,
@@ -733,7 +739,14 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
             }
 
+            // A single-entry zip whose scan-time settle sniffed the
+            // entry already carries its info on the entry verdict;
+            // a prefix-settled entry carries none, and no banner is
+            // fetched for it -- copying the whole entry just for the
+            // card would duplicate the extraction the service does
+            // (and the one full sniff it runs) for the job itself.
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
+                ?: (zipEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
             if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
                     NdsPreviewCard(info)
@@ -756,17 +769,31 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 // (settled at pick time): a settled NDS entry counts
                 // toward the NDS row, a settled non-NDS entry toward
                 // the 3DS row. An entry whose settling sniff failed
-                // stays Unknown and counts toward neither row -- it is
-                // settled again (or skipped) at batch prep, before its
-                // output is named, never announced as both families.
+                // stays Unknown and counts toward neither row: when
+                // some entries settled it is announced below and
+                // settled again (or skipped) at batch prep, before
+                // its output is named, never announced as both
+                // families; when none settled there is no row to
+                // pick from, the failure takes the label's place and
+                // start stays disabled.
                 val entryVerdicts = zipEntries.map { it.verdict }
                 val zipHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
                 val zipHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
+                val zipHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
+                val batchNoSettled = isBatch && !zipHasNds && !zipHas3ds
                 val showNdsRow = if (isBatch) zipHasNds else state.isNds()
                 val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
                 val bothRows = showThreeDsRow && showNdsRow
                 val useNdsForAction = !isBatch && showNdsRow
-                if (!bothRows) {
+                if (batchNoSettled) {
+                    if (!zipScanning) {
+                        Text(
+                            stringResource(R.string.batch_format_unsettled_all),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                } else if (!bothRows) {
                     Text(
                         stringResource(R.string.format_label),
                         style = MaterialTheme.typography.labelLarge,
@@ -841,6 +868,14 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
+                if (isBatch && zipHasUnknown && (zipHasNds || zipHas3ds)) {
+                    Text(
+                        stringResource(R.string.batch_format_unsettled_some),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
                 if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
                     Text(
                         stringResource(R.string.batch_format_fallback_warning),
@@ -873,13 +908,21 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
 
                 // Every job needs the bound service; single jobs
-                // run through it too.
+                // run through it too. previewLoading gates the
+                // single-file sniff: until it settles, the verdict
+                // (and with it the rows, the suggested name and the
+                // pick-time charge) is not yet made. A batch whose
+                // entries all failed to settle cannot start either.
+                // Single-entry zips have no separate preview flight:
+                // their entries settled in the pick-time scan, which
+                // zipScanning above already gates.
                 val canStart = !isRunning &&
-                    !resolvingOutputName &&
+                    !previewLoading &&
                     !preparingBatch &&
                     service != null &&
                     (batchState?.value !is BatchState.Running) &&
                     !zipScanning &&
+                    !batchNoSettled &&
                     when (inputMode) {
                         InputMode.SingleFile -> singleFileUri != null
                         InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
@@ -892,32 +935,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         if (isBatch) {
                             pickOutputTree.launch(null)
                         } else {
-                            resolvingOutputName = true
-                            val clickedNdsFormat = ndsFormat
-                            val clickedFormat = format
-                            val clickedGeneration = state.inputGeneration
-                            val template = outputTemplateState.value
                             val baseName = when (inputMode) {
                                 InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
                                 InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
                                 else -> null
                             } ?: "decrypted"
-                            appScope.launch {
-                                try {
-                                    val isNds = state.isNds()
-                                    if (state.inputGeneration != clickedGeneration) return@launch
-                                    val suggestedName = if (isNds) {
-                                        applyTemplate(template, baseName, clickedNdsFormat)
-                                    } else {
-                                        applyTemplate(template, baseName, clickedFormat)
-                                    }
-                                    pickOutputFile.launch(suggestedName)
-                                } finally {
-                                    if (state.inputGeneration == clickedGeneration) {
-                                        resolvingOutputName = false
-                                    }
-                                }
+                            val suggestedName = if (state.isNds()) {
+                                applyTemplate(outputTemplateState.value, baseName, ndsFormat)
+                            } else {
+                                applyTemplate(outputTemplateState.value, baseName, format)
                             }
+                            pickOutputFile.launch(suggestedName)
                         }
                     },
                 ) {
@@ -1146,26 +1174,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         }
         previewLoading = false
-    }
-
-    // A single-entry zip may be an NDS title (a plain ROM, or a
-    // .cia holding a DSiWare title); sniff its entry now so the
-    // format rows, preview card and save-as name follow the NDS
-    // side before the user taps save. An entry whose pick-time
-    // verdict already settled NotNds needs no sniff: the name and
-    // prefix tests are the ones the full sniff starts with.
-    // Keyed on the generation too, like the single-file effect:
-    // re-picking the same zip clears the verdict in reset.
-    LaunchedEffect(pickedZipUri, zipEntries, state.inputGeneration) {
-        if (inputMode != InputMode.Zip || zipEntries.size != 1) return@LaunchedEffect
-        val entry = zipEntries.first()
-        if (entry.verdict == NdsVerdict.NotNds) return@LaunchedEffect
-        val zipUri = pickedZipUri ?: return@LaunchedEffect
-        val effectGeneration = state.inputGeneration
-        val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
-        if (state.inputGeneration == effectGeneration) {
-            state.storeNdsSniff(effectGeneration, sniff)
-        }
     }
 
     LaunchedEffect(incomingUriState.value) {
@@ -1524,9 +1532,9 @@ private suspend fun sniffNdsEntry(
     // temp copy just to be sniffed. The prefix comes from the pick-time
     // zip index; only a TWL entry — or one the prefix does not settle —
     // is extracted in full below, by entry index. Used for the
-    // scan-time settling above, the single-entry zip preview, and
-    // batch prep's retry of any entry still Unknown; the service
-    // still sniffs its own extracted temp per item authoritatively.
+    // scan-time settling above and batch prep's retry of any entry
+    // still Unknown; the service still sniffs its own extracted
+    // temp per item authoritatively.
     if (entry.name.isCiaName()) {
         val twl = entry.prefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
         if (twl == 0) return NdsSniffResult.NotNds
