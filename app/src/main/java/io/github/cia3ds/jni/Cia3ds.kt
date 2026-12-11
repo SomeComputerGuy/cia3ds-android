@@ -93,51 +93,73 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNative(
-        input = input,
-        output = output,
-        errorLabel = "Native decrypt threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { inFd, outFd, pcb, lcb ->
-            ensureSeedDb()
-            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-            val fetcher = SeedFetcher(appCtx)
-            val scb = NativeSeedFetcherCallback { tid ->
-                runBlocking { fetcher.fetch(tid) { line ->
-                    LogStream.append(line)
-                    logEmit(line)
-                } }
+    ): DecryptResult {
+        // The job collecting this decrypt's flow: its cancellation
+        // is what the seed callback below polls between CDN
+        // attempts (see there).
+        val callerJob = currentCoroutineContext().job
+        return runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native decrypt threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                ensureSeedDb()
+                val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+                val fetcher = SeedFetcher(appCtx)
+                val scb = NativeSeedFetcherCallback { tid ->
+                    // The CDN lookup can take tens of seconds; wire
+                    // this call's own job into it so a cancel lands
+                    // between its country attempts (native polls its
+                    // cancel flag only after this callback returns).
+                    // Cancellation folds to null at this JNI boundary:
+                    // native then falls back as it would for no seed.
+                    try {
+                        runBlocking {
+                            fetcher.fetch(
+                                tid,
+                                { line ->
+                                    LogStream.append(line)
+                                    logEmit(line)
+                                },
+                                isCancelled = { callerJob.isCancelled },
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        null
+                    }
+                }
+                nativeDecryptCia(
+                    inFd,
+                    outFd,
+                    seedDbFile().absolutePath,
+                    tmpDir,
+                    originalName,
+                    format.useNcsdRebuild,
+                    pcb,
+                    lcb,
+                    scb,
+                )
+            },
+        ) { rc ->
+            when (rc) {
+                0 -> DecryptResult.Success
+                10 -> DecryptResult.AlreadyDecrypted
+                11 -> DecryptResult.Failure("ctrtool extracted no contents from this file (corrupt or unsupported file)")
+                12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (wrong file type, or corrupt)")
+                13 -> DecryptResult.Cancelled
+                6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
+                5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
+                1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
+                2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
+                4 -> DecryptResult.Failure("Could not write the result to the chosen output (out of storage, or destination unwritable)")
+                7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
+                8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
+                9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+                25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
+                else -> DecryptResult.Failure("Engine error code $rc")
             }
-            nativeDecryptCia(
-                inFd,
-                outFd,
-                seedDbFile().absolutePath,
-                tmpDir,
-                originalName,
-                format.useNcsdRebuild,
-                pcb,
-                lcb,
-                scb,
-            )
-        },
-    ) { rc ->
-        when (rc) {
-            0 -> DecryptResult.Success
-            10 -> DecryptResult.AlreadyDecrypted
-            11 -> DecryptResult.Failure("ctrtool extracted no contents from this file (corrupt or unsupported file)")
-            12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (wrong file type, or corrupt)")
-            13 -> DecryptResult.Cancelled
-            6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
-            5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
-            1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
-            2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
-            4 -> DecryptResult.Failure("Could not write the result to the chosen output (out of storage, or destination unwritable)")
-            7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
-            8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
-            9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
-            25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
-            else -> DecryptResult.Failure("Engine error code $rc")
         }
     }
 
@@ -416,7 +438,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
             pfd.use {
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
-                    runBlocking { fetcher.fetch(tid) {} }
+                    try {
+                        runBlocking { fetcher.fetch(tid, log = {}) }
+                    } catch (e: CancellationException) {
+                        null
+                    }
                 }
                 val r = nativePreview(it.fd, seedDbFile().absolutePath, tmpDir, scb)
                     ?: return@use null
@@ -437,12 +463,17 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }.getOrNull()
     }
 
-    // In filesDir, not cacheDir: the system trims cacheDir under low
-    // storage (and the user can clear it) without killing the process,
-    // which would leave seedDbEnsured set while the file is gone and
-    // every native job failing on a missing --seeddb.
+    // In noBackupFilesDir, not cacheDir and not filesDir: the
+    // system trims cacheDir under low storage (and the user can
+    // clear it) without killing the process, which would leave
+    // seedDbEnsured set while the file is gone and every native
+    // job failing on a missing --seeddb; but filesDir is swept
+    // into every cloud backup / device transfer (the backup rules
+    // exclude only cache), and this is vendored data re-created
+    // from the bundled asset on every install. noBackupFilesDir
+    // is neither trimmed nor backed up.
     private fun seedDbFile(): File =
-        appCtx.filesDir.resolve("seeddb.bin")
+        appCtx.noBackupFilesDir.resolve("seeddb.bin")
 
     // One-time seed-db setup, safe under the overlapping IO jobs
     // that call it (sniff, preview and engine entry points race on
@@ -456,8 +487,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // volatile flag instead of re-reading and re-comparing the
     // asset on every decrypt and preview -- but the flag is only
     // trusted while the file is still there, so even a removal the
-    // filesDir home cannot prevent (storage surgery, a restore)
-    // re-runs the setup instead of handing native a missing path.
+    // noBackupFilesDir home cannot prevent (storage surgery, a
+    // restore) re-runs the setup instead of handing native a
+    // missing path.
     private fun ensureSeedDb() {
         val target = seedDbFile()
         if (seedDbEnsured && target.exists()) return
@@ -478,6 +510,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 runCatching { tmp.delete() }
             }
             seedDbEnsured = true
+            // Take back the pre-move home: seeddb.bin used to live
+            // in filesDir, where cloud backup / device transfer
+            // would carry this vendored data appliance-to-appliance
+            // for as long as the stale copy sat there. The copy in
+            // noBackupFilesDir above is the one native reads.
+            runCatching { appCtx.filesDir.resolve(SEEDDB_ASSET).delete() }
         }
     }
 

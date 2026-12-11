@@ -4,9 +4,13 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -25,7 +29,20 @@ class SeedFetcher(private val appCtx: Context) {
 
     private val seedDir: File = appCtx.cacheDir.resolve("seeds").apply { mkdirs() }
 
-    suspend fun fetch(titleIdHex: String, log: (String) -> Unit = {}): ByteArray? =
+    // isCancelled is the caller's cancellation signal for the
+    // native-callback path, where this fetch runs under runBlocking
+    // inside a NonCancellable native call: the coroutine context
+    // here can never be cancelled (the shield above it), but the
+    // caller's own job can -- the callback wires its job in so a
+    // cancel lands between country attempts instead of after all
+    // of them (~45 s of connect/read timeouts). Cancellation
+    // throws CancellationException, never a null seed: the
+    // callback folds it to null at the JNI boundary.
+    suspend fun fetch(
+        titleIdHex: String,
+        log: (String) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ): ByteArray? =
         withContext(Dispatchers.IO) {
             val tid = titleIdHex.lowercase(Locale.US).removePrefix("0x")
             if (tid.length != 16) {
@@ -58,6 +75,11 @@ class SeedFetcher(private val appCtx: Context) {
 
             var allCountriesReturned404 = true
             for (country in COUNTRIES) {
+                currentCoroutineContext().ensureActive()
+                if (isCancelled()) {
+                    log("seed: cancelled")
+                    throw CancellationException("seed fetch cancelled")
+                }
                 val tidUpper = tid.uppercase(Locale.US)
                 val url = URL("https://kagiya-ctr.cdn.nintendo.net/title/0x$tidUpper/ext_key?country=$country")
                 Log.d("SeedFetcher", "GET $url")
@@ -98,8 +120,18 @@ class SeedFetcher(private val appCtx: Context) {
                         conn.disconnect()
                     }
                 } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
                     Log.w("SeedFetcher", "fetch failed for $tid ($country)", t)
                     allCountriesReturned404 = false
+                    // Every country is the same host (only the
+                    // country query differs), so a connect-level
+                    // failure -- no route, DNS, timeout, TLS --
+                    // will fail the same way for each remaining
+                    // country: stop after the first instead of
+                    // paying its timeout per country. A answered
+                    // HTTP status above still tries the next
+                    // country.
+                    if (t is IOException) break
                 }
             }
 
@@ -117,7 +149,13 @@ class SeedFetcher(private val appCtx: Context) {
             ?: return true
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        // INTERNET alone is not reachability: a captive portal (or
+        // a radio with no upstream) advertises it while every
+        // request stalls to its timeout. VALIDATED is the system's
+        // own proof the network reaches the internet; without it
+        // the bundled seeddb is the answer, immediately.
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     private fun cdnSocketFactory(): SSLSocketFactory? {
