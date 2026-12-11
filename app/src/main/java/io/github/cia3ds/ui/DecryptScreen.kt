@@ -181,6 +181,12 @@ class DecryptUiState : ViewModel() {
     // resetRuntime): a finished job the service still holds must
     // not resurrect onto a newly picked input.
     var singleJob by mutableStateOf(false)
+    // True while this state's batch view should show a batch job
+    // the service holds (set at batch launch or when a held batch
+    // state is adopted after relaunch, cleared by resetRuntime):
+    // a finished batch the service still holds must not show on a
+    // newly picked input. The batch twin of singleJob.
+    var batchJob by mutableStateOf(false)
     var percent by mutableStateOf(0)
     var status by mutableStateOf("")
     var lastResult by mutableStateOf<DecryptResult?>(null)
@@ -225,6 +231,7 @@ class DecryptUiState : ViewModel() {
     fun resetRuntime() {
         isRunning = false
         singleJob = false
+        batchJob = false
         requestedFormat = OutputFormat.Cia
         preparingBatch = false
         runningJob?.cancel()
@@ -415,6 +422,161 @@ class DecryptUiState : ViewModel() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 runCatching { DocumentFile.fromSingleUri(appCtx, uri)?.delete() }
+            }
+        }
+    }
+
+    // Output-pick space preflight for a single file, off the main
+    // thread: the picker callback only forwards the Uri (and asks
+    // for notifications); the size query and the space resolution
+    // (provider queries, StatFs, an fd open -- see
+    // resolveSpaceVolumes) run on IO in viewModelScope and only
+    // then, back on the main dispatcher, set the low-space warning
+    // or start. Generation-guarded like the scans: a result for a
+    // superseded input is dropped, never started.
+    fun checkSingleOutputSpace(ctx: Context, service: DecryptionService?, outUri: Uri) {
+        val checkGeneration = inputGeneration
+        val capturedMode = inputMode
+        val capturedUri = singleFileUri
+        val capturedZipSize = zipEntries.firstOrNull()?.size ?: 0L
+        val capturedName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
+        val capturedVerdict = effectiveNdsVerdict()
+        val capturedFormat = format
+        viewModelScope.launch {
+            val checked = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        ctx.contentResolver.takePersistableUriPermission(
+                            outUri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                        )
+                    }
+                    val inputBytes = singleInputSizeBytes(
+                        ctx, capturedMode, capturedUri, capturedZipSize,
+                    )
+                    // The one display verdict (effectiveNdsVerdict,
+                    // captured above); the service re-checks space
+                    // on its authoritative sniff.
+                    val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
+                        capturedVerdict,
+                        capturedName.isCiaName(),
+                    )
+                    val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
+                        inputBytes,
+                        isNds = spaceIsNds,
+                        isTwlCia = spaceIsTwlCia,
+                        fromZip = capturedMode == InputMode.Zip,
+                        threeDsRomName = capturedName.isThreeDsRomName(),
+                        useNcsdRebuild = capturedFormat.useNcsdRebuild,
+                    )
+                    inputBytes to resolveSpaceVolumes(ctx, outUri)
+                        .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Log.e(TAG, "single space check failed", t)
+                null
+            }
+            if (inputGeneration != checkGeneration) return@launch
+            if (checked == null) {
+                status = ctx.getString(
+                    R.string.error_generic,
+                    ctx.getString(R.string.error_service_unavailable),
+                )
+                return@launch
+            }
+            val (inputBytes, check) = checked
+            if (check is SpaceCheckResult.Low) {
+                Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
+                pendingLowSpace =
+                    PendingSpaceWarning.Single(outUri, inputBytes, check.available, check.needed)
+            } else {
+                startSingleAfterOutputPicked(ctx, service, outUri, inputBytes)
+            }
+        }
+    }
+
+    // Output-pick space preflight for a batch, off the main thread
+    // like checkSingleOutputSpace: the tree callback only forwards
+    // the Uri; the peak charge over the snapshot candidates and
+    // the volume resolution run on IO, generation-guarded, and
+    // only then set the low-space warning or start the batch prep.
+    fun checkBatchOutputSpace(
+        ctx: Context,
+        service: DecryptionService?,
+        template: String,
+        treeUri: Uri,
+    ) {
+        val checkGeneration = inputGeneration
+        // One candidate list for both batch inputs: a zip's
+        // entries and a multi-pick's direct files contribute
+        // (name, size, settled verdict) the same way; only the
+        // zip charges carry the extracted-temp peak (fromZip).
+        val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
+            InputMode.Zip -> zipEntries.map { Triple(it.name, it.size, it.verdict) }
+            InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
+            else -> emptyList()
+        }
+        val totalBytes = spaceCandidates.sumOf { it.second }
+        val capturedMode = inputMode
+        val capturedFormat = format
+        viewModelScope.launch {
+            val check = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        ctx.contentResolver.takePersistableUriPermission(
+                            treeUri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                        )
+                    }
+                    // Items run one at a time, so the upfront need
+                    // is the largest per-item peak on each volume
+                    // (zip temp + base peak in cache, one output at
+                    // the destination, on the scanned verdicts the
+                    // service re-sniffs per item; an unsettled .cia
+                    // is charged as DSiWare, its worst case), not a
+                    // multiplier of the summed sizes.
+                    var peakCacheBytes = 0L
+                    var peakDestBytes = 0L
+                    for ((candName, candSize, candVerdict) in spaceCandidates) {
+                        val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
+                            candVerdict,
+                            candName.isCiaName(),
+                        )
+                        val (entryCacheBytes, entryDestBytes) = spaceChargeBytes(
+                            candSize,
+                            isNds = entryIsNds,
+                            isTwlCia = entryIsTwlCia,
+                            fromZip = capturedMode == InputMode.Zip,
+                            threeDsRomName = candName.isThreeDsRomName(),
+                            useNcsdRebuild = capturedFormat.useNcsdRebuild,
+                        )
+                        peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
+                        peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
+                    }
+                    resolveSpaceVolumes(ctx, treeUri)
+                        .checkFreeSpace(peakCacheBytes, peakDestBytes)
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Log.e(TAG, "batch space check failed", t)
+                null
+            }
+            if (inputGeneration != checkGeneration) return@launch
+            if (check == null) {
+                status = ctx.getString(
+                    R.string.error_generic,
+                    ctx.getString(R.string.error_service_unavailable),
+                )
+                return@launch
+            }
+            if (check is SpaceCheckResult.Low) {
+                Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
+                pendingLowSpace = PendingSpaceWarning.Batch(treeUri, check.available, check.needed)
+            } else {
+                startBatch(ctx, service, template, treeUri)
             }
         }
     }
@@ -740,9 +902,14 @@ class DecryptUiState : ViewModel() {
                 // outputs this call just made owned by nobody --
                 // no job will write or clean them. Treat it
                 // exactly like the launch() failure above: take
-                // the outputs back and show the error.
+                // the outputs back and show the error, and do not
+                // adopt the job (batchJob stays with whoever
+                // launched or adopted the held state).
                 when (val startResult = boundService.startBatch(items, capturedFormat, capturedNdsFormat)) {
-                    BatchStart.Started -> requestedFormat = capturedFormat
+                    BatchStart.Started -> {
+                        requestedFormat = capturedFormat
+                        batchJob = true
+                    }
                     BatchStart.Busy, BatchStart.StartFailed -> {
                         withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(ctx, items) }
                         status = ctx.getString(
@@ -852,6 +1019,29 @@ fun DecryptScreen(state: DecryptUiState) {
     // input, a held Done must not resurrect onto it.
     LaunchedEffect(batchState?.value) {
         val bs = batchState?.value ?: return@LaunchedEffect
+        // Adopt a batch job this state owns, before the single
+        // mirror below: a Running batch always (inputSwitchDisabled
+        // blocks any new input while it runs, so it cannot be
+        // stale), a held Done/Cancelled batch only when this state
+        // launched it (state.batchJob) or adopted it outright with
+        // no input loaded (relaunch) -- the same guard the single
+        // Done mirror applies. A held batch state from a previous
+        // input (batchJob cleared by resetForNewInput) is never
+        // adopted onto the new one.
+        when (bs) {
+            is BatchState.Running -> if (bs.total > 1) state.batchJob = true
+            is BatchState.Done -> if (bs.results.size > 1 &&
+                (state.batchJob || inputMode == InputMode.None)
+            ) {
+                state.batchJob = true
+            }
+            is BatchState.Cancelled -> if (bs.total > 1 &&
+                (state.batchJob || inputMode == InputMode.None)
+            ) {
+                state.batchJob = true
+            }
+            BatchState.Idle -> {}
+        }
         if (isBatch) return@LaunchedEffect
         when (bs) {
             is BatchState.Running -> {
@@ -913,7 +1103,11 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
             }
             is BatchState.Cancelled -> {
-                if (!state.singleJob) return@LaunchedEffect
+                // A batch cancel is the batch view's, never a
+                // single result. A single cancel gets the same
+                // None adoption as Done above.
+                if (bs.total > 1) return@LaunchedEffect
+                if (!state.singleJob && inputMode != InputMode.None) return@LaunchedEffect
                 isRunning = false
                 lastResult = DecryptResult.Cancelled
                 status = ctx.getString(R.string.single_cancelled)
@@ -1047,39 +1241,12 @@ fun DecryptScreen(state: DecryptUiState) {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                ctx.contentResolver.takePersistableUriPermission(
-                    uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            }
-            val inputBytes = singleInputSizeBytes(
-                ctx,
-                inputMode,
-                singleFileUri,
-                zipEntries.firstOrNull()?.size ?: 0L,
-            )
-            val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
-            // The one display verdict (see effectiveNdsVerdict). The
-            // service re-checks space on the verdict it dispatches on.
-            val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
-                state.effectiveNdsVerdict(),
-                spaceName.isCiaName(),
-            )
-            val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(inputBytes,
-                isNds = spaceIsNds,
-                isTwlCia = spaceIsTwlCia,
-                fromZip = inputMode == InputMode.Zip,
-                threeDsRomName = spaceName.isThreeDsRomName(),
-                useNcsdRebuild = format.useNcsdRebuild,
-            )
-            val check = resolveSpaceVolumes(ctx, uri).checkFreeSpace(spaceCacheBytes, spaceDestBytes)
-            if (check is SpaceCheckResult.Low) {
-                Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace =
-                    PendingSpaceWarning.Single(uri, inputBytes, check.available, check.needed)
-            } else {
-                startSingleAfterOutputPicked(uri, inputBytes)
-            }
+            // Main thread only forwards the Uri (and asks for
+            // notifications at tap time); the grant, the size
+            // query and the space resolution run on IO in
+            // checkSingleOutputSpace.
+            requestNotificationsIfNeeded()
+            state.checkSingleOutputSpace(ctx, service, uri)
         }
     }
 
@@ -1092,53 +1259,12 @@ fun DecryptScreen(state: DecryptUiState) {
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            runCatching {
-                ctx.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-                )
-            }
-            // One candidate list for both batch inputs: a zip's
-            // entries and a multi-pick's direct files contribute
-            // (name, size, settled verdict) the same way; only the
-            // zip charges carry the extracted-temp peak (fromZip).
-            val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
-                InputMode.Zip -> zipEntries.map { Triple(it.name, it.size, it.verdict) }
-                InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
-                else -> emptyList()
-            }
-            val totalBytes = spaceCandidates.sumOf { it.second }
-            // Items run one at a time, so the upfront need is the
-            // largest per-item peak on each volume (zip temp + base
-            // peak in cache, one output at the destination, on the
-            // same scanned verdicts the service re-sniffs per item;
-            // an unsettled .cia is charged as DSiWare, its worst
-            // case), not a multiplier of the summed sizes.
-            var peakCacheBytes = 0L
-            var peakDestBytes = 0L
-            for ((candName, candSize, candVerdict) in spaceCandidates) {
-                val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
-                    candVerdict,
-                    candName.isCiaName(),
-                )
-                val (entryCacheBytes, entryDestBytes) = spaceChargeBytes(candSize,
-                    isNds = entryIsNds,
-                    isTwlCia = entryIsTwlCia,
-                    fromZip = inputMode == InputMode.Zip,
-                    threeDsRomName = candName.isThreeDsRomName(),
-                    useNcsdRebuild = format.useNcsdRebuild,
-                )
-                peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
-                peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
-            }
-            val check = resolveSpaceVolumes(ctx, uri).checkFreeSpace(peakCacheBytes, peakDestBytes)
-            if (check is SpaceCheckResult.Low) {
-                Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
-            } else {
-                startBatchAfterTreePicked(uri)
-            }
+            // Main thread only forwards the Uri (and asks for
+            // notifications at tap time); the grant, the peak
+            // charge and the space resolution run on IO in
+            // checkBatchOutputSpace.
+            requestNotificationsIfNeeded()
+            state.checkBatchOutputSpace(ctx, service, outputTemplateState.value, uri)
         }
     }
 
@@ -1548,9 +1674,15 @@ fun DecryptScreen(state: DecryptUiState) {
             // when this state has no zip loaded (relaunched while a
             // batch runs or after it ended).
             val bs = batchState?.value
-            val batchJobView = isBatch ||
-                (bs is BatchState.Running && bs.total > 1) ||
-                (bs is BatchState.Done && bs.results.size > 1)
+            // The batch view is this state's own batch job: one it
+            // launched or adopted (state.batchJob, set by the
+            // mirror effect above), or one still Running (which
+            // blocks any new input, so it cannot be stale). A held
+            // Done/Cancelled from a previous input falls through
+            // to the single view (the new input's own log) instead
+            // of showing the old batch's log under it.
+            val batchJobView = state.batchJob ||
+                (bs is BatchState.Running && bs.total > 1)
             if (batchJobView) {
                 if (batchState?.value !is BatchState.Running && status.isNotEmpty()) {
                     Text(
@@ -1635,7 +1767,13 @@ fun DecryptScreen(state: DecryptUiState) {
                     onClick = { showStopDialog = true },
                     onClickLabel = stopLabel,
                 )
-                isBatch && bs is BatchState.Done -> {
+                // A held Done/Cancelled is this state's batch
+                // result only when it launched or adopted it
+                // (state.batchJob): after a new input is loaded
+                // (resetForNewInput cleared batchJob) a previous
+                // batch's Done must fall through to the start pill
+                // below, not deadlock it with a dead summary.
+                state.batchJob && bs is BatchState.Done -> {
                     val ok = bs.results.count { it.result is DecryptResult.Success }
                     val skipped = bs.results.count { it.result is DecryptResult.AlreadyDecrypted }
                     val failed = bs.results.count { it.result is DecryptResult.Failure }
@@ -1645,6 +1783,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
                     )
                 }
+                state.batchJob && bs is BatchState.Cancelled ->
+                    ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
                 !isBatch && lastResult is DecryptResult.Success ->
                     ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
                 !isBatch && lastResult is DecryptResult.AlreadyDecrypted ->
@@ -1747,7 +1887,15 @@ fun DecryptScreen(state: DecryptUiState) {
         }
     }
 
-    if (showStopDialog) {
+    // The stop dialog belongs to a running job only: clear its
+    // flag when the job ends, so it cannot stay open over the
+    // finished bar (Stop would call cancel() on a finished job)
+    // or reappear when the next job starts.
+    LaunchedEffect(inputSwitchDisabled) {
+        if (!inputSwitchDisabled) showStopDialog = false
+    }
+
+    if (showStopDialog && inputSwitchDisabled) {
         AlertDialog(
             onDismissRequest = { showStopDialog = false },
             title = { Text(stringResource(R.string.stop_decrypting_title)) },
