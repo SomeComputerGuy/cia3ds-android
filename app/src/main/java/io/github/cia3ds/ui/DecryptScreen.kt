@@ -162,12 +162,12 @@ class DecryptUiState : ViewModel() {
     var preparingBatch by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
-    val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header) }
+    val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
 
     // Every cleared log starts again from the session header.
     fun resetLog() {
         logLines.clear()
-        logLines.addAll(SessionInfo.header)
+        logLines.addAll(SessionInfo.header())
     }
 
     fun resetRuntime() {

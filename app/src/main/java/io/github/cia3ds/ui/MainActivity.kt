@@ -158,10 +158,11 @@ private enum class Screen { Decrypt, Settings, About }
 // in total), so a long log is copied from its tail.
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
-// The top bar's log icon: a menu to save or copy the current job log.
-// Both read LogStream's file, which every single and batch job writes,
-// so this needs nothing from the Decrypt screen's state. The items are
-// disabled while there is no log yet.
+// The top bar's log icon: a menu to save or copy the latest job
+// log. Both read LogStream's readable file (the current job's log
+// once it holds more than the session header, else the previous
+// process's log), so this needs nothing from the Decrypt screen's
+// state. The items are disabled while there is no log yet.
 @Composable
 private fun LogMenu() {
     val ctx = LocalContext.current
@@ -174,7 +175,7 @@ private fun LogMenu() {
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 runCatching {
-                    val src = LogStream.file(ctx)
+                    val src = LogStream.readableFile(ctx)
                     if (src.exists()) {
                         ctx.contentResolver.openOutputStream(uri, "wt")?.use { os ->
                             src.inputStream().use { it.copyTo(os) }
@@ -186,7 +187,7 @@ private fun LogMenu() {
     }
     Box {
         IconButton(onClick = {
-            hasLog = LogStream.file(ctx).let { it.exists() && it.length() > 0 }
+            hasLog = LogStream.readableFile(ctx).let { it.exists() && it.length() > 0 }
             expanded = true
         }) {
             Icon(
@@ -213,7 +214,7 @@ private fun LogMenu() {
                     scope.launch {
                         val text = withContext(Dispatchers.IO) {
                             runCatching {
-                                val f = LogStream.file(ctx)
+                                val f = LogStream.readableFile(ctx)
                                 java.io.RandomAccessFile(f, "r").use { raf ->
                                     val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
                                     raf.seek(start)
