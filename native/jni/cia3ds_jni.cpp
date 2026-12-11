@@ -80,6 +80,34 @@ bool is_twl_title_id_hex(const std::string &title_id_hex) {
     return is_twl_title_id(strtoull(title_id_hex.c_str(), nullptr, 16));
 }
 
+/* The one CDN-seed fetch, shared by the decrypt and preview entry
+ * points: the seed for title_id as lowercase hex when the CDN
+ * answers a 16-byte seed, "" when there is no title id, the input
+ * is already decrypted, or no fetcher callback was given. The
+ * decrypt caller passes its log sink so the querying/hit/miss
+ * lines stay exactly as they were; preview passes nullptr and
+ * calls it bare (it has no log lines). */
+std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
+                               const std::string &title_id,
+                               bool already_decrypted) {
+    if (title_id.empty() || already_decrypted || !fetcher.callback) {
+        return "";
+    }
+    if (sink) sink->emitf("seed-fetch: querying CDN for %s", title_id.c_str());
+    std::string raw = fetcher.fetch(title_id);
+    if (raw.size() != 16) {
+        if (sink) sink->emit("seed-fetch: CDN miss, falling back to bundled seeddb.bin");
+        return "";
+    }
+    char buf[33];
+    for (size_t i = 0; i < 16; ++i) {
+        snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
+    }
+    buf[32] = '\0';
+    if (sink) sink->emitf("seed-fetch: using CDN seed %s", buf);
+    return buf;
+}
+
 CiaKind classify_kind(const std::string &title_id_hex) {
     if (title_id_hex.size() < 8) return CiaKind::Unknown;
     std::string hi = title_id_hex.substr(0, 8);
@@ -119,8 +147,9 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
      * one), so the binary sniff that failed on the picked fd -- a
      * pipe cannot be pread -- can just run again here and read the
      * title/version/crypto/NCSD fields from the formats directly.
-     * That is the metadata of record when it succeeds; the ctrtool
-     * output below is still captured for the log and as a fallback
+     * That is the metadata of record when it succeeds (the regular
+     * fd path never runs ctrtool --info either), so the full
+     * in-process ctrtool --info below runs only as the fallback
      * for inputs the sniff does not parse (e.g. a bare NCCH). */
     SniffedMetadata sniffed;
     bool sniffed_ok = false;
@@ -132,6 +161,15 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
                       && sniffed.valid;
         }
     }
+    if (sniffed_ok) {
+        out.title_id = sniffed.title_id;
+        out.title_version = sniffed.title_version;
+        out.already_decrypted = sniffed.already_decrypted;
+        out.is_3ds = sniffed.is_3ds;
+        out.kind = classify_kind(out.title_id);
+        return out;
+    }
+
     sink.emitf("$ ctrtool --info --seeddb=%s %s",
                seeddb_path.c_str(), input_path.c_str());
     StdoutCapture cap(capture_path);
@@ -142,15 +180,6 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
     sink.emitBlock(text);
     sink.emitf("[ctrtool --info exit=%d]", rc);
     out.info_rc = rc;
-
-    if (sniffed_ok) {
-        out.title_id = sniffed.title_id;
-        out.title_version = sniffed.title_version;
-        out.already_decrypted = sniffed.already_decrypted;
-        out.is_3ds = sniffed.is_3ds;
-        out.kind = classify_kind(out.title_id);
-        return out;
-    }
 
     // ctrtool prints "TitleId:" (CIA/CCI) or "Title id:" (bare NCCH).
     std::regex tid_re(R"(Title\s*[iI][dD]\s*:\s*([0-9a-fA-F]{16}))");
@@ -758,21 +787,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
-    std::string cdn_seed_hex;
-    if (!info.title_id.empty() && !info.already_decrypted && seedFetcherCallback) {
-        sink.emitf("seed-fetch: querying CDN for %s", info.title_id.c_str());
-        std::string raw = seedFetcher.fetch(info.title_id);
-        if (raw.size() == 16) {
-            char buf[33];
-            for (size_t i = 0; i < 16; ++i) {
-                snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
-            }
-            cdn_seed_hex = buf;
-            sink.emitf("seed-fetch: using CDN seed %s", cdn_seed_hex.c_str());
-        } else {
-            sink.emit("seed-fetch: CDN miss, falling back to bundled seeddb.bin");
-        }
-    }
+    std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
+                                                  info.title_id,
+                                                  info.already_decrypted);
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1215,16 +1232,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     bool parsed = false;
 
     if (!sniffed.is_twl_cia) {
-        std::string cdn_seed_hex;
-        if (!sniffed.title_id.empty() && !sniffed.already_decrypted && seedFetcherCallback) {
-            std::string raw = seedFetcher.fetch(sniffed.title_id);
-            if (raw.size() == 16) {
-                char buf[33];
-                for (size_t i = 0; i < 16; ++i)
-                    snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
-                cdn_seed_hex = buf;
-            }
-        }
+        std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, nullptr,
+                                                      sniffed.title_id,
+                                                      sniffed.already_decrypted);
 
         {
             StdoutCapture cap(log_path);
