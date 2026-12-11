@@ -66,11 +66,12 @@ with `adb install` or transfer to the device manually.
 
 ## Usage
 
-The app has a single **Decrypt** tab that handles one file or many.
+The **Decrypt** screen handles one file or many. **Settings** and **About**
+open from the icons at the top right.
 
 ### Single file
 
-1. Tap *Choose .cia/.3ds/.cci/.nds/.dsi/.srl* and pick the file.
+1. Tap *Choose a file* and pick the file (or a `.zip`, see below).
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
    latter two only apply to game titles; DLC, updates, and system titles
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
@@ -82,7 +83,7 @@ The app has a single **Decrypt** tab that handles one file or many.
 
 ### Multiple files (zip)
 
-1. Tap *Choose a .zip file* and pick a zip containing one or more
+1. Tap *Choose a file* and pick a zip containing one or more
    `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files.
    - If the zip has one entry inside, it acts like a single file (save-as).
    - If it has multiple entries, the app switches to batch mode.

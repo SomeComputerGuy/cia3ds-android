@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -670,29 +669,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
-    val pickSingleFile = rememberLauncherForActivityResult(
+    val pickFile = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             val name = DocumentFile.fromSingleUri(ctx, uri)?.name
             val lower = name?.lowercase() ?: ""
-            if (lower.endsWith(".zip")) {
-                singleFileError = ctx.getString(R.string.single_pick_rejected_zip)
-                return@rememberLauncherForActivityResult
+            when {
+                lower.endsWith(".zip") -> acceptZip(uri, name)
+                lower.isSupportedInputName() -> acceptSingle(uri, name)
+                else -> {
+                    singleFileError = ctx.getString(R.string.single_pick_rejected_other)
+                }
             }
-            if (!lower.isSupportedInputName()) {
-                singleFileError = ctx.getString(R.string.single_pick_rejected_other)
-                return@rememberLauncherForActivityResult
-            }
-            acceptSingle(uri, name)
-        }
-    }
-
-    val pickZipFile = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            acceptZip(uri, DocumentFile.fromSingleUri(ctx, uri)?.name)
         }
     }
 
@@ -786,106 +775,64 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val controlsContent: @Composable () -> Unit = {
-            if (inputMode != InputMode.Zip) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Button(
+                    enabled = !inputSwitchDisabled,
+                    onClick = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) },
+                    modifier = Modifier.weight(1f),
                 ) {
-                    Button(
-                        enabled = !inputSwitchDisabled,
-                        onClick = { pickSingleFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "*/*")) },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = if (inputMode == InputMode.SingleFile)
+                    Text(
+                        text = when (inputMode) {
+                            InputMode.SingleFile ->
                                 singleFileName ?: stringResource(R.string.single_pick)
-                            else stringResource(R.string.single_pick),
-                            maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (inputMode == InputMode.SingleFile) {
-                        IconButton(
-                            onClick = { resetForNewInput(); inputMode = InputMode.None },
-                            enabled = !inputSwitchDisabled,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.action_clear),
-                            )
-                        }
-                    }
-                }
-                Text(
-                    stringResource(R.string.single_pick_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (inputMode != InputMode.SingleFile) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    OutlinedButton(
-                        enabled = !inputSwitchDisabled,
-                        onClick = {
-                            pickZipFile.launch(arrayOf("application/zip", "application/x-zip-compressed", "*/*"))
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = when {
-                                inputMode != InputMode.Zip -> stringResource(R.string.batch_pick_zip)
+                            InputMode.Zip -> when {
                                 zipScanning -> "${pickedZipName ?: "?"}  (scanning…)"
                                 else -> "${pickedZipName ?: "?"}  ($zipEntryCount inside)"
-                            },
-                            maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            }
+                            InputMode.None -> stringResource(R.string.single_pick)
+                        },
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
+                if (inputMode != InputMode.None) {
+                    IconButton(
+                        onClick = { resetForNewInput(); inputMode = InputMode.None },
+                        enabled = !inputSwitchDisabled,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.action_clear),
                         )
                     }
-                    if (inputMode == InputMode.Zip) {
-                        IconButton(
-                            onClick = { resetForNewInput(); inputMode = InputMode.None },
-                            enabled = !inputSwitchDisabled,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.action_clear),
-                            )
-                        }
-                    }
                 }
-                if (zipScanning) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                    )
-                }
-                if (inputMode == InputMode.Zip && !zipScanning && zipEntries.isEmpty()) {
-                    Text(
-                        stringResource(R.string.batch_zip_no_files),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                Text(
-                    stringResource(R.string.batch_pick_zip_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
-
-            // Below both picker branches, so the error shows in
-            // Zip mode too (an unsupported incoming share must not
-            // vanish just because a zip is the current input).
+            Text(
+                stringResource(R.string.single_pick_help),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             singleFileError?.let { msg ->
                 Text(
                     msg,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
+            }
+            if (inputMode == InputMode.Zip) {
+                if (zipScanning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (!zipScanning && zipEntries.isEmpty()) {
+                    Text(
+                        stringResource(R.string.batch_zip_no_files),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             }
 
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
@@ -1192,9 +1139,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(12.dp)
+                        .padding(8.dp)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     controlsContent()
                 }
@@ -1204,14 +1151,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                // A batch zip stacks both format rows and the zip
+                // output row in the controls, taller than a single
+                // file's controls; give the card the larger share
+                // of the stacked height so its action button fits.
                 controlsCard(
                     Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(if (isBatch) 1.35f else 1f),
                 )
                 Column(
                     modifier = Modifier
@@ -1226,15 +1176,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
-                    .statusBarsPadding()
-                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 controlsCard(
                     Modifier
                         .weight(1f)
-                        .fillMaxHeight()
-                        .padding(top = 8.dp),
+                        .fillMaxHeight(),
                 )
                 Column(
                     modifier = Modifier
@@ -1381,7 +1329,7 @@ private fun PreviewCard(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(12.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // The 3DS card always reserves the 48dp slot (spinner
