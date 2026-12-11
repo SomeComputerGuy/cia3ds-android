@@ -68,10 +68,6 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     private external fun nativeCancel()
 
-    // The engine version is the app version, so it cannot drift from
-    // the release the user installed.
-    fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom+ndstool)"
-
     fun cancel() {
         runCatching { nativeCancel() }
     }
@@ -398,12 +394,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // length-only check accepted forever, and writing to a temp
     // file plus an atomic rename means a native reader opening
     // seeddb.bin only ever sees the old file or the complete new
-    // one, never a half-written database.
+    // one, never a half-written database. Once a process has
+    // verified (or written) the file, later calls return on the
+    // volatile flag instead of re-reading and re-comparing the
+    // asset on every decrypt and preview.
     private fun ensureSeedDb() {
+        if (seedDbEnsured) return
         synchronized(seedDbLock) {
+            if (seedDbEnsured) return
             val target = seedDbFile()
             val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
-            if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) return
+            if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) {
+                seedDbEnsured = true
+                return
+            }
             val tmp = File(target.parentFile, SEEDDB_TMP_NAME)
             tmp.writeBytes(asset)
             if (!tmp.renameTo(target)) {
@@ -413,6 +417,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 runCatching { tmp.copyTo(target, overwrite = true) }
                 runCatching { tmp.delete() }
             }
+            seedDbEnsured = true
         }
     }
 
@@ -437,6 +442,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
         private const val SEEDDB_ASSET = "seeddb.bin"
         private const val SEEDDB_TMP_NAME = "seeddb.bin.tmp"
         private val seedDbLock = Any()
+
+        // The engine version is the app version, so it cannot drift from
+        // the release the user installed. A companion function, not an
+        // instance method: reading it must not load the native engine
+        // (the instance init does System.loadLibrary).
+        fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom+ndstool)"
+
+        @Volatile private var seedDbEnsured = false
 
         const val NDS_OP_SECURE_DECRYPT = 1
         const val NDS_OP_MODCRYPT_DECRYPT = 4

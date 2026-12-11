@@ -6,6 +6,9 @@ import android.os.ParcelFileDescriptor
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -147,14 +150,14 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
 // Identity is the index, not the name: an archive holding two
 // entries under one name extracts each entry's own bytes. Fallback
 // for providers whose descriptor cannot seek.
-fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
+suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
     ZipInputStream(input).use { zin ->
         var index = 0
         var entry = zin.nextEntry
         while (entry != null) {
             if (!entry.isDirectory) {
                 if (index == entryIndex) {
-                    zin.copyTo(out)
+                    zin.copyToCancellable(out)
                     zin.closeEntry()
                     return true
                 }
@@ -165,6 +168,21 @@ fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boo
         }
     }
     return false
+}
+
+// Copies input to out in chunks, checking for cancellation between
+// chunks: a multi-gigabyte entry inflates for minutes, and a plain
+// copyTo would keep it going (wake lock held, notification up) long
+// after the user cancelled. CancellationException propagates; the
+// caller deletes the partial output.
+private suspend fun InputStream.copyToCancellable(out: OutputStream) {
+    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val read = read(buf)
+        if (read <= 0) break
+        out.write(buf, 0, read)
+    }
 }
 
 // The entry index over a SAF-readable zip uri. Returns an empty list when
@@ -207,8 +225,9 @@ fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
 // or the zip cannot be read; no temp file is left behind then. A
 // seekable descriptor extracts just this entry (random access by
 // enumeration index); a pipe-backed provider falls back to the
-// streaming skip.
-fun extractZipEntryToTemp(
+// streaming skip. Cancelling the caller aborts the copy between
+// chunks, deletes the partial temp and propagates.
+suspend fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
     entryIndex: Int,
@@ -221,25 +240,31 @@ fun extractZipEntryToTemp(
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
     openSeekableZip(ctx, zipUri)?.let { seekable ->
-        found = runCatching {
+        found = try {
             seekable.use { zip ->
                 val entry = zip.entries.getOrNull(entryIndex) ?: return@use false
                 tmpRoot.mkdirs()
-                tmp.outputStream().use { os -> zip.open(entry).use { it.copyTo(os) } }
+                tmp.outputStream().use { os -> zip.open(entry).use { it.copyToCancellable(os) } }
                 true
             }
-        }.getOrElse {
+        } catch (t: CancellationException) {
+            runCatching { tmp.delete() }
+            throw t
+        } catch (t: Throwable) {
             runCatching { tmp.delete() }
             false
         }
     }
     if (found == null) {
-        found = runCatching {
+        found = try {
             tmpRoot.mkdirs()
             ctx.contentResolver.openInputStream(zipUri)?.use { input ->
                 tmp.outputStream().use { os -> extractZipEntry(input, entryIndex, os) }
             } ?: false
-        }.getOrElse {
+        } catch (t: CancellationException) {
+            runCatching { tmp.delete() }
+            throw t
+        } catch (t: Throwable) {
             runCatching { tmp.delete() }
             false
         }
@@ -303,7 +328,7 @@ suspend fun settleZipEntryVerdict(ctx: Context, zipUri: Uri, entry: ZipEntryInfo
         // ndsInfo already folds its own failures into Failed and lets
         // CancellationException through; this catch is the engine
         // load (Cia3ds.get) failing before the sniff could run.
-        if (t is kotlinx.coroutines.CancellationException) throw t
+        if (t is CancellationException) throw t
         NdsVerdict.Unknown
     } finally {
         runCatching { tmp.delete() }
