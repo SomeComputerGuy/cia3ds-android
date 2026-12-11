@@ -19,6 +19,17 @@ object LogStream {
         val f = file(ctx)
         runCatching { f.parentFile?.mkdirs() }
         writer = runCatching { PrintWriter(FileWriter(f, append), false) }.getOrNull()
+        if (!append) SessionInfo.header.forEach { line -> this.append(line) }
+    }
+
+    // At process start: a fresh log holding only the session header,
+    // so Save/Copy have something before the first job. Skipped when a
+    // log is already open (a job in this process owns it).
+    @Synchronized
+    fun startSession(ctx: Context) {
+        if (writer != null) return
+        start(ctx, append = false)
+        stop()
     }
 
     @Synchronized

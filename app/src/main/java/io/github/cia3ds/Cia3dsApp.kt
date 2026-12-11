@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import android.util.Log
+import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.SessionInfo
 
 class Cia3dsApp : Application() {
     override fun onCreate() {
@@ -14,6 +16,8 @@ class Cia3dsApp : Application() {
             Log.e("cia3ds-crash", "uncaught on thread=${t.name}", e)
             previous?.uncaughtException(t, e)
         }
+        SessionInfo.init(this)
+        LogStream.startSession(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(

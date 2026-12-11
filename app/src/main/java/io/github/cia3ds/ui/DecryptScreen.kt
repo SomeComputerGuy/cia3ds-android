@@ -86,6 +86,7 @@ import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.NDS_HEADER_PREFIX_BYTES
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
@@ -155,7 +156,13 @@ class DecryptUiState : ViewModel() {
     var preparingBatch by mutableStateOf(false)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
-    val logLines = mutableStateListOf<String>()
+    val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header) }
+
+    // Every cleared log starts again from the session header.
+    fun resetLog() {
+        logLines.clear()
+        logLines.addAll(SessionInfo.header)
+    }
 
     fun resetRuntime() {
         isRunning = false
@@ -167,7 +174,7 @@ class DecryptUiState : ViewModel() {
         status = ""
         lastResult = null
         metadata = DecryptMetadata()
-        logLines.clear()
+        resetLog()
         output = null
     }
 
@@ -286,7 +293,7 @@ class DecryptUiState : ViewModel() {
         status = if (inputMode == InputMode.Zip) ctx.getString(R.string.status_extracting_zip) else ""
         lastResult = null
         metadata = DecryptMetadata()
-        logLines.clear()
+        resetLog()
         boundService.startBatch(listOf(item), format, ndsFormat)
     }
 
@@ -448,7 +455,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 percent = bs.currentPercent
                 if (bs.statusMessage.isNotEmpty()) status = bs.statusMessage
                 metadata = bs.currentMetadata
-                logLines.clear()
+                state.resetLog()
                 logLines.addAll(bs.currentLog)
             }
             is BatchState.Done -> {
@@ -456,7 +463,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 isRunning = false
                 lastResult = r.result
                 metadata = r.metadata
-                logLines.clear()
+                state.resetLog()
                 logLines.addAll(r.log)
                 status = when (val result = r.result) {
                     is DecryptResult.Success -> {
