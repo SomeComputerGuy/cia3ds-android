@@ -71,9 +71,6 @@
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
     <string name="nds_format_retry">Retry</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
-    <string name="batch_result_ok">ok</string>
-    <string name="batch_result_already_decrypted">already decrypted</string>
-    <string name="batch_result_cancelled">cancelled</string>
     <string name="multi_pick_scanning">Checking files…</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>

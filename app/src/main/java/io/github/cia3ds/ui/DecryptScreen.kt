@@ -856,7 +856,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         ctx.getString(R.string.error_generic, result.message)
                 }
             }
-            BatchState.Cancelled -> {
+            is BatchState.Cancelled -> {
                 if (!state.singleJob) return@LaunchedEffect
                 isRunning = false
                 lastResult = DecryptResult.Cancelled
@@ -1505,11 +1505,21 @@ fun DecryptScreen(state: DecryptUiState) {
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
+                // The whole batch log from the service (header,
+                // one section per item, the summary at the end),
+                // kept across recomposition and recreation by the
+                // state flow; the session-header logLines only
+                // stand in before a job publishes anything.
+                val batchLog = when (bs) {
+                    is BatchState.Running -> bs.batchLog
+                    is BatchState.Done -> bs.batchLog
+                    is BatchState.Cancelled -> bs.batchLog
+                    else -> emptyList()
+                }
                 LogPanel(
-                    lines = (batchState?.value as? BatchState.Running)?.currentLog ?: logLines,
+                    lines = batchLog.ifEmpty { logLines },
                     modifier = Modifier.weight(1f),
                 )
-                BatchStateBlock(state = batchState?.value)
             } else {
                 // The single-mode status line, as in the batch
                 // branch above: while running the pill carries it,
@@ -1971,71 +1981,6 @@ private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMeta
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.tertiary,
         )
-    }
-}
-
-@Composable
-private fun BatchStateBlock(state: BatchState?) {
-    val ctx = LocalContext.current
-    when (state) {
-        null, BatchState.Idle -> {}
-        BatchState.Cancelled -> {
-            Text(stringResource(R.string.single_cancelled))
-        }
-        is BatchState.Running -> {}
-        is BatchState.Done -> {
-            val ok = state.results.count { it.result is DecryptResult.Success }
-            val skipped = state.results.count { it.result is DecryptResult.AlreadyDecrypted }
-            val failed = state.results.count { it.result is DecryptResult.Failure }
-            state.results.forEach { r ->
-                val color = when (r.result) {
-                    is DecryptResult.Success -> MaterialTheme.colorScheme.onSurface
-                    is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
-                    is DecryptResult.Cancelled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    is DecryptResult.Failure -> MaterialTheme.colorScheme.error
-                }
-                val tag = when (val rr = r.result) {
-                    is DecryptResult.Success -> stringResource(R.string.batch_result_ok)
-                    is DecryptResult.AlreadyDecrypted -> stringResource(R.string.batch_result_already_decrypted)
-                    is DecryptResult.Cancelled -> stringResource(R.string.batch_result_cancelled)
-                    is DecryptResult.Failure -> rr.message
-                }
-                Text(
-                    "• ${r.name}: $tag",
-                    color = color,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                val meta = r.metadata
-                val subtitle = meta.subtitleText(stringResource(R.string.already_decrypted))
-                if (subtitle.isNotEmpty()) {
-                    Text(
-                        "    $subtitle",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                val mismatch = state.requestedFormat.useNcsdRebuild &&
-                    meta.actualFormat == ActualFormat.Cia &&
-                    r.result is DecryptResult.Success
-                if (mismatch) {
-                    Text(
-                        "    " + stringResource(
-                            R.string.single_format_fallback,
-                            state.requestedFormat.extension,
-                        ),
-                        color = MaterialTheme.colorScheme.tertiary,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                if (meta.trimFallback && r.result is DecryptResult.Success) {
-                    Text(
-                        "    " + stringResource(R.string.single_trim_fallback),
-                        color = MaterialTheme.colorScheme.tertiary,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-            }
-        }
     }
 }
 

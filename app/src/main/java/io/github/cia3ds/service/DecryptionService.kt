@@ -25,6 +25,7 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
 import io.github.cia3ds.util.extractZipEntryToTemp
@@ -130,10 +131,14 @@ class DecryptionService : Service() {
             // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
             val msg = getString(R.string.error_service_start_failed)
+            val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
+            val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
+            batchLog.finish(failedResults)
             _state.value = BatchState.Done(
-                items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) },
+                failedResults,
                 format,
                 ndsFormat,
+                batchLog = batchLog.snapshot,
             )
             stopSelf()
             return
@@ -160,10 +165,14 @@ class DecryptionService : Service() {
                 android.util.Log.e(TAG, "Cia3ds.get failed", t)
                 val failure = DecryptResult.Failure(t.message ?: "load failed")
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
+                val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
+                batchLog.append("ERR: failed to load native engine: ${t.message}")
+                val summary = batchLog.finish(failedResults)
                 LogStream.start(this@DecryptionService, append = false)
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
+                summary.forEach { LogStream.append(it) }
                 LogStream.stop()
-                _state.value = BatchState.Done(failedResults, format, ndsFormat)
+                _state.value = BatchState.Done(failedResults, format, ndsFormat, batchLog = batchLog.snapshot)
                 stopForegroundCompat()
                 postDoneNotification(failedResults)
                 stopSelf()
@@ -179,14 +188,24 @@ class DecryptionService : Service() {
             tmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
             val results = mutableListOf<BatchResult>()
             var failed = 0
+            val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
             LogStream.start(this@DecryptionService, append = false)
             LogStream.append("== batch start: ${items.size} item(s) ==")
             try {
                 items.forEachIndexed { index, item ->
                     ensureActive()
                     LogStream.append("")
-                    LogStream.append("== batch item ${index + 1}/${items.size}: ${item.displayName} ==")
+                    LogStream.append("== ${index + 1}/${items.size} ${item.displayName} ==")
+                    batchLog.beginItem(index, items.size, item.displayName)
                     val currentLog = mutableListOf<String>()
+                    // One line, three homes: this item's log (the
+                    // BatchResult and the single-job mirror), the
+                    // whole-batch log published in BatchState, and
+                    // -- at the call sites below -- the log file.
+                    fun addLog(line: String) {
+                        currentLog += line
+                        batchLog.append(line)
+                    }
                     var currentPercent = 0
                     var currentStatus = ""
                     var lastNotifiedPercent = 0
@@ -204,6 +223,7 @@ class DecryptionService : Service() {
                             currentName = item.displayName,
                             finishedSoFar = results.toList(),
                             currentLog = currentLog.toList(),
+                            batchLog = batchLog.snapshot,
                             currentPercent = currentPercent,
                             currentMetadata = currentMetadata,
                             statusMessage = currentStatus,
@@ -220,7 +240,7 @@ class DecryptionService : Service() {
                     fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
                         val err = lowSpaceLogLine(item.inputSizeBytes, needed, available)
                         android.util.Log.e(TAG, err)
-                        currentLog += "ERR: $err"
+                        addLog("ERR: $err")
                         LogStream.append("ERR: $err")
                         publish()
                         return DecryptResult.Failure(
@@ -300,7 +320,7 @@ class DecryptionService : Service() {
                                     failed += 1
                                     return@forEachIndexed
                                 }
-                                currentLog += "extracting ${src.entryName} from zip…"
+                                addLog("extracting ${src.entryName} from zip…")
                                 LogStream.append("extracting ${src.entryName} from zip…")
                                 publish()
                                 val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
@@ -397,7 +417,7 @@ class DecryptionService : Service() {
                                         }
                                     }
                                     is DecryptUpdate.Log -> {
-                                        currentLog += upd.line
+                                        addLog(upd.line)
                                         if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
                                         publish()
                                     }
@@ -427,7 +447,7 @@ class DecryptionService : Service() {
                                     format.extension
                                 }
                                 val line = "Already decrypted; converted to .$ext."
-                                currentLog += line
+                                addLog(line)
                                 LogStream.append(line)
                                 publish()
                             }
@@ -461,7 +481,7 @@ class DecryptionService : Service() {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
                             val err = "NDS sniff failed: ${sniffResult.reason}"
-                            currentLog += "ERR: $err"
+                            addLog("ERR: $err")
                             LogStream.append("ERR: $err")
                             publish()
                             DecryptResult.Failure(err)
@@ -476,7 +496,7 @@ class DecryptionService : Service() {
                             // untrimmed: write nothing (prep already
                             // created the empty file; take it back).
                             val line = "Already decrypted, nothing to do."
-                            currentLog += line
+                            addLog(line)
                             LogStream.append(line)
                             publish()
                             runCatching {
@@ -501,14 +521,14 @@ class DecryptionService : Service() {
                             is SpaceCheckResult.Ok -> {
                                 val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
                                 android.util.Log.i(TAG, msg)
-                                currentLog += msg
+                                addLog(msg)
                                 LogStream.append(msg)
                                 runEngineCancellable()
                             }
                             SpaceCheckResult.Unknown -> {
                                 val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
                                 android.util.Log.w(TAG, msg)
-                                currentLog += msg
+                                addLog(msg)
                                 LogStream.append(msg)
                                 runEngineCancellable()
                             }
@@ -523,16 +543,17 @@ class DecryptionService : Service() {
                     LogStream.append("== batch item ${index + 1} result: $r ==")
                     ensureActive()
                 }
-                LogStream.append("")
-                LogStream.append("== batch done: ${results.size - failed} succeeded, $failed failed ==")
+                val summary = batchLog.finish(results.toList())
+                summary.forEach { LogStream.append(it) }
                 LogStream.stop()
-                _state.value = BatchState.Done(results.toList(), format, ndsFormat)
+                _state.value = BatchState.Done(results.toList(), format, ndsFormat, batchLog = batchLog.snapshot)
                 stopForegroundCompat()
                 postDoneNotification(results)
             } catch (e: CancellationException) {
+                batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
-                _state.value = BatchState.Cancelled
+                _state.value = BatchState.Cancelled(batchLog.snapshot)
                 stopForegroundCompat()
                 throw e
             } finally {
@@ -573,8 +594,13 @@ class DecryptionService : Service() {
             // field, the state or the foreground that this handler
             // is still settling.
             if (batchJob === job) {
-                if (_state.value is BatchState.Running) {
-                    _state.value = BatchState.Cancelled
+                // A Running state still holds this job's batch
+                // log (when the body ran far enough to publish
+                // any): carry it into Cancelled so the panel
+                // keeps it, as the body's own cancel path does.
+                val running = _state.value as? BatchState.Running
+                if (running != null) {
+                    _state.value = BatchState.Cancelled(running.batchLog)
                     stopForegroundCompat()
                     stopSelf()
                 }
@@ -761,7 +787,9 @@ data class BatchResult(
 
 sealed interface BatchState {
     data object Idle : BatchState
-    data object Cancelled : BatchState
+    // Carries the batch log up to the cancel, so a cancelled
+    // batch keeps its log on screen like a finished one does.
+    data class Cancelled(val batchLog: List<String> = emptyList()) : BatchState
     data class Running(
         val index: Int,
         val total: Int,
@@ -773,11 +801,16 @@ sealed interface BatchState {
         val statusMessage: String = "",
         val requestedFormat: OutputFormat,
         val requestedNdsFormat: NdsOutputFormat,
+        // The whole batch log so far (header, one section per
+        // item, the running item's lines included): what the
+        // batch log panel shows.
+        val batchLog: List<String> = emptyList(),
     ) : BatchState
     data class Done(
         val results: List<BatchResult>,
         val requestedFormat: OutputFormat,
         val requestedNdsFormat: NdsOutputFormat,
+        val batchLog: List<String> = emptyList(),
     ) : BatchState
 }
 
