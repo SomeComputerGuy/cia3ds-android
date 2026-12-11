@@ -95,11 +95,12 @@ private fun keepBytesFor(entryName: String): Int = when {
     else -> 0
 }
 
-private fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
+private suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
     val buf = ByteArrayOutputStream()
     val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
     var remaining = keepBytes
     while (remaining > 0) {
+        currentCoroutineContext().ensureActive()
         val read = input.read(scratch, 0, minOf(scratch.size, remaining))
         if (read <= 0) break
         buf.write(scratch, 0, read)
@@ -114,13 +115,18 @@ private fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
 // entry stops the scan and the entries gathered so far are returned,
 // matching the old listing behaviour. This is the fallback for providers
 // whose descriptor cannot seek; scanZip prefers the central directory.
-fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
+// Suspends so a pick-time scan of a pipe-hosted zip stays cancellable
+// between chunks: abandoning the pick must not keep inflating the whole
+// archive to its end. CancellationException propagates (never folded
+// into the partial index a corrupt entry returns).
+suspend fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
     val out = mutableListOf<ZipEntryInfo>()
-    runCatching {
+    try {
         ZipInputStream(input).use { zin ->
             val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
             var entry = zin.nextEntry
             while (entry != null) {
+                currentCoroutineContext().ensureActive()
                 if (!entry.isDirectory) {
                     var size = 0L
                     var prefix: ByteArray? = null
@@ -130,6 +136,7 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                         size += prefix.size
                     }
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = zin.read(scratch)
                         if (read <= 0) break
                         size += read
@@ -140,6 +147,10 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                 entry = zin.nextEntry
             }
         }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // Corrupt entry: return what was gathered, as before.
     }
     return out
 }
@@ -158,12 +169,19 @@ suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStre
             if (!entry.isDirectory) {
                 if (index == entryIndex) {
                     zin.copyToCancellable(out)
-                    zin.closeEntry()
                     return true
                 }
                 index += 1
+                // Read through the skipped entry instead of
+                // closeEntry(): closeEntry/nextEntry inflate-skip it
+                // in one blocking call with no cancellation point, so
+                // a target behind gigabytes of earlier entries would
+                // keep inflating for minutes after a cancel. The
+                // discard loop checks between chunks, like the copy
+                // loop for the target entry itself. (nextEntry closes
+                // the current entry itself.)
+                zin.discardCancellable()
             }
-            zin.closeEntry()
             entry = zin.nextEntry
         }
     }
@@ -185,18 +203,35 @@ private suspend fun InputStream.copyToCancellable(out: OutputStream) {
     }
 }
 
+// Reads the rest of this stream to its end (the current zip entry)
+// without writing it, checking for cancellation between chunks --
+// the skip half of extractZipEntry, with the same bounds on cancel
+// latency as copyToCancellable.
+private suspend fun InputStream.discardCancellable() {
+    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        if (read(buf) <= 0) break
+    }
+}
+
 // The entry index over a SAF-readable zip uri. Returns an empty list when
 // the uri cannot be opened. A seekable descriptor is read through its
 // central directory (sizes included, only the retained prefixes are
-// inflated); anything else falls back to the streaming scan.
-fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
+// inflated); anything else falls back to the streaming scan. Suspends
+// so both paths stay cancellable (per entry on the seekable path, per
+// chunk on the streaming fallback); CancellationException propagates
+// instead of reading as an empty/corrupt archive.
+suspend fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
     openSeekableZip(ctx, uri)?.let { seekable ->
-        val scanned = runCatching {
+        val scanned = try {
             seekable.use { zip ->
-                zip.entries.mapIndexed { index, entry ->
+                val out = mutableListOf<ZipEntryInfo>()
+                for ((index, entry) in zip.entries.withIndex()) {
+                    currentCoroutineContext().ensureActive()
                     if (entry.size < 0) throw IOException("zip entry without size: ${entry.name}")
                     val keepBytes = keepBytesFor(entry.name)
-                    ZipEntryInfo(
+                    out += ZipEntryInfo(
                         entry.name,
                         entry.size,
                         index,
@@ -207,13 +242,22 @@ fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
                         },
                     )
                 }
+                out
             }
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
         if (scanned != null) return scanned
     }
-    return runCatching {
+    return try {
         ctx.contentResolver.openInputStream(uri)?.use { scanZipEntries(it) } ?: emptyList()
-    }.getOrDefault(emptyList())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        emptyList()
+    }
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot

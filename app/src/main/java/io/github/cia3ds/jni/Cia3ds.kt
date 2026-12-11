@@ -293,39 +293,43 @@ class Cia3ds private constructor(private val appCtx: Context) {
             try {
                 return withContext(NonCancellable + Dispatchers.IO) {
                     val cr = appCtx.contentResolver
-                    val inPfd = cr.openFileDescriptor(input, "r")
+                    // Both opens inside nested use, as at the ndsInfo
+                    // and preview call sites: openFileDescriptor
+                    // throws (deleted/revoked file, ejected volume)
+                    // rather than returning null, so an output open
+                    // that throws must still close the input fd --
+                    // and reads as "Cannot open output", not a raw
+                    // exception escaping the job.
+                    val inPfd = runCatching { cr.openFileDescriptor(input, "r") }.getOrNull()
                         ?: return@withContext DecryptResult.Failure("Cannot open input")
-                    val outPfd = cr.openFileDescriptor(output, "rwt")
-                        ?: run {
-                            inPfd.close()
-                            return@withContext DecryptResult.Failure("Cannot open output")
+                    inPfd.use { inPfd ->
+                        val outPfd = runCatching { cr.openFileDescriptor(output, "rwt") }.getOrNull()
+                            ?: return@withContext DecryptResult.Failure("Cannot open output")
+                        outPfd.use { outPfd ->
+                            try {
+                                val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
+                                val lcb = NativeLogCallback { line ->
+                                    LogStream.append(line)
+                                    logEmit(line)
+                                }
+                                // Drop any stale flag left by a finished
+                                // job before the isCancelled check, so a
+                                // stop for this job (before the clear:
+                                // caught by the check; after it: seen by
+                                // native's polls) is never cleared away.
+                                runCatching { nativeClearCancel() }
+                                val rc = if (callerJob.isCancelled) {
+                                    13
+                                } else {
+                                    val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
+                                    if (callerJob.isCancelled) 13 else code
+                                }
+                                mapResult(rc)
+                            } catch (t: Throwable) {
+                                Log.e("Cia3ds", errorLabel, t)
+                                DecryptResult.Failure(t.message ?: "Unknown native error")
+                            }
                         }
-
-                    try {
-                        val pcb = NativeProgressCallback { pct, msg -> progressEmit(pct, msg) }
-                        val lcb = NativeLogCallback { line ->
-                            LogStream.append(line)
-                            logEmit(line)
-                        }
-                        // Drop any stale flag left by a finished
-                        // job before the isCancelled check, so a
-                        // stop for this job (before the clear:
-                        // caught by the check; after it: seen by
-                        // native's polls) is never cleared away.
-                        runCatching { nativeClearCancel() }
-                        val rc = if (callerJob.isCancelled) {
-                            13
-                        } else {
-                            val code = nativeCall(inPfd.fd, outPfd.fd, pcb, lcb)
-                            if (callerJob.isCancelled) 13 else code
-                        }
-                        mapResult(rc)
-                    } catch (t: Throwable) {
-                        Log.e("Cia3ds", errorLabel, t)
-                        DecryptResult.Failure(t.message ?: "Unknown native error")
-                    } finally {
-                        try { inPfd.close() } catch (_: Throwable) {}
-                        try { outPfd.close() } catch (_: Throwable) {}
                     }
                 }
             } finally {
@@ -410,8 +414,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }.getOrNull()
     }
 
+    // In filesDir, not cacheDir: the system trims cacheDir under low
+    // storage (and the user can clear it) without killing the process,
+    // which would leave seedDbEnsured set while the file is gone and
+    // every native job failing on a missing --seeddb.
     private fun seedDbFile(): File =
-        appCtx.cacheDir.resolve("seeddb.bin")
+        appCtx.filesDir.resolve("seeddb.bin")
 
     // One-time seed-db setup, safe under the overlapping IO jobs
     // that call it (sniff, preview and engine entry points race on
@@ -423,12 +431,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // one, never a half-written database. Once a process has
     // verified (or written) the file, later calls return on the
     // volatile flag instead of re-reading and re-comparing the
-    // asset on every decrypt and preview.
+    // asset on every decrypt and preview -- but the flag is only
+    // trusted while the file is still there, so even a removal the
+    // filesDir home cannot prevent (storage surgery, a restore)
+    // re-runs the setup instead of handing native a missing path.
     private fun ensureSeedDb() {
-        if (seedDbEnsured) return
+        val target = seedDbFile()
+        if (seedDbEnsured && target.exists()) return
         synchronized(seedDbLock) {
-            if (seedDbEnsured) return
-            val target = seedDbFile()
+            if (seedDbEnsured && target.exists()) return
             val asset = appCtx.assets.open(SEEDDB_ASSET).use { it.readBytes() }
             if (target.exists() && runCatching { target.readBytes().contentEquals(asset) }.getOrDefault(false)) {
                 seedDbEnsured = true

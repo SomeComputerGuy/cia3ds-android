@@ -2,6 +2,7 @@ package io.github.cia3ds.service
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.Cia3ds
@@ -66,11 +67,81 @@ internal fun resolveBatchOutputName(
     return outName
 }
 
+// One child of a folder listing: its display name, its document id
+// (for rebuilding a child document uri without a second query) and
+// whether it is a directory.
+private data class ListedChild(
+    val name: String,
+    val documentId: String,
+    val isDirectory: Boolean,
+)
+
+// The tree uri behind a tree (or tree-child document) uri, and the
+// document id a child-documents uri needs for it: the segment after
+// "document" when there is one, else the tree root's own id (a tree
+// uri carries no "document" segment, and its root id is its document
+// id). Null when the uri is not a tree uri at all.
+private fun treePartsOf(uri: Uri): Pair<Uri, String>? {
+    val authority = uri.authority ?: return null
+    val segments = uri.pathSegments
+    val treePos = segments.indexOf("tree")
+    if (treePos < 0) return null
+    val treeId = segments.getOrNull(treePos + 1) ?: return null
+    val docPos = segments.lastIndexOf("document")
+    val documentId = if (docPos >= 0) {
+        segments.getOrNull(docPos + 1) ?: return null
+    } else {
+        treeId
+    }
+    return DocumentsContract.buildTreeDocumentUri(authority, treeId) to documentId
+}
+
+// The children of targetDir in ONE DocumentsContract query on its
+// child-documents uri, projecting only the columns the listing
+// needs. DocumentFile.listFiles() instead issues a separate
+// resolver query per child just to read each name -- thousands of
+// binder calls on a big folder before the first item starts.
+// Null when targetDir is not a tree document (or the query fails);
+// callers fall back to DocumentFile then.
+private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChild>? {
+    val (treeUri, parentId) = treePartsOf(targetDir.uri) ?: return null
+    val childrenUri =
+        DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+    )
+    return try {
+        ctx.contentResolver.query(childrenUri, projection, null, null, null)
+            ?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(projection[0])
+                val nameCol = cursor.getColumnIndexOrThrow(projection[1])
+                val mimeCol = cursor.getColumnIndexOrThrow(projection[2])
+                val out = mutableListOf<ListedChild>()
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    val id = cursor.getString(idCol) ?: continue
+                    val isDirectory =
+                        cursor.getString(mimeCol) == DocumentsContract.Document.MIME_TYPE_DIR
+                    out += ListedChild(name, id, isDirectory)
+                }
+                out
+            }
+    } catch (t: Throwable) {
+        if (t is CancellationException) throw t
+        Log.w("cia3ds-batch", "child listing query failed; falling back", t)
+        null
+    }
+}
+
 // The names already in the output folder (lowercased), listed once
 // per prep and reused for every item. A listing failure reads as an
 // empty folder; createFile's own uniquifying is the backstop then.
-private fun listedOutNames(targetDir: DocumentFile): Set<String> =
-    targetDir.listFiles()
+private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
+    listChildren(ctx, targetDir)?.mapNotNull { child ->
+        child.name.lowercase(Locale.ROOT)
+    }?.toSet() ?: targetDir.listFiles()
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
 
@@ -139,7 +210,27 @@ suspend fun buildBatchItemsForZip(
     var createdDir: DocumentFile? = null
     try {
         val targetDir: DocumentFile = if (zipGrouped) {
-            outDir.findFile(zipBaseName)?.takeIf { it.isDirectory }
+            // Reuse an existing grouped folder found in the same
+            // one-query listing of outDir: findFile would list outDir
+            // again with a resolver query per child. The findFile
+            // fallback covers a folder listChildren cannot query.
+            val children = listChildren(ctx, outDir)
+            val existingDir = children
+                ?.firstOrNull { it.name == zipBaseName && it.isDirectory }
+                ?.let { child ->
+                    val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
+                    val childUri =
+                        DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
+                    DocumentFile.fromSingleUri(ctx, childUri)
+                }
+                ?.takeIf { it.isDirectory }
+            val foundDir = existingDir
+                ?: if (children == null) {
+                    outDir.findFile(zipBaseName)?.takeIf { it.isDirectory }
+                } else {
+                    null
+                }
+            foundDir
                 ?: outDir.createDirectory(zipBaseName)?.also { createdDir = it }
                 ?: return emptyList()
         } else {
@@ -150,7 +241,7 @@ suspend fun buildBatchItemsForZip(
         // reuse one. The folder's existing names are listed once here
         // and reused for every entry, instead of a listing per item.
         val usedOutNames = mutableSetOf<String>()
-        val existingOutNames = listedOutNames(targetDir)
+        val existingOutNames = listedOutNames(ctx, targetDir)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val entryName = entry.name
@@ -191,7 +282,6 @@ suspend fun buildBatchItemsForZip(
                     output = outFile.uri,
                     displayName = "$zipName / $entryFileName",
                     inputSizeBytes = entry.size,
-                    ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
                     isThreeDsRom = entryName.isThreeDsRomName(),
@@ -228,7 +318,7 @@ suspend fun buildBatchItemsForDirect(
         // Listed once for the whole prep: a picked source sitting in
         // this folder is an existing name here, so its name is
         // refused as an output (uniquified) instead of deleted.
-        val existingOutNames = listedOutNames(outDir)
+        val existingOutNames = listedOutNames(ctx, outDir)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val baseName = entry.name.substringBeforeLast('.')
@@ -270,7 +360,6 @@ suspend fun buildBatchItemsForDirect(
                     output = outFile.uri,
                     displayName = entry.name,
                     inputSizeBytes = entry.size,
-                    ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
                     verdict = verdict,
                     isCia = entry.name.isCiaName(),
                     isThreeDsRom = entry.name.isThreeDsRomName(),
