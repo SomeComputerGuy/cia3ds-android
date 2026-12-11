@@ -1176,7 +1176,6 @@ fun DecryptScreen(state: DecryptUiState) {
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
         val showNdsRow = if (isBatch) batchHasNds else state.isNds()
         val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
-        val bothRows = showThreeDsRow && showNdsRow
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
@@ -1478,7 +1477,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 // them here, after its tile.
                 if (showThreeDsRow && inputMode != InputMode.MultiPick) {
                     ThreeDsFormatRow(
-                        label = stringResource(if (bothRows) R.string.format_label_3ds else R.string.format_label),
+                        label = stringResource(R.string.format_label_3ds),
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
@@ -1486,7 +1485,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (showNdsRow && inputMode != InputMode.MultiPick) {
                     NdsFormatRow(
-                        label = stringResource(if (bothRows) R.string.format_label_nds else R.string.format_label),
+                        label = stringResource(R.string.format_label_nds),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,

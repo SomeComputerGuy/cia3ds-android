@@ -37,9 +37,8 @@
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
     <string name="single_trim_fallback">Saved untrimmed (the used size in the ROM header is not usable).</string>
 
-    <string name="format_label">Output format</string>
-    <string name="format_label_3ds">3DS output</string>
-    <string name="format_label_nds">NDS output</string>
+    <string name="format_label_3ds">3DS Output Format</string>
+    <string name="format_label_nds">NDS Output Format</string>
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
