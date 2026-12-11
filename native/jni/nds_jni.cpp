@@ -3,8 +3,8 @@
  * the staging/progress/log plumbing around them, mirroring
  * cia3ds_jni.cpp. Return codes (0 ok, 13 cancelled,
  * 20 not an NDS/DSi ROM, 21 op not applicable, 22 IO error,
- * 23 secure-area verification failed, 24 DSiWare CIA extraction or
- * TMD hash verification failed). A DSiWare (TWL) CIA input is
+ * 23 secure-area verification failed or truncated ROM, 24 DSiWare
+ * CIA extraction or TMD hash verification failed). A DSiWare (TWL) CIA input is
  * extracted to its SRL first (twl_cia.cpp) and then handled exactly
  * like that cart dump. */
 #include <jni.h>
@@ -48,7 +48,7 @@ bool fd_is_regular(int fd) {
  * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
  * rest. Truncated is a ROM with a valid header whose sniff stopped
  * early (family filled, rc 22): the info tails still report it,
- * process refuses it as unreadable. The two helpers below map a
+ * process refuses it as truncated (23). The two helpers below map a
  * kind to its info outcome / process return code exactly once --
  * every edge calls them instead of switching on the kind itself. */
 enum class InputKind { Rom, Twl, NotRom, IoError, Truncated };
@@ -88,14 +88,14 @@ InfoOutcome info_outcome_for_kind(InputKind kind, bool from_twl_srl) {
 
 /* The one kind -> process-rc mapping for nativeProcessNds: 0 when
  * the job may proceed (Rom, or Twl before extraction), 20 for
- * NotRom and 22 for IoError/Truncated everywhere -- including the
- * post-extraction SRL re-sniff, where an unreadable extracted file
- * is an IO error, not a not-a-ROM verdict (the header's rc table
- * above; Kotlin shows different messages for 20 and 22).
- * Truncated is rejected here at every edge: nds_process_staged
- * would reject the same sniff with 22 anyway, so accepting it past
- * this check could never have led to a successful job. Logs the
- * reason and returns the rc to return, or 0 with nothing logged. */
+ * NotRom, 22 for IoError and 23 for Truncated everywhere --
+ * including the post-extraction SRL re-sniff, where an unreadable
+ * extracted file is an IO error, not a not-a-ROM verdict (the
+ * header's rc table above; Kotlin shows different messages for 20,
+ * 22 and 23). Truncated is rejected here at every edge: the core
+ * sniff already stopped at the header (its truncated flag), and
+ * 23 names that case instead of the core's 22. Logs the reason and
+ * returns the rc to return, or 0 with nothing logged. */
 int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
     switch (kind) {
         case InputKind::Rom:
@@ -107,12 +107,17 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
                           : "ERR: not an NDS/DSi ROM");
             return 20;
         case InputKind::IoError:
-        case InputKind::Truncated:
             sink.emit(from_twl_srl
                           ? "ERR: the title inside this CIA could not be read "
                             "(short file?)"
                           : "ERR: cannot read the input (short file?)");
             return 22;
+        case InputKind::Truncated:
+            sink.emit(from_twl_srl
+                          ? "ERR: the title inside this CIA is a truncated ROM "
+                            "(shorter than its header)"
+                          : "ERR: input is a truncated ROM (shorter than its header)");
+            return 23;
     }
     return 22;
 }
@@ -167,7 +172,7 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
  * exactly one place per entry point. Return codes match
  * twl_cia_extract_srl (0, 13, 22, 24). */
 int extract_twl_srl(int fd, const std::string &cia_path,
-                    const std::string &seeddb_path, const std::string &work,
+                    const std::string &work,
                     const SniffedMetadata &meta, const Log &sink,
                     const std::function<void(int)> &progress,
                     const std::function<bool()> &cancelled,
@@ -178,7 +183,7 @@ int extract_twl_srl(int fd, const std::string &cia_path,
         int rc = stage_fd_to_path(fd, staged_cia, sink, progress, cancelled);
         if (rc != 0) return rc;
     }
-    return twl_cia_extract_srl(staged_cia, seeddb_path, work,
+    return twl_cia_extract_srl(staged_cia, work,
                                meta.content0_sha256, sink, cancelled,
                                srl_path);
 }
@@ -269,12 +274,11 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
-    JNIEnv *env, jobject /*thiz*/, jint inFd,
-    jstring jSeedDb, jstring jTmpDir) {
+    JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir) {
     /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
      * a cart dump of the same title would: stage the CIA, extract the
-     * title (ctrtool --contents) and sniff the SRL. The seeddb/tmp
-     * params are only touched on the slow (staging/extraction) paths.
+     * title (ctrtool --contents) and sniff the SRL. The tmp param is
+     * only touched on the slow (staging/extraction) paths.
      * Both slow paths run under g_process_mutex (they share g_cancel,
      * ctrtool's stdout redirection and the fixed staging dir with the
      * job entry points), clear g_cancel at start like every job so a
@@ -290,10 +294,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         if (in.kind == InputKind::Twl) {
             std::lock_guard<std::mutex> lock(g_process_mutex);
             g_cancel.store(false, std::memory_order_relaxed);
-            std::string seeddb_path;
             std::string tmp_dir;
-            if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
-                !jstring_to_string(env, jTmpDir, tmp_dir)) {
+            if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
                 return make_failed_nds_info_result(env);
             }
             std::string work = tmp_dir + "/nds-info-work";
@@ -302,7 +304,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                 return make_failed_nds_info_result(env);
             }
             std::string srl_path;
-            int rc = extract_twl_srl((int)inFd, "", seeddb_path, work, in.meta,
+            int rc = extract_twl_srl((int)inFd, "", work, in.meta,
                                      NullSink{}, std::function<void(int)>(),
                                      cancelled, srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
@@ -318,10 +320,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     {
         std::lock_guard<std::mutex> lock(g_process_mutex);
         g_cancel.store(false, std::memory_order_relaxed);
-        std::string seeddb_path;
         std::string tmp_dir;
-        if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
-            !jstring_to_string(env, jTmpDir, tmp_dir)) {
+        if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
             return make_failed_nds_info_result(env);
         }
         std::string work = tmp_dir + "/nds-info-work";
@@ -339,7 +339,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         SniffedInput in = sniff_input_fd(staged_fd.fd);
         if (in.kind == InputKind::Twl) {
             std::string srl_path;
-            int rc = extract_twl_srl(staged_fd.fd, staged_path, seeddb_path,
+            int rc = extract_twl_srl(staged_fd.fd, staged_path,
                                      work, in.meta, NullSink{},
                                      std::function<void(int)>(), cancelled,
                                      srl_path);
@@ -377,16 +377,14 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
-    jstring jTmpDir, jstring jSeedDb, jstring jOriginalName, jint ops,
+    jstring jTmpDir, jstring jOriginalName, jint ops,
     jobject progressCallback, jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
 
     std::string tmp_dir;
-    std::string seeddb_path;
     std::string orig_name;
     if (!jstring_to_string(env, jTmpDir, tmp_dir) ||
-        !jstring_to_string(env, jSeedDb, seeddb_path) ||
         !jstring_to_string(env, jOriginalName, orig_name)) {
         return 22;
     }
@@ -471,10 +469,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         FdGuard staged_fd;
         staged_fd.fd = open(staged_input.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) {
-            sink.emit("ERR: cannot read the input (short file?)");
+            int e = errno;
+            sink.emit("ERR: cannot open the staged input: " +
+                 std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
             return 22;
         }
-        SniffedInput in = sniff_input_path(staged_input.c_str());
+        SniffedInput in = sniff_input_fd(staged_fd.fd);
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
@@ -494,7 +494,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * progress, so the bar holds during it. */
         progress.post(staged_input.empty() ? 5 : 40,
                       "Extracting DSiWare title");
-        int erc = extract_twl_srl((int)inFd, staged_input, seeddb_path,
+        int erc = extract_twl_srl((int)inFd, staged_input,
                                   work, meta, sink,
                                   leg_progress("Extracting DSiWare title"),
                                   cancelled, staged);

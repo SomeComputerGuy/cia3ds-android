@@ -24,7 +24,6 @@
  * 13 when cancelled, 22 on IO error and 24 when the extraction or
  * the hash verification failed. */
 int twl_cia_extract_srl(const std::string &cia_path,
-                        const std::string &seeddb_path,
                         const std::string &work_dir,
                         const std::string &expected_sha256_hex,
                         const Log &sink,

@@ -45,7 +45,6 @@ bool sha256_file_hex(const std::string &path, std::string &out_hex) {
 } // namespace
 
 int twl_cia_extract_srl(const std::string &cia_path,
-                        const std::string &seeddb_path,
                         const std::string &work_dir,
                         const std::string &expected_sha256_hex,
                         const Log &sink,
@@ -61,13 +60,15 @@ int twl_cia_extract_srl(const std::string &cia_path,
 
     std::string prefix = work_dir + "/c";
     std::string contents_arg = "--contents=" + prefix;
-    std::string seeddb_arg = "--seeddb=" + seeddb_path;
-    sink.emit("twl: $ ctrtool " + seeddb_arg + " " + contents_arg + " " + cia_path);
+    /* No --seeddb: a TWL CIA carries an SRL, not an NCCH, so seed
+     * crypto never applies (ctrtool only reads a seeddb when the
+     * flag is given, and fails the extraction when it is missing). */
+    sink.emit("twl: $ ctrtool " + contents_arg + " " + cia_path);
     int rc;
     std::string captured;
     {
         StdoutCapture cap(work_dir + "/tool.log");
-        Argv argv({"ctrtool", seeddb_arg, contents_arg, cia_path});
+        Argv argv({"ctrtool", contents_arg, cia_path});
         char *empty_envp[] = {nullptr};
         rc = ctrtool_main(argv.size(), argv.data(), empty_envp);
         captured = cap.read();
@@ -126,7 +127,7 @@ int twl_cia_extract_srl(const std::string &cia_path,
         }
         if (actual != expected_sha256_hex) {
             sink.emit("ERR: extracted title does not match the CIA's TMD hash "
-                 "(file may be corrupt, truncated, or missing keys/seed).");
+                 "(file may be corrupt, truncated, or missing keys).");
             return 24;
         }
         sink.emit("twl: extracted content matches the TMD hash");
