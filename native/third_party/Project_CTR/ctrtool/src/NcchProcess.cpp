@@ -766,7 +766,6 @@ void ctrtool::NcchProcess::extractRegionBinaries()
 
 	tc::io::LocalFileSystem local_fs;
 	tc::ByteData cache = tc::ByteData(0x10000);
-	size_t cache_read_len;
 	std::shared_ptr<tc::io::IStream> in_stream;
 	std::shared_ptr<tc::io::IStream> out_stream;
 	for (size_t i = 0; i < NcchRegionNum; i++)
@@ -790,33 +789,7 @@ void ctrtool::NcchProcess::extractRegionBinaries()
 			in_stream = mRegionInfo[i].ready_stream;
 			local_fs.openFile(mRegionOpt[i].bin_extract_path.get(), tc::io::FileMode::OpenOrCreate, tc::io::FileAccess::Write, out_stream);
 
-			in_stream->seek(0, tc::io::SeekOrigin::Begin);
-			out_stream->seek(0, tc::io::SeekOrigin::Begin);
-			/* Page-cache hygiene: every 64MiB written, kick writeback
-			 * and drop the cache behind the write cursor. */
-			tc::io::FileStream* out_file = dynamic_cast<tc::io::FileStream*>(out_stream.get());
-			int out_fd = out_file != nullptr ? out_file->fd() : -1;
-			int64_t written_anchor = 0;
-			int64_t since_drop = 0;
-			for (int64_t remaining_data = in_stream->length(); remaining_data > 0;)
-			{
-				cache_read_len = in_stream->read(cache.data(), cache.size());
-				if (cache_read_len == 0)
-				{
-					throw tc::io::IOException(mModuleLabel, "Failed to read from NCCH Region.");
-				}
-
-				out_stream->write(cache.data(), cache_read_len);
-				since_drop += int64_t(cache_read_len);
-				if (since_drop >= 0x4000000)
-				{
-					ctrtool::dropCacheBehind(out_fd, written_anchor, since_drop);
-					written_anchor += since_drop;
-					since_drop = 0;
-				}
-
-				remaining_data -= int64_t(cache_read_len);
-			}
+			ctrtool::writeStreamToStream(in_stream, out_stream, cache);
 		}
 	}
 }
