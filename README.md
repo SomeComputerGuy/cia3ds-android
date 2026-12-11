@@ -28,9 +28,11 @@ are emulator/editing images, not for signature-checking hardware paths.
 
 ## Screenshots
 
-| Start | DS/DSi game | 3DS game |
-| :---: | :---: | :---: |
-| ![Decrypt screen, nothing picked](docs/screenshots/idle.png) | ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds.png) |
+| Start | 3DS game |
+| :---: | :---: |
+| ![Decrypt screen, nothing picked](docs/screenshots/idle.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds.png) |
+| **DS/DSi game** | **Done** |
+| ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds.png) | ![DSi-enhanced cart decrypted, share button ready](docs/screenshots/done.png) |
 
 ## Status
 
