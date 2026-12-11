@@ -31,6 +31,7 @@ class ProgressPillState(
     val fillColor: Color,
     val label: String,
     val onClick: (() -> Unit)? = null,
+    val onClickLabel: String? = null,
     val isButton: Boolean = false,
 )
 
@@ -61,7 +62,11 @@ fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
             .background(track)
             .then(
                 if (state.onClick != null) {
-                    Modifier.clickable(role = Role.Button, onClick = state.onClick)
+                    Modifier.clickable(
+                        role = Role.Button,
+                        onClickLabel = state.onClickLabel,
+                        onClick = state.onClick,
+                    )
                 } else {
                     Modifier
                 }

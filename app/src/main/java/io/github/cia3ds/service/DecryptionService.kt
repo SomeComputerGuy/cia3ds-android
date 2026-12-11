@@ -133,7 +133,9 @@ class DecryptionService : Service() {
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
-            batchLog.finish(failedResults)
+            batchLog.finish(failedResults) { ok, skipped, failed ->
+                getString(R.string.batch_done_summary, ok, skipped, failed)
+            }
             _state.value = BatchState.Done(
                 failedResults,
                 format,
@@ -167,7 +169,9 @@ class DecryptionService : Service() {
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
                 val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
                 batchLog.append("ERR: failed to load native engine: ${t.message}")
-                val summary = batchLog.finish(failedResults)
+                val summary = batchLog.finish(failedResults) { ok, skipped, failed ->
+                    getString(R.string.batch_done_summary, ok, skipped, failed)
+                }
                 LogStream.start(this@DecryptionService, append = false)
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
                 summary.forEach { LogStream.append(it) }
@@ -543,7 +547,9 @@ class DecryptionService : Service() {
                     LogStream.append("== batch item ${index + 1} result: $r ==")
                     ensureActive()
                 }
-                val summary = batchLog.finish(results.toList())
+                val summary = batchLog.finish(results.toList()) { ok, skipped, failed ->
+                    getString(R.string.batch_done_summary, ok, skipped, failed)
+                }
                 summary.forEach { LogStream.append(it) }
                 LogStream.stop()
                 _state.value = BatchState.Done(results.toList(), format, ndsFormat, batchLog = batchLog.snapshot)

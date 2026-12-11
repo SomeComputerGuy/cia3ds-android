@@ -29,12 +29,9 @@
     <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip file.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
-    <string name="single_share">Share</string>
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
     <string name="status_extracting_zip">Extracting from zip…</string>
-    <string name="single_share_decrypted">Share decrypted file</string>
-    <string name="single_cancel">Cancel</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="log_cancelled_by_user">Cancelled by user.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
@@ -130,5 +127,9 @@
     <string name="progress_done">Done</string>
     <string name="progress_failed">Failed</string>
     <string name="progress_cancelled">Cancelled</string>
-    <string name="action_pause">Pause</string>
+    <string name="tap_to_stop">Tap to stop</string>
+    <string name="stop_decrypting_title">Stop decrypting?</string>
+    <string name="stop_decrypting">Stop decrypting</string>
+    <string name="stop_action">Stop</string>
+    <string name="keep_going">Keep going</string>
 </resources>

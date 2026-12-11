@@ -33,10 +33,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -163,7 +159,6 @@ class DecryptUiState : ViewModel() {
     val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
     val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
     private val multiPickPreviewSemaphore = Semaphore(3)
-    var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
     // The 3DS format the current/last job was launched with:
@@ -238,7 +233,6 @@ class DecryptUiState : ViewModel() {
         lastResult = null
         metadata = DecryptMetadata()
         resetLog()
-        output = null
     }
 
     fun resetForNewInput() {
@@ -373,7 +367,6 @@ class DecryptUiState : ViewModel() {
             status = ctx.getString(R.string.error_generic, msg)
             return
         }
-        output = outUri
         singleJob = true
         isRunning = true
         percent = 0
@@ -746,7 +739,6 @@ fun DecryptScreen(state: DecryptUiState) {
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
     val zipEntryCount = zipEntries.size
-    var output by state::output
 
     var format by state::format
     var ndsFormat by state::ndsFormat
@@ -775,6 +767,10 @@ fun DecryptScreen(state: DecryptUiState) {
         batchState?.value is BatchState.Running || preparingBatch
 
     var pendingLowSpace by state::pendingLowSpace
+
+    // Tapping the running bottom bar asks first (see the stop
+    // dialog below); the dialog's Stop does the old stop icon's job.
+    var showStopDialog by remember { mutableStateOf(false) }
 
     val isBatch = when (inputMode) {
         InputMode.Zip -> zipEntryCount > 1
@@ -996,7 +992,6 @@ fun DecryptScreen(state: DecryptUiState) {
                     uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            output = uri
             val inputBytes = singleInputSizeBytes(
                 ctx,
                 inputMode,
@@ -1545,11 +1540,13 @@ fun DecryptScreen(state: DecryptUiState) {
         }
         // The bar along the bottom is the start button and the
         // progress in one: tap it to start, it fills while the job
-        // runs and says how the job ended. The icon at its right
-        // cancels a running job and shares a finished single output.
+        // runs and says how the job ended. Tapping it while a job
+        // runs (or while a batch is being prepared) asks first.
         val actionBar: @Composable () -> Unit = {
             val bs = batchState?.value
             val scheme = MaterialTheme.colorScheme
+            val stopLabel = stringResource(R.string.stop_decrypting)
+            val tapToStop = stringResource(R.string.tap_to_stop)
             val pill: ProgressPillState = when {
                 bs is BatchState.Running -> ProgressPillState(
                     fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
@@ -1557,17 +1554,27 @@ fun DecryptScreen(state: DecryptUiState) {
                     label = stringResource(
                         R.string.batch_running,
                         bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
-                    ),
+                    ) + " \u00b7 " + tapToStop,
+                    onClick = { showStopDialog = true },
+                    onClickLabel = stopLabel,
                 )
-                preparingBatch -> ProgressPillState(0f, scheme.primary, stringResource(R.string.batch_preparing))
+                preparingBatch -> ProgressPillState(
+                    fill = 0f,
+                    fillColor = scheme.primary,
+                    label = stringResource(R.string.batch_preparing) + " \u00b7 " + tapToStop,
+                    onClick = { showStopDialog = true },
+                    onClickLabel = stopLabel,
+                )
                 isRunning -> ProgressPillState(
                     fill = percent.coerceIn(0, 100) / 100f,
                     fillColor = scheme.primary,
-                    label = if (status.isNotEmpty()) {
+                    label = (if (status.isNotEmpty()) {
                         stringResource(R.string.progress_percent_status, percent, status)
                     } else {
                         stringResource(R.string.progress_percent, percent)
-                    },
+                    }) + " \u00b7 " + tapToStop,
+                    onClick = { showStopDialog = true },
+                    onClickLabel = stopLabel,
                 )
                 isBatch && bs is BatchState.Done -> {
                     val ok = bs.results.count { it.result is DecryptResult.Success }
@@ -1606,43 +1613,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     isButton = true,
                 )
             }
-            val cancellable = bs is BatchState.Running || preparingBatch || isRunning
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ProgressPill(pill, modifier = Modifier.weight(1f))
-                // One icon, one job at a time: pause while nothing is
-                // loaded, play to start a loaded job, stop while it
-                // runs, share once a single file is decrypted (play
-                // again after a job that left nothing to share).
-                val shareUri = output.takeIf { !isBatch && lastResult is DecryptResult.Success }
-                val shareTitle = stringResource(R.string.single_share_decrypted)
-                when {
-                    cancellable -> IconButton(onClick = {
-                        if (preparingBatch) runningJob?.cancel() else service?.cancel()
-                    }) {
-                        Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.single_cancel))
-                    }
-                    shareUri != null -> IconButton(onClick = {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "application/octet-stream"
-                            putExtra(Intent.EXTRA_STREAM, shareUri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        ctx.startActivity(Intent.createChooser(send, shareTitle))
-                    }) {
-                        Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.single_share))
-                    }
-                    inputMode == InputMode.None -> IconButton(onClick = {}, enabled = false) {
-                        Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.action_pause))
-                    }
-                    else -> IconButton(onClick = startAction, enabled = canStart) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = actionLabel)
-                    }
-                }
-            }
+            ProgressPill(pill, modifier = Modifier.fillMaxWidth())
         }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
             Card(
@@ -1715,6 +1686,24 @@ fun DecryptScreen(state: DecryptUiState) {
         }
         actionBar()
         }
+    }
+
+    if (showStopDialog) {
+        AlertDialog(
+            onDismissRequest = { showStopDialog = false },
+            title = { Text(stringResource(R.string.stop_decrypting_title)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showStopDialog = false
+                    if (preparingBatch) runningJob?.cancel() else service?.cancel()
+                }) { Text(stringResource(R.string.stop_action)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStopDialog = false }) {
+                    Text(stringResource(R.string.keep_going))
+                }
+            },
+        )
     }
 
     pendingLowSpace?.let { warn ->

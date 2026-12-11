@@ -37,15 +37,19 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
         }
     }
 
-    // Appends the summary ("Done: X ok, Y skipped, Z failed") and
-    // one line per failed or skipped item with its reason, in
-    // batch order; returns the lines added so the caller can put
-    // the same lines in the log file.
-    fun finish(results: List<BatchResult>): List<String> {
+    // Appends the summary line (formatted by the caller from the
+    // shared batch_done_summary string, so the log and the bottom
+    // bar always read the same) and one line per failed or skipped
+    // item with its reason, in batch order; returns the lines added
+    // so the caller can put the same lines in the log file.
+    fun finish(
+        results: List<BatchResult>,
+        summaryLine: (ok: Int, skipped: Int, failed: Int) -> String,
+    ): List<String> {
         val ok = results.count { it.result is DecryptResult.Success }
         val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
         val failed = results.count { it.result is DecryptResult.Failure }
-        val summary = mutableListOf("", "Done: $ok ok, $skipped skipped, $failed failed")
+        val summary = mutableListOf("", summaryLine(ok, skipped, failed))
         results.forEach { r ->
             when (val result = r.result) {
                 is DecryptResult.Success -> {}
