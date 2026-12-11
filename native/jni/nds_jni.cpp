@@ -100,12 +100,16 @@ int extract_twl_srl(int fd, const std::string &seeddb_path,
     return rc;
 }
 
-/* Builds the Kotlin-side NdsInfoResult (text, icon) nativeNdsInfo
- * returns, so info and banner icon come back from the one call that
- * sniffed the ROM -- for a DSiWare CIA, from the one extraction that
- * call already made. */
+/* Builds the Kotlin-side NdsInfoResult (text, icon, failed)
+ * nativeNdsInfo returns, so info and banner icon come back from the
+ * one call that sniffed the ROM -- for a DSiWare CIA, from the one
+ * extraction that call already made. A null return is the settled
+ * not-NDS verdict; a result with failed set is a sniff that could
+ * not settle either way (IO, a failed DSiWare extraction), which
+ * the Kotlin side must not cache or dispatch on as not-NDS. */
 jobject make_nds_info_result(JNIEnv *env, const std::string &text,
-                             const uint32_t *pixels, bool has_icon) {
+                             const uint32_t *pixels, bool has_icon,
+                             bool failed) {
     jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$NdsInfoResult");
     if (!cls) return nullptr;
     jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
@@ -118,6 +122,10 @@ jobject make_nds_info_result(JNIEnv *env, const std::string &text,
     jfieldID ft = env->GetFieldID(cls, "text", "Ljava/lang/String;");
     if (ft && jtext) env->SetObjectField(result, ft, jtext);
     if (jtext) env->DeleteLocalRef(jtext);
+    if (failed) {
+        jfieldID ff = env->GetFieldID(cls, "failed", "Z");
+        if (ff) env->SetBooleanField(result, ff, JNI_TRUE);
+    }
     if (has_icon) {
         jintArray arr = env->NewIntArray(32 * 32);
         if (arr) {
@@ -131,6 +139,10 @@ jobject make_nds_info_result(JNIEnv *env, const std::string &text,
     }
     env->DeleteLocalRef(cls);
     return result;
+}
+
+jobject make_failed_nds_info_result(JNIEnv *env) {
+    return make_nds_info_result(env, "", nullptr, false, true);
 }
 
 } // namespace
@@ -205,13 +217,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         std::string tmp_dir;
         if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
             !jstring_to_string(env, jTmpDir, tmp_dir)) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         std::string work = tmp_dir + "/nds-info-work";
         rmtree(work);
         WorkGuard work_guard{work};
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         /* The info sniff is not a cancellable job: pass no cancel
          * callback. Jobs clear g_cancel at start, so a stale flag
@@ -221,11 +233,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                                  std::function<void(const std::string &)>(),
                                  std::function<void(int)>(),
                                  std::function<bool()>(), srl_path);
-        if (rc != 0) return nullptr;
+        if (rc != 0) return make_failed_nds_info_result(env);
         NdsInfo info;
         int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
+        /* The metadata sniff already settled this as a TWL CIA, so
+         * an SRL that does not sniff as a ROM is a failed sniff,
+         * not a not-NDS verdict for the 3DS engine to pick up. A
+         * truncated ROM with a valid header still reports its
+         * family above and returns info below. */
         if (sniff_rc == 20 || info.family.empty()) {
-            return nullptr;
+            return make_failed_nds_info_result(env);
         }
         /* Decode the banner icon now, while the extracted SRL is at
          * hand, and return it with the info: one extraction serves
@@ -233,19 +250,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         uint32_t pixels[32 * 32];
         bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
         std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-        return make_nds_info_result(env, text, pixels, has_icon);
+        return make_nds_info_result(env, text, pixels, has_icon, false);
     }
     NdsInfo info;
     int sniff_rc = nds_sniff_fd((int)inFd, info);
-    /* A truncated ROM with a valid header still reports what was found
-     * (sniff filled the family); only a non-ROM / unreadable file
-     * gets null. */
-    if (sniff_rc == 20 || info.family.empty()) {
+    /* rc 20 is the settled not-a-ROM verdict and gets null. A
+     * truncated ROM with a valid header still reports what was found
+     * (sniff filled the family) and returns info below even though
+     * its rc is 22; an empty family with any other rc is a sniff
+     * that could not settle (unreadable/non-regular input) and
+     * reports failed instead of a confident not-NDS. */
+    if (sniff_rc == 20) {
         return nullptr;
+    }
+    if (info.family.empty()) {
+        return make_failed_nds_info_result(env);
     }
     uint32_t pixels[32 * 32];
     bool has_icon = nds_banner_icon_fd((int)inFd, pixels);
-    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon);
+    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
 }
 
 extern "C" JNIEXPORT jint JNICALL

@@ -13,15 +13,15 @@ import androidx.core.app.NotificationCompat
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
-import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
-import io.github.cia3ds.jni.isThreeDsRomName
+import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,12 +101,21 @@ class DecryptionService : Service() {
                             Uri.fromFile(tmp)
                         }
                     }
-                    // Dispatch rides on the sniff the UI already ran
-                    // when building the batch (BatchItem.ndsInfo):
-                    // re-sniffing here would pay a second ctrtool
-                    // extraction per DSiWare entry before preflight,
-                    // and a transient sniff failure would silently
-                    // route an NDS item to the 3DS engine.
+                    // The service sniffs its own extracted temp: the
+                    // batch prep step never extracts an entry just to
+                    // sniff it (it hands over a name/prefix hint --
+                    // BatchItem.ndsHint -- for naming and for gating
+                    // this sniff), so there is exactly one extraction
+                    // and the sniff reads a file already on disk. A
+                    // failed sniff fails this item below instead of
+                    // silently routing an NDS item to the 3DS engine.
+                    val sniffResult: NdsSniffResult? =
+                        if (item.ndsHint != BatchNdsHint.NotNds) {
+                            engine.ndsInfo(inputUri)
+                        } else {
+                            null
+                        }
+                    val sniffedInfo = (sniffResult as? NdsSniffResult.Nds)?.info
                     val progressEmit: (Int, String) -> Unit = { pct, _ ->
                         currentPercent = pct
                         publish()
@@ -117,13 +126,12 @@ class DecryptionService : Service() {
                         publish()
                     }
                     suspend fun runEngine(): DecryptResult {
-                        val info = item.ndsInfo
-                        return if (info != null) {
+                        return if (sniffedInfo != null) {
                             val requestedNdsFormat = item.ndsFormat ?: ndsFormat
                             engine.processNds(
                                 input = inputUri,
                                 output = item.output,
-                                ops = requestedNdsFormat.opsFor(info),
+                                ops = requestedNdsFormat.opsFor(sniffedInfo),
                                 originalName = item.displayName,
                                 progressEmit = progressEmit,
                                 logEmit = logEmit,
@@ -139,7 +147,13 @@ class DecryptionService : Service() {
                             )
                         }
                     }
-                    when (val space = checkFreeSpace(
+                    if (sniffResult is NdsSniffResult.Failed) {
+                        val err = "NDS sniff failed: ${sniffResult.reason}"
+                        currentLog += "ERR: $err"
+                        LogStream.append("ERR: $err")
+                        publish()
+                        DecryptResult.Failure(err)
+                    } else when (val space = checkFreeSpace(
                         this@DecryptionService,
                         item.inputSizeBytes,
                         item.output,
@@ -148,7 +162,7 @@ class DecryptionService : Service() {
                         // only staged + output remain: fromZip stays
                         // false.
                         spaceHeadroomMultiplier(
-                            isNds = item.ndsInfo != null,
+                            isNds = sniffedInfo != null,
                             threeDsRomName = item.displayName.isThreeDsRomName(),
                             useNcsdRebuild = format.useNcsdRebuild,
                         ),
@@ -298,18 +312,24 @@ class DecryptionService : Service() {
     }
 }
 
+// Where a batch item stands before the service sniffs it: settled
+// by name/prefix at prep time (Nds / NotNds), or Unknown when the
+// prefix settled nothing and the service must sniff to tell.
+enum class BatchNdsHint { Nds, NotNds, Unknown }
+
 data class BatchItem(
     val source: BatchSource,
     val output: Uri,
     val displayName: String,
     val inputSizeBytes: Long = 0L,
     val ndsFormat: NdsOutputFormat? = null,
-    // The UI's sniff verdict for this item, carried so dispatch and
-    // the space preflight run on it instead of re-sniffing here:
-    // non-null (family/secure/modcrypt, icon stripped) means NDS,
-    // null means the 3DS engine. The batch builder sniffs every
-    // candidate entry, so null also covers "sniffed, not NDS".
-    val ndsInfo: NdsInfo? = null,
+    // The prep-time name/prefix hint for this item. The service
+    // sniffs its own extracted temp for every item that is not
+    // settled NotNds here (a plain-ROM name, a TWL-prefix .cia, or
+    // a .cia the prefix settled nothing about) and dispatches on
+    // that tri-state result; a failed sniff fails the item instead
+    // of being carried here as a null that reads as "3DS engine".
+    val ndsHint: BatchNdsHint = BatchNdsHint.Unknown,
 )
 
 sealed interface BatchSource {

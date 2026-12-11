@@ -74,13 +74,12 @@ import io.github.cia3ds.jni.GamePreview
 import io.github.cia3ds.jni.NdsFamily
 import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
+import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
-import io.github.cia3ds.jni.isNdsRomName
-import io.github.cia3ds.jni.isSupportedInputName
-import io.github.cia3ds.jni.isThreeDsRomName
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
+import io.github.cia3ds.service.BatchNdsHint
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
@@ -92,6 +91,10 @@ import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.isCiaName
+import io.github.cia3ds.util.isNdsRomName
+import io.github.cia3ds.util.isSupportedInputName
+import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.scanZip
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import kotlinx.coroutines.CancellationException
@@ -106,11 +109,17 @@ import java.io.File
 
 enum class InputMode { None, SingleFile, Zip }
 
-// The one sniff verdict for an input: Unknown until a sniff has
-// completed for it, then Nds (DecryptUiState.ndsInfo carries the
-// payload) or NotNds. Negative results are cached too -- a 3DS file
-// must not be re-sniffed at every tap.
-enum class NdsSniffState { Unknown, NotNds, Nds }
+// The one sniff verdict for the current input, held on
+// DecryptUiState: Unknown until a sniff has settled it, then Nds
+// (with the info payload) or NotNds. Negative results are cached
+// too -- a 3DS file must not be re-sniffed at every tap. A failed
+// sniff never lands here (see storeNdsSniff), so the next tap
+// re-sniffs instead of acting on a cached failure.
+sealed interface NdsVerdict {
+    data object Unknown : NdsVerdict
+    data object NotNds : NdsVerdict
+    data class Nds(val info: NdsInfo) : NdsVerdict
+}
 
 class DecryptUiState {
     var inputMode by mutableStateOf(InputMode.None)
@@ -123,11 +132,7 @@ class DecryptUiState {
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
-    var ndsInfo by mutableStateOf<NdsInfo?>(null)
-    // Keyed by inputGeneration: only sniff results stored for the
-    // current generation are readable (see cachedNdsSniff).
-    var ndsSniffState by mutableStateOf(NdsSniffState.Unknown)
-    var ndsSniffGeneration by mutableStateOf(-1)
+    var ndsVerdict by mutableStateOf<NdsVerdict>(NdsVerdict.Unknown)
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
@@ -172,27 +177,50 @@ class DecryptUiState {
         zipEntries = emptyList()
         zipScanning = false
         gamePreview = null
-        ndsInfo = null
-        ndsSniffState = NdsSniffState.Unknown
-        ndsSniffGeneration = -1
+        ndsVerdict = NdsVerdict.Unknown
         previewLoading = false
         resetRuntime()
     }
 
-    fun cachedNdsSniff(): NdsSniffState =
-        if (ndsSniffGeneration == inputGeneration) ndsSniffState else NdsSniffState.Unknown
+    // The settled verdict, or null while no sniff has settled one
+    // for this input. Reset with every new input (resetForNewInput),
+    // so a verdict in hand always belongs to the current input.
+    fun settledNds(): Boolean? = when (val v = ndsVerdict) {
+        is NdsVerdict.Nds -> true
+        NdsVerdict.NotNds -> false
+        NdsVerdict.Unknown -> null
+    }
 
-    fun cachedNdsInfo(): NdsInfo? =
-        if (cachedNdsSniff() == NdsSniffState.Nds) ndsInfo else null
-
-    // The single writer for sniff verdicts: a result completes (or
-    // fails) a sniff exactly once per input, whichever async path
-    // ran it, and only while its generation is still current.
-    fun storeNdsSniff(generation: Int, info: NdsInfo?) {
+    // The single writer for sniff verdicts: a settled result lands
+    // exactly once per input, whichever async path ran the sniff,
+    // and only while its generation is still current. A Failed
+    // result is never cached and never overwrites a settled
+    // verdict -- the caller that needed it surfaces the error, and
+    // the next tap re-sniffs.
+    fun storeNdsSniff(generation: Int, result: NdsSniffResult) {
         if (generation != inputGeneration) return
-        ndsInfo = info
-        ndsSniffState = if (info != null) NdsSniffState.Nds else NdsSniffState.NotNds
-        ndsSniffGeneration = generation
+        ndsVerdict = when (result) {
+            is NdsSniffResult.Nds -> NdsVerdict.Nds(result.info)
+            NdsSniffResult.NotNds -> NdsVerdict.NotNds
+            is NdsSniffResult.Failed -> ndsVerdict
+        }
+    }
+
+    // Display verdict for a single input: the settled sniff when
+    // one has run, otherwise the name/prefix hint (a plain-ROM
+    // name, or a single zip entry the index prefix already proved
+    // DSiWare). The format rows and the pick-time space check read
+    // this one verdict; naming, dispatch and the final space check
+    // settle it authoritatively at tap time.
+    fun isNdsHint(ctx: Context): Boolean {
+        settledNds()?.let { return it }
+        return when (inputMode) {
+            InputMode.SingleFile -> singleFileName?.isNdsRomName() == true
+            InputMode.Zip -> zipEntries.singleOrNull()?.let {
+                zipEntryNdsHint(ctx, it) == BatchNdsHint.Nds
+            } == true
+            InputMode.None -> false
+        }
     }
 
     fun startSingleDecrypt(
@@ -237,13 +265,31 @@ class DecryptUiState {
                 .getOrNull() ?: return@launch
             // Dispatch on the verdict already sniffed for this input
             // (preview, naming fallback, or the zip extraction sniff
-            // below); sniff here only if none has completed yet.
-            val resolvedNdsInfo = cachedNdsInfo() ?: if (cachedNdsSniff() == NdsSniffState.NotNds) {
-                null
-            } else {
-                engine.ndsInfo(inUri)
+            // below); sniff here only if none has settled yet. A
+            // failed sniff surfaces as an error instead of silently
+            // routing the file to the 3DS engine.
+            val sniffResult = when (val v = ndsVerdict) {
+                is NdsVerdict.Nds -> NdsSniffResult.Nds(v.info)
+                NdsVerdict.NotNds -> NdsSniffResult.NotNds
+                NdsVerdict.Unknown -> engine.ndsInfo(inUri)
             }
-            storeNdsSniff(decryptGeneration, resolvedNdsInfo)
+            storeNdsSniff(decryptGeneration, sniffResult)
+            if (sniffResult is NdsSniffResult.Failed) {
+                val err = "ERR: NDS sniff failed: ${sniffResult.reason}"
+                Log.e(TAG, err)
+                logLines += err
+                LogStream.append(err)
+                LogStream.stop()
+                isRunning = false
+                runningJob = null
+                val failure = DecryptResult.Failure("NDS sniff failed: ${sniffResult.reason}")
+                lastResult = failure
+                status = ctx.getString(R.string.error_generic, failure.message)
+                pendingTempFile?.let { runCatching { it.delete() } }
+                pendingTempFile = null
+                return@launch
+            }
+            val resolvedNdsInfo = (sniffResult as? NdsSniffResult.Nds)?.info
             val capturedNdsFormat = ndsFormat
             if (resolvedNdsInfo != null) {
                 val infoLine = "nds: family=${resolvedNdsInfo.family.token} secure=${resolvedNdsInfo.secure.token} " +
@@ -405,14 +451,17 @@ class DecryptUiState {
                         return@launch
                     }
                     val displayName = firstEntry.name.substringAfterLast('/').ifBlank { "entry.bin" }
-                    val extractedNdsInfo = runCatchingCancellable {
+                    val extractedSniff = runCatchingCancellable {
                         Cia3ds.get(ctx).ndsInfo(Uri.fromFile(extracted))
-                    }.getOrNull()
+                    }.getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
                     // The one authoritative sniff of the extracted
                     // entry (positive or negative), carried into
                     // startSingleDecrypt so dispatch and space-check
                     // run on it instead of sniffing the temp again.
-                    storeNdsSniff(extractGeneration, extractedNdsInfo)
+                    // A failure caches nothing: dispatch re-sniffs
+                    // the temp and surfaces the error if it fails
+                    // again.
+                    storeNdsSniff(extractGeneration, extractedSniff)
                     startSingleDecrypt(
                         ctx,
                         appScope,
@@ -442,11 +491,7 @@ class DecryptUiState {
     // (resetForNewInput bumps the generation), results are dropped.
     suspend fun isNdsForNaming(ctx: Context, clickedGeneration: Int): Boolean {
         if (clickedGeneration != inputGeneration) return false
-        when (cachedNdsSniff()) {
-            NdsSniffState.Nds -> return true
-            NdsSniffState.NotNds -> return false
-            NdsSniffState.Unknown -> {}
-        }
+        settledNds()?.let { return it }
         val cheap: Boolean? = when (inputMode) {
             InputMode.SingleFile -> {
                 val uri = singleFileUri ?: return false
@@ -493,20 +538,24 @@ class DecryptUiState {
             else -> false
         }
         if (cheap != null) return cheap
-        val info = when (inputMode) {
+        val result = when (inputMode) {
             InputMode.SingleFile -> {
                 val uri = singleFileUri ?: return false
-                runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+                runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
+                    .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
             }
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return false
                 val firstEntry = zipEntries.firstOrNull() ?: return false
                 withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry.name, firstEntry.prefix) }
             }
-            else -> null
+            else -> NdsSniffResult.NotNds
         }
-        storeNdsSniff(clickedGeneration, info)
-        return info != null
+        storeNdsSniff(clickedGeneration, result)
+        // On a failed sniff the suggested name falls back to the 3DS
+        // template; dispatch re-sniffs authoritatively and surfaces
+        // the failure instead of decrypting under the wrong engine.
+        return result is NdsSniffResult.Nds
     }
 
     fun startBatch(
@@ -603,7 +652,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     var format by state::format
     var ndsFormat by state::ndsFormat
-    var ndsInfo by state::ndsInfo
     var zipGrouped by state::zipGrouped
 
     var isRunning by state::isRunning
@@ -725,21 +773,11 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 zipEntries.firstOrNull()?.size ?: 0L,
             )
             val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
-            // The sniff verdict when one has run; before that, the
-            // hints naming uses (a plain-ROM name, or a single zip
-            // .cia entry the index prefix already proved TWL). The
-            // post-extraction check in startSingleDecrypt re-checks
-            // on the authoritative verdict.
-            val spaceIsNds = when (state.cachedNdsSniff()) {
-                NdsSniffState.Nds -> true
-                NdsSniffState.NotNds -> false
-                NdsSniffState.Unknown -> spaceName.isNdsRomName() ||
-                    (inputMode == InputMode.Zip && zipEntryCount == 1 &&
-                        zipEntries.firstOrNull()?.let { entry ->
-                            entry.name.substringAfterLast('/').lowercase().endsWith(".cia") &&
-                                entry.prefix?.let { Cia3ds.get(ctx).isTwlCia(it) == 1 } == true
-                        } == true)
-            }
+            // The one display verdict (settled sniff, else the
+            // name/prefix hint). The post-extraction check in
+            // startSingleDecrypt re-checks on the authoritative
+            // settled verdict.
+            val spaceIsNds = state.isNdsHint(ctx)
             val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(
                 isNds = spaceIsNds,
                 fromZip = inputMode == InputMode.Zip,
@@ -772,12 +810,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             val totalBytes = zipEntries.sumOf { it.size }
             // An all-NDS batch (plain-ROM names, plus .cia entries
             // the index prefix proved DSiWare) takes the NDS
-            // multiplier upfront -- the same verdicts the service's
-            // per-item checks will use for its carried sniffs.
+            // multiplier upfront -- the same name/prefix hints the
+            // service sniffs authoritatively per item.
             val allNds = zipEntries.isNotEmpty() && zipEntries.all { entry ->
-                entry.name.isNdsRomName() ||
-                    (entry.name.substringAfterLast('/').lowercase().endsWith(".cia") &&
-                        entry.prefix?.let { Cia3ds.get(ctx).isTwlCia(it) == 1 } == true)
+                zipEntryNdsHint(ctx, entry) == BatchNdsHint.Nds
             }
             val check = checkFreeSpace(ctx, totalBytes, uri, spaceHeadroomMultiplier(isNds = allNds))
             if (check is SpaceCheckResult.Low) {
@@ -890,7 +926,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 )
             }
 
-            val info = ndsInfo
+            val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
             if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
                     NdsPreviewCard(info)
@@ -906,52 +942,22 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             }
 
             if (inputMode != InputMode.None) {
-                val zipHas3ds = zipEntries.any { isThreeDsEntryName(it.name) }
-                val zipHasNds = zipEntries.any { it.name.isNdsRomName() }
-                // For a single input the sniff verdict, when one has
-                // run, decides the rows outright: a DSiWare .cia
-                // shows the NDS row though its name looks 3DS, a
-                // sniffed-not-NDS file the 3DS row. Before it lands
-                // the name is only a display hint -- dispatch,
-                // naming and space re-check at click time.
-                val sniffState = state.cachedNdsSniff()
-                val singleIsNdsName = singleFileName?.isNdsRomName() == true
-                val showThreeDsRow = when (inputMode) {
-                    InputMode.SingleFile -> when (sniffState) {
-                        NdsSniffState.Unknown -> !singleIsNdsName
-                        NdsSniffState.NotNds -> true
-                        NdsSniffState.Nds -> false
-                    }
-                    InputMode.Zip -> if (!isBatch && sniffState != NdsSniffState.Unknown) {
-                        sniffState != NdsSniffState.Nds
-                    } else {
-                        zipHas3ds || !zipHasNds
-                    }
-                    InputMode.None -> false
-                }
-                val showNdsRow = when (inputMode) {
-                    InputMode.SingleFile -> when (sniffState) {
-                        NdsSniffState.Unknown -> singleIsNdsName
-                        NdsSniffState.NotNds -> false
-                        NdsSniffState.Nds -> true
-                    }
-                    InputMode.Zip -> if (!isBatch && sniffState != NdsSniffState.Unknown) {
-                        sniffState == NdsSniffState.Nds
-                    } else {
-                        zipHasNds
-                    }
-                    InputMode.None -> false
-                }
+                // One verdict drives the rows. A single input follows
+                // isNdsHint (settled sniff, else name/prefix hint):
+                // a DSiWare .cia shows the NDS row though its name
+                // looks 3DS, a sniffed-not-NDS file the 3DS row. A
+                // batch zip follows its entries' name/prefix hints:
+                // a TWL-prefix .cia entry counts as NDS, a settled
+                // non-TWL .cia (or .3ds/.cci) entry as 3DS -- the
+                // same hints batch prep names from and the service
+                // sniffs authoritatively per item.
+                val entryHints = zipEntries.map { zipEntryNdsHint(ctx, it) }
+                val zipHasNds = entryHints.any { it == BatchNdsHint.Nds }
+                val zipHas3ds = entryHints.any { it != BatchNdsHint.Nds }
+                val showNdsRow = if (isBatch) zipHasNds else state.isNdsHint(ctx)
+                val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
                 val bothRows = showThreeDsRow && showNdsRow
-                val useNdsForAction = when (inputMode) {
-                    InputMode.SingleFile -> showNdsRow
-                    InputMode.Zip -> if (!isBatch && sniffState != NdsSniffState.Unknown) {
-                        sniffState == NdsSniffState.Nds
-                    } else {
-                        zipEntries.firstOrNull()?.name?.isNdsRomName() == true
-                    }
-                    InputMode.None -> false
-                }
+                val useNdsForAction = !isBatch && showNdsRow
                 if (!bothRows) {
                     Text(
                         stringResource(R.string.format_label),
@@ -1115,6 +1121,15 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                             useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
                             else -> stringResource(R.string.single_save_as)
                         }
+                    )
+                }
+
+                if (preparingBatch) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        stringResource(R.string.batch_preparing),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
@@ -1292,21 +1307,22 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         val uri = singleFileUri
         if (uri == null || inputMode != InputMode.SingleFile) {
             gamePreview = null
-            ndsInfo = null
             previewLoading = false
             return@LaunchedEffect
         }
         val effectGeneration = state.inputGeneration
         gamePreview = null
-        ndsInfo = null
         previewLoading = true
-        val info = runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }.getOrNull()
+        val sniff = runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
+            .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
         if (state.inputGeneration != effectGeneration) return@LaunchedEffect
-        // Cache the verdict either way: not-NDS is a result too, and
-        // rows, naming, space and dispatch all read it from here
-        // instead of sniffing this file again.
-        state.storeNdsSniff(effectGeneration, info)
-        if (info == null) {
+        // Cache settled verdicts either way: not-NDS is a result
+        // too, and rows, naming, space and dispatch all read the
+        // one verdict from state instead of sniffing this file
+        // again. A failed sniff caches nothing (see storeNdsSniff);
+        // the 3DS preview below is attempted just the same.
+        state.storeNdsSniff(effectGeneration, sniff)
+        if (sniff !is NdsSniffResult.Nds) {
             gamePreview = runCatchingCancellable { Cia3ds.get(ctx).preview(uri) }.getOrNull()
             if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         }
@@ -1322,9 +1338,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         if (!entry.name.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
-        val info = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry.name, entry.prefix) }
+        val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry.name, entry.prefix) }
         if (state.inputGeneration == effectGeneration) {
-            state.storeNdsSniff(effectGeneration, info)
+            state.storeNdsSniff(effectGeneration, sniff)
         }
     }
 
@@ -1691,25 +1707,52 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
 private fun scanZipIndex(ctx: Context, uri: Uri): List<ZipEntryInfo> =
     scanZip(ctx, uri).filter { it.name.isSupportedInputName() }
 
-private suspend fun sniffNdsEntry(ctx: Context, zipUri: Uri, entryName: String, ciaPrefix: ByteArray? = null): NdsInfo? {
+private suspend fun sniffNdsEntry(
+    ctx: Context,
+    zipUri: Uri,
+    entryName: String,
+    ciaPrefix: ByteArray? = null,
+): NdsSniffResult {
     // A .cia entry's DSiWare-ness is decided by its leading bytes alone
     // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
     // temp copy just to be sniffed. The prefix comes from the pick-time
     // zip index; only a TWL entry — or one the prefix does not settle —
-    // is extracted in full below.
-    if (entryName.substringAfterLast('/').lowercase().endsWith(".cia")) {
+    // is extracted in full below. Used for the single-entry zip paths
+    // (preview and naming fallback); batch prep no longer sniffs --
+    // the service sniffs its own extracted temp per item.
+    if (entryName.isCiaName()) {
         val twl = ciaPrefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
-        if (twl == 0) return null
+        if (twl == 0) return NdsSniffResult.NotNds
     }
-    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName) ?: return null
+    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)
+        ?: return NdsSniffResult.Failed("could not extract entry from zip")
     return try {
-        runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }.getOrNull()
+        runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }
+            .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
     } finally {
         runCatching { tmp.delete() }
     }
 }
 
-private suspend fun buildBatchItemsForZip(
+// The name/prefix hint for one zip entry, shared by the format rows,
+// the batch space check, batch-prep naming and the BatchItem handed
+// to the service: a plain-ROM name or a TWL-prefix .cia is an NDS
+// candidate, a settled non-TWL .cia (or a .3ds/.cci name) is 3DS,
+// and a .cia whose prefix settles nothing is Unknown -- the service
+// sniffs those itself after extracting.
+private fun zipEntryNdsHint(ctx: Context, entry: ZipEntryInfo): BatchNdsHint = when {
+    entry.name.isNdsRomName() -> BatchNdsHint.Nds
+    entry.name.isCiaName() -> when (
+        entry.prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+    ) {
+        1 -> BatchNdsHint.Nds
+        0 -> BatchNdsHint.NotNds
+        else -> BatchNdsHint.Unknown
+    }
+    else -> BatchNdsHint.NotNds
+}
+
+private fun buildBatchItemsForZip(
     ctx: Context,
     zipUri: Uri,
     zipName: String,
@@ -1736,12 +1779,13 @@ private suspend fun buildBatchItemsForZip(
         val entryName = entry.name
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
-        val entryIsNds = entryFileName.isNdsRomName()
-        // A .cia entry may be a DSiWare title; sniffing decides whether
-        // its output name (and per-item format) follows the NDS row.
-        val entryMayBeNds = entryIsNds || entryFileName.lowercase().endsWith(".cia")
-        val sniffedInfo = if (entryMayBeNds) sniffNdsEntry(ctx, zipUri, entryName, entry.prefix) else null
-        var outName = if (sniffedInfo != null) {
+        // Prep decides the output name from the name/prefix hint
+        // only. It never extracts an entry just to sniff it: the
+        // service extracts each entry itself and sniffs its own
+        // temp before dispatching, so a batch of large ROMs pays
+        // one extraction, not two.
+        val hint = zipEntryNdsHint(ctx, entry)
+        var outName = if (hint == BatchNdsHint.Nds) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
             applyTemplate(template, baseName, format)
@@ -1769,10 +1813,8 @@ private suspend fun buildBatchItemsForZip(
                 output = outFile.uri,
                 displayName = "$zipName / $entryFileName",
                 inputSizeBytes = entry.size,
-                ndsFormat = if (sniffedInfo != null) ndsFormat else null,
-                // The service dispatches and space-checks on this
-                // verdict; the banner icon stays behind in the UI.
-                ndsInfo = sniffedInfo?.copy(icon = null),
+                ndsFormat = if (hint != BatchNdsHint.NotNds) ndsFormat else null,
+                ndsHint = hint,
             )
         )
     }
@@ -1817,11 +1859,6 @@ private fun readUriPrefix(ctx: Context, uri: Uri, maxBytes: Int): ByteArray? = r
 private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
     "file" -> uri.path?.let { File(it).length() } ?: 0L
     else -> DocumentFile.fromSingleUri(ctx, uri)?.length()?.takeIf { it > 0 } ?: 0L
-}
-
-private fun isThreeDsEntryName(name: String): Boolean {
-    return name.isThreeDsRomName() ||
-        name.substringAfterLast('/').lowercase().endsWith(".cia")
 }
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =

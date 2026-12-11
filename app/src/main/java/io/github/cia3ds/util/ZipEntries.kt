@@ -10,10 +10,13 @@ import java.util.UUID
 import java.util.zip.ZipInputStream
 
 // Leading bytes of a .cia entry kept in the zip index for the DSiWare
-// test: the CIA header, cert chain and ticket plus the TMD title id fit
-// well inside this; a prefix that does not settle it falls back to the
-// full sniff of the extracted entry.
-const val CIA_PREFIX_BYTES = 64 * 1024
+// test: the CIA header, cert chain and ticket plus the TMD title id
+// (tmd_off + sig size + 0x0C, title id 8 bytes -- native
+// sniff_cia_twl_prefix) fit well inside this for ordinary cert
+// chains, which are a few KiB; a prefix that does not settle it
+// falls back to the full sniff of the extracted entry. Keeping the
+// cap here bounds the retained prefixes at 16 KiB per .cia entry.
+const val CIA_PREFIX_BYTES = 16 * 1024
 
 // Leading bytes of a plain-ROM (.nds/.dsi/.srl) entry kept for the
 // header-only ROM test: the logo CRC and unitcode the sniff checks
@@ -46,11 +49,9 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                 if (!entry.isDirectory) {
                     var size = 0L
                     var prefix: ByteArray? = null
-                    val entryLower = entry.name.substringAfterLast('/').lowercase()
                     val keepBytes = when {
-                        entryLower.endsWith(".cia") -> CIA_PREFIX_BYTES
-                        entryLower.endsWith(".nds") || entryLower.endsWith(".dsi") ||
-                            entryLower.endsWith(".srl") -> NDS_HEADER_PREFIX_BYTES
+                        entry.name.isCiaName() -> CIA_PREFIX_BYTES
+                        entry.name.isNdsRomName() -> NDS_HEADER_PREFIX_BYTES
                         else -> 0
                     }
                     if (keepBytes > 0) {

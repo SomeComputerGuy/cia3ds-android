@@ -70,6 +70,7 @@
     <string name="batch_zip_grouped_help">Files go into a new subfolder named after the .zip.</string>
     <string name="batch_output_subfolder">Decrypted</string>
     <string name="batch_progress">%1$d / %2$d</string>
+    <string name="batch_preparing">Preparing files…</string>
     <string name="batch_cancel">Cancel</string>
     <string name="batch_format_fallback_warning">Non-game files (DLC, patches, system) will be saved as .cia regardless of the selected format.</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>

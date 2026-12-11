@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Log
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -145,28 +146,47 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // sniffing -- or, for a zip entry, extracting -- the whole file.
     fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
 
-    suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
-        runCatching {
+    // Tri-state sniff: the native call settles NDS vs not-NDS, and
+    // anything that stopped the sniff from settling (unreadable
+    // input, seed-db setup, a failed DSiWare extraction inside the
+    // native call) is Failed -- never folded into NotNds, which
+    // callers cache and dispatch on. Cancellation propagates.
+    suspend fun ndsInfo(input: Uri): NdsSniffResult = withContext(Dispatchers.IO) {
+        try {
             ensureSeedDb()
             val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
-                ?: return@runCatching null
+                ?: return@withContext NdsSniffResult.Failed("cannot open input")
             pfd.use { pfd ->
                 // Info and banner icon arrive from the one native call
                 // that sniffed the ROM (for a DSiWare CIA, from the one
-                // extraction it made).
+                // extraction it made). A native null is the settled
+                // not-NDS verdict; the failed flag is a sniff that
+                // could not settle either way.
                 val result = nativeNdsInfo(
                     pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath,
-                )
-                val info = NdsInfo.fromNative(result?.text) ?: return@use null
-                val icon = result?.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-                    Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                        setPixels(px, 0, 32, 0, 0, 32, 32)
-                    }
+                ) ?: return@use NdsSniffResult.NotNds
+                if (result.failed) {
+                    return@use NdsSniffResult.Failed("native NDS sniff failed")
                 }
-                if (icon != null) info.copy(icon = icon) else info
+                val info = NdsInfo.fromNative(result.text)
+                    ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
+                // A missing or failed banner icon never fails the
+                // sniff itself: the info above is the verdict.
+                val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
+                    runCatching {
+                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                            setPixels(px, 0, 32, 0, 0, 32, 32)
+                        }
+                    }.getOrNull()
+                }
+                NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
             }
-        }.getOrNull()
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            NdsSniffResult.Failed(t.message ?: "NDS sniff failed")
+        }
     }
 
     suspend fun processNds(
@@ -334,6 +354,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     class NdsInfoResult {
         @JvmField var text: String = ""
         @JvmField var icon: IntArray? = null
+        // Set by the native side when the sniff itself failed (as
+        // opposed to settling "not NDS", which returns null).
+        @JvmField var failed: Boolean = false
     }
 
     companion object {
@@ -453,28 +476,6 @@ enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     ThreeDs("3ds", true),
 }
 
-// A ".cci" is the same NCSD cartridge image as a ".3ds", just under the
-// other usual name, so input-name checks treat the two alike. Accepts a
-// plain file name or a zip entry path ("folder/game.cci").
-fun String.isThreeDsRomName(): Boolean {
-    val lower = substringAfterLast('/').lowercase()
-    return lower.endsWith(".cci") || lower.endsWith(".3ds")
-}
-
-// Plain NDS/DSi ROM names (a DSiWare title inside a .cia does not
-// qualify; only the sniff or the TWL prefix test can tell those).
-// Accepts a plain file name or a zip entry path ("folder/game.nds").
-fun String.isNdsRomName(): Boolean {
-    val lower = substringAfterLast('/').lowercase()
-    return lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl")
-}
-
-// Every file name the single-file picker and incoming intents accept.
-fun String.isSupportedInputName(): Boolean {
-    val lower = substringAfterLast('/').lowercase()
-    return lower.endsWith(".cia") || lower.isThreeDsRomName() || lower.isNdsRomName()
-}
-
 enum class NdsFamily(val display: String, val token: String) {
     Nds("NDS", "nds"),
     DsiEnhanced("DSi-enhanced", "dsi-enhanced"),
@@ -510,6 +511,16 @@ enum class NdsAreaState(val token: String) {
             else -> Unknown
         }
     }
+}
+
+// The tri-state result of Cia3ds.ndsInfo: a settled NDS verdict
+// (with its info), a settled not-NDS verdict, or a sniff that
+// failed to settle either way. Callers cache the settled two and
+// must re-sniff or surface Failed -- never treat it as NotNds.
+sealed interface NdsSniffResult {
+    data class Nds(val info: NdsInfo) : NdsSniffResult
+    data object NotNds : NdsSniffResult
+    data class Failed(val reason: String) : NdsSniffResult
 }
 
 data class NdsInfo(
