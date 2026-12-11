@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptMetadata
@@ -46,6 +47,25 @@ class DecryptionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_CANCEL) cancel()
+        return START_NOT_STICKY
+    }
+
+    // Android 15 caps dataSync foreground-service time (6 h per
+    // app per day at targetSdk 35); when the budget is spent the
+    // system calls this and expects the service to stop. Cancel
+    // the job so its completion path cleans up and leaves the
+    // foreground, then stop being a started service.
+    override fun onTimeout(startId: Int, type: Int) {
+        super.onTimeout(startId, type)
+        android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
+        LogStream.append("foreground-service time limit reached; cancelling job")
+        cancel()
+        stopForegroundCompat()
+        stopSelf(startId)
+    }
+
     inner class LocalBinder : android.os.Binder() {
         val service: DecryptionService get() = this@DecryptionService
     }
@@ -53,13 +73,43 @@ class DecryptionService : Service() {
     private val _state = MutableStateFlow<BatchState>(BatchState.Idle)
     val state: StateFlow<BatchState> = _state.asStateFlow()
 
+    // One job model: every decrypt is a list of items here -- a
+    // batch is many zip entries, a single decrypt (file or single
+    // zip entry) is a one-item list -- so every job runs in this
+    // foreground service and keeps running in the background.
     fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds) {
         if (batchJob?.isActive == true) return
-        startForegroundCompat(items.size, 0, 0)
+        try {
+            startForegroundCompat(items.size, 0, 0)
+        } catch (e: Exception) {
+            // The dataSync daily budget can already be spent
+            // (Android 15): surface it as a failed job the UI can
+            // show instead of crashing on startForeground.
+            android.util.Log.e(TAG, "startForeground failed", e)
+            val msg = getString(R.string.error_fg_limit)
+            _state.value = BatchState.Done(
+                items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) },
+                format,
+            )
+            return
+        }
         _state.value = BatchState.Running(0, items.size, "", emptyList(), emptyList())
         batchJob = scope.launch {
             val thisJob = coroutineContext[Job]!!
-            val engine = Cia3ds.get(this@DecryptionService)
+            val engine = try {
+                Cia3ds.get(this@DecryptionService)
+            } catch (t: Throwable) {
+                android.util.Log.e(TAG, "Cia3ds.get failed", t)
+                val failure = DecryptResult.Failure(t.message ?: "load failed")
+                val failedResults = items.map { BatchResult(it.displayName, failure) }
+                LogStream.start(this@DecryptionService, append = false)
+                LogStream.append("ERR: failed to load native engine: ${t.message}")
+                LogStream.stop()
+                _state.value = BatchState.Done(failedResults, format)
+                stopForegroundCompat()
+                postDoneNotification(failedResults)
+                return@launch
+            }
             val tmpRoot = cacheDir.resolve("cia3ds-zip-tmp").apply { mkdirs() }
             val results = mutableListOf<BatchResult>()
             var failed = 0
@@ -72,6 +122,8 @@ class DecryptionService : Service() {
                     LogStream.append("== batch item ${index + 1}/${items.size}: ${item.displayName} ==")
                     val currentLog = mutableListOf<String>()
                     var currentPercent = 0
+                    var currentStatus = ""
+                    var lastNotifiedPercent = 0
                     var currentMetadata = DecryptMetadata()
                     fun publish() {
                         // A cancelled job must never resurrect Running:
@@ -88,6 +140,7 @@ class DecryptionService : Service() {
                             currentLog = currentLog.toList(),
                             currentPercent = currentPercent,
                             currentMetadata = currentMetadata,
+                            statusMessage = currentStatus,
                         )
                     }
                     publish()
@@ -95,27 +148,31 @@ class DecryptionService : Service() {
 
                     var tempFile: java.io.File? = null
                     val r = try {
-                        val src = item.source as BatchSource.ZipEntry
-                        currentLog += "extracting ${src.entryName} from zip…"
-                        LogStream.append("extracting ${src.entryName} from zip…")
-                        publish()
-                        val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
-                        // Extraction is blocking, so a cancel that landed
-                        // during it is only seen here, before any sniff
-                        // or engine work starts on this item.
-                        ensureActive()
-                        if (tmp == null) {
-                            results += BatchResult(
-                                item.displayName,
-                                DecryptResult.Failure("zip extract failed"),
-                                currentLog.toList(),
-                            )
-                            failed += 1
-                            return@forEachIndexed
+                        val inputUri: Uri = when (val src = item.source) {
+                            is BatchSource.Direct -> src.uri
+                            is BatchSource.ZipEntry -> {
+                                currentLog += "extracting ${src.entryName} from zip…"
+                                LogStream.append("extracting ${src.entryName} from zip…")
+                                publish()
+                                val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
+                                // Extraction is blocking, so a cancel that landed
+                                // during it is only seen here, before any sniff
+                                // or engine work starts on this item.
+                                ensureActive()
+                                if (tmp == null) {
+                                    results += BatchResult(
+                                        item.displayName,
+                                        DecryptResult.Failure(getString(R.string.error_zip_extract_failed)),
+                                        currentLog.toList(),
+                                    )
+                                    failed += 1
+                                    return@forEachIndexed
+                                }
+                                tempFile = tmp
+                                Uri.fromFile(tmp)
+                            }
                         }
-                        tempFile = tmp
-                        val inputUri: Uri = Uri.fromFile(tmp)
-                        // The service sniffs its own extracted temp
+                        // The service sniffs its own input
                         // authoritatively, whatever the prep-settled verdict
                         // (BatchItem.verdict, settled at prep before the
                         // output was named) said: the sniff reads a file
@@ -179,7 +236,12 @@ class DecryptionService : Service() {
                                 when (upd) {
                                     is DecryptUpdate.Progress -> {
                                         currentPercent = upd.percent
+                                        if (upd.message.isNotEmpty()) currentStatus = upd.message
                                         publish()
+                                        if (upd.percent != lastNotifiedPercent) {
+                                            lastNotifiedPercent = upd.percent
+                                            updateNotification(items.size, index, failed, upd.percent)
+                                        }
                                     }
                                     is DecryptUpdate.Log -> {
                                         currentLog += upd.line
@@ -253,12 +315,14 @@ class DecryptionService : Service() {
                             is SpaceCheckResult.Ok -> {
                                 val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
                                 android.util.Log.i(TAG, msg)
+                                currentLog += msg
                                 LogStream.append(msg)
                                 runEngineCancellable()
                             }
                             SpaceCheckResult.Unknown -> {
                                 val msg = "space preflight unknown: inputBytes=${item.inputSizeBytes}"
                                 android.util.Log.w(TAG, msg)
+                                currentLog += msg
                                 LogStream.append(msg)
                                 runEngineCancellable()
                             }
@@ -282,7 +346,7 @@ class DecryptionService : Service() {
             } catch (e: CancellationException) {
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
-                _state.value = BatchState.Idle
+                _state.value = BatchState.Cancelled
                 stopForegroundCompat()
                 throw e
             } finally {
@@ -299,8 +363,8 @@ class DecryptionService : Service() {
     fun cancel() {
         // Signal only. The batch job observes the cancellation at
         // its next step (or finishes its native call, which polls
-        // the flag above) and its completion path sets Idle, clears
-        // batchJob and deletes the current item's temp file.
+        // the flag above) and its completion path sets Cancelled,
+        // clears batchJob and deletes the current item's temp file.
         // Clearing state or the job here would let the still-running
         // loop resurrect Running for the remaining items and a
         // quick restart would launch a second loop beside it.
@@ -308,38 +372,57 @@ class DecryptionService : Service() {
         batchJob?.cancel()
     }
 
-    private fun startForegroundCompat(total: Int, done: Int, failed: Int) {
-        startForeground(NOTIF_ID, buildNotification(total, done, failed), serviceTypeData())
+    private fun startForegroundCompat(total: Int, done: Int, failed: Int, percent: Int = 0) {
+        // The type argument needs API 29; minSdk is 24, so the
+        // two-arg call serves the older versions.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent), serviceTypeData())
+        } else {
+            startForeground(NOTIF_ID, buildNotification(total, done, failed, percent))
+        }
     }
 
-    private fun updateNotification(total: Int, done: Int, failed: Int) {
+    private fun updateNotification(total: Int, done: Int, failed: Int, percent: Int = 0) {
         val nm = androidx.core.app.NotificationManagerCompat.from(this)
         if (nm.areNotificationsEnabled()) {
             try {
-                nm.notify(NOTIF_ID, buildNotification(total, done, failed))
+                nm.notify(NOTIF_ID, buildNotification(total, done, failed, percent))
             } catch (_: SecurityException) {
             }
         }
     }
 
-    private fun buildNotification(total: Int, done: Int, failed: Int): Notification {
+    private fun buildNotification(total: Int, done: Int, failed: Int, percent: Int = 0): Notification {
         val pi = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE,
         )
-        val text = if (failed > 0) {
-            getString(R.string.notif_text_with_failures, done, total, failed)
-        } else {
-            getString(R.string.notif_text, done, total)
+        val cancelPi = PendingIntent.getService(
+            this, NOTIF_ID,
+            Intent(this, DecryptionService::class.java).setAction(ACTION_CANCEL),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        // A one-item job reports the item's own percent; a batch
+        // reports items done out of the total.
+        val single = total == 1
+        val text = when {
+            single -> getString(R.string.notif_text_percent, percent.coerceIn(0, 100))
+            failed > 0 -> getString(R.string.notif_text_with_failures, done, total, failed)
+            else -> getString(R.string.notif_text, done, total)
         }
         return NotificationCompat.Builder(this, getString(R.string.notif_channel_id))
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(getString(R.string.notif_title))
             .setContentText(text)
-            .setProgress(total, done, false)
+            .setProgress(if (single) 100 else total, if (single) percent.coerceIn(0, 100) else done, false)
             .setOngoing(true)
             .setContentIntent(pi)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                getString(R.string.batch_cancel),
+                cancelPi,
+            )
             .build()
     }
 
@@ -388,7 +471,21 @@ class DecryptionService : Service() {
     companion object {
         private const val NOTIF_ID = 0xC1A
         private const val NOTIF_DONE_ID = 0xC1B
+        const val ACTION_CANCEL = "io.github.cia3ds.action.CANCEL_JOB"
         fun bindIntent(ctx: Context) = Intent(ctx, DecryptionService::class.java)
+
+        // Start the foreground service (which the bound startBatch
+        // call then puts in the foreground). False when the system
+        // refuses -- e.g. the Android 15 dataSync daily budget is
+        // already spent -- so the caller can show that instead of
+        // crashing; ContextCompat picks startService pre-API 26.
+        fun launch(ctx: Context): Boolean = try {
+            ContextCompat.startForegroundService(ctx, bindIntent(ctx))
+            true
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "failed to start foreground service", e)
+            false
+        }
     }
 }
 
@@ -398,9 +495,10 @@ data class BatchItem(
     val displayName: String,
     val inputSizeBytes: Long = 0L,
     val ndsFormat: NdsOutputFormat? = null,
-    // The prep-settled verdict for this item (never Unknown; prep
-    // settles unsettled entries by sniffing them before naming the
-    // output). The service sniffs its own extracted temp for every
+    // The settled verdict for this item when one has run (batch
+    // prep settles unsettled entries by sniffing them before naming
+    // the output; a single direct file may still be Unknown here).
+    // The service sniffs its own input for every
     // item that is not settled NotNds here and dispatches on that
     // result; a failed sniff fails the item instead of being
     // carried here as a null that reads as "3DS engine". Any
@@ -417,6 +515,7 @@ data class BatchItem(
 )
 
 sealed interface BatchSource {
+    data class Direct(val uri: Uri) : BatchSource
     data class ZipEntry(val zipUri: Uri, val entryName: String, val entryIndex: Int) : BatchSource
 }
 
@@ -429,6 +528,7 @@ data class BatchResult(
 
 sealed interface BatchState {
     data object Idle : BatchState
+    data object Cancelled : BatchState
     data class Running(
         val index: Int,
         val total: Int,
@@ -437,6 +537,7 @@ sealed interface BatchState {
         val currentLog: List<String>,
         val currentPercent: Int = 0,
         val currentMetadata: DecryptMetadata = DecryptMetadata(),
+        val statusMessage: String = "",
     ) : BatchState
     data class Done(
         val results: List<BatchResult>,

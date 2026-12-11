@@ -90,7 +90,8 @@
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_zip_extract_failed">zip extract failed</string>
     <string name="error_batch_no_files_prepared">no files could be prepared</string>
-    <string name="error_batch_service_unavailable">batch service unavailable</string>
+    <string name="error_service_unavailable">decrypt service unavailable</string>
+    <string name="error_fg_limit">background-service time limit reached for today; try again tomorrow</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">This file appears to already be decrypted, so there is nothing to do. You can install it directly in your emulator, or pick a different (still-encrypted) CIA/3DS/CCI.</string>
 
@@ -99,6 +100,7 @@
     <string name="notif_title">Decrypting</string>
     <string name="notif_text">%1$d / %2$d files</string>
     <string name="notif_text_with_failures">%1$d / %2$d files - %3$d failed</string>
+    <string name="notif_text_percent">%1$d%%</string>
     <string name="notif_done_title">Decryption finished</string>
     <string name="notif_done_text">%1$d ok / %2$d skipped / %3$d failed</string>
 </resources>

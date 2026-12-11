@@ -1,11 +1,14 @@
 package io.github.cia3ds.ui
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -62,13 +65,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.ViewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
-import io.github.cia3ds.jni.DecryptUpdate
 import io.github.cia3ds.jni.GamePreview
 import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
@@ -101,8 +105,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -116,7 +118,11 @@ enum class InputMode { None, SingleFile, Zip }
 // failed sniff never lands there (see storeNdsSniff), so the next
 // tap re-sniffs instead of acting on a cached failure.
 
-class DecryptUiState {
+// Held in a ViewModel so the state survives activity recreation:
+// the screen then re-attaches to a running service job (its
+// StateFlow replays the current state on rebind) instead of
+// starting from an empty screen.
+class DecryptUiState : ViewModel() {
     var inputMode by mutableStateOf(InputMode.None)
     var singleFileUri by mutableStateOf<Uri?>(null)
     var singleFileName by mutableStateOf<String?>(null)
@@ -131,6 +137,11 @@ class DecryptUiState {
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
+    // True while this state's single-file fields should mirror a
+    // job running in the foreground service (set at launch,
+    // cleared by resetRuntime): a finished job the service still
+    // holds must not resurrect onto a newly picked input.
+    var singleJob by mutableStateOf(false)
     var percent by mutableStateOf(0)
     var status by mutableStateOf("")
     var lastResult by mutableStateOf<DecryptResult?>(null)
@@ -142,13 +153,13 @@ class DecryptUiState {
     var inputGeneration by mutableStateOf(0)
     var resolvingOutputName by mutableStateOf(false)
     var preparingBatch by mutableStateOf(false)
-    var pendingTempFile by mutableStateOf<File?>(null)
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
     val logLines = mutableStateListOf<String>()
 
     fun resetRuntime() {
         isRunning = false
+        singleJob = false
         resolvingOutputName = false
         preparingBatch = false
         runningJob?.cancel()
@@ -159,8 +170,6 @@ class DecryptUiState {
         metadata = DecryptMetadata()
         logLines.clear()
         output = null
-        pendingTempFile?.let { runCatching { it.delete() } }
-        pendingTempFile = null
     }
 
     fun resetForNewInput() {
@@ -207,264 +216,75 @@ class DecryptUiState {
         NdsVerdict.Unknown -> zipEntries.singleOrNull()?.verdict is NdsVerdict.Nds
     }
 
-    fun startSingleDecrypt(
-        ctx: Context,
-        appScope: CoroutineScope,
-        inUri: Uri,
-        outUri: Uri,
-        displayName: String,
-        tempFile: File?,
-        freshLog: Boolean = true,
-    ) {
-        Log.i(TAG, "decrypt: input=$inUri output=$outUri format=$format")
-        isRunning = true
-        percent = 0
-        status = ""
-        lastResult = null
-        metadata = DecryptMetadata()
-        if (freshLog) {
-            logLines.clear()
-            LogStream.start(ctx)
+    // A single decrypt is a one-item job handed to the foreground
+    // service, like a batch: the service owns the extraction (for
+    // a single zip entry), the sniff, the space check and the
+    // engine run, so the job keeps running -- and keeps reporting
+    // progress through its notification -- while the app is in
+    // the background. The fields above only mirror the service's
+    // StateFlow back into the single-file display (see the mirror
+    // effect in DecryptScreen); there is no second engine path.
+    fun startSingleAfterOutputPicked(ctx: Context, service: DecryptionService?, outUri: Uri) {
+        // As in startBatch: the bound service is checked before
+        // anything is handed to it. The start button is disabled
+        // until bound (canStart); this also covers the low-space
+        // Continue path, which can land here after a disconnect.
+        val boundService = service ?: run {
+            Log.e(TAG, "ERR: decrypt service unavailable")
+            val msg = ctx.getString(R.string.error_service_unavailable)
+            lastResult = DecryptResult.Failure(msg)
+            status = ctx.getString(R.string.error_generic, msg)
+            return
         }
-        val firstLine = "tap Decrypt: input=$displayName format=${format.extension}"
-        logLines += firstLine
-        LogStream.append(firstLine)
-        pendingTempFile = tempFile
-        val decryptGeneration = inputGeneration
-        runningJob = appScope.launch {
-            val engine = runCatching { Cia3ds.get(ctx) }
-                .onFailure { t ->
-                    Log.e(TAG, "Cia3ds.get failed", t)
-                    val err = "ERR: failed to load native engine: ${t.message}"
-                    logLines += err
-                    LogStream.append(err)
-                    LogStream.stop()
-                    isRunning = false
-                    lastResult = DecryptResult.Failure(t.message ?: "load failed")
-                    status = ctx.getString(R.string.error_generic, lastResult.toString())
-                    runningJob = null
-                    pendingTempFile?.let { runCatching { it.delete() } }
-                    pendingTempFile = null
-                }
-                .getOrNull() ?: return@launch
-            // Dispatch on the verdict already sniffed for this input
-            // (preview, naming fallback, or the zip extraction sniff
-            // below); sniff here only if none has settled yet. A
-            // failed sniff surfaces as an error instead of silently
-            // routing the file to the 3DS engine.
-            val sniffResult = when (val v = ndsVerdict) {
-                is NdsVerdict.Nds -> v.info?.let { NdsSniffResult.Nds(it) }
-                    ?: engine.ndsInfo(inUri)
-                NdsVerdict.NotNds -> NdsSniffResult.NotNds
-                NdsVerdict.Unknown -> engine.ndsInfo(inUri)
-            }
-            storeNdsSniff(decryptGeneration, sniffResult)
-            if (sniffResult is NdsSniffResult.Failed) {
-                val err = "ERR: NDS sniff failed: ${sniffResult.reason}"
-                Log.e(TAG, err)
-                logLines += err
-                LogStream.append(err)
-                LogStream.stop()
-                isRunning = false
-                runningJob = null
-                val failure = DecryptResult.Failure("NDS sniff failed: ${sniffResult.reason}")
-                lastResult = failure
-                status = ctx.getString(R.string.error_generic, failure.message)
-                pendingTempFile?.let { runCatching { it.delete() } }
-                pendingTempFile = null
-                return@launch
-            }
-            val resolvedNdsInfo = (sniffResult as? NdsSniffResult.Nds)?.info
-            val capturedNdsFormat = ndsFormat
-            if (resolvedNdsInfo != null) {
-                val infoLine = "nds: family=${resolvedNdsInfo.family.token} secure=${resolvedNdsInfo.secure.token} " +
-                    "modcrypt=${resolvedNdsInfo.modcrypt.token} format=${capturedNdsFormat.token()}"
-                logLines += infoLine
-                LogStream.append(infoLine)
-            }
-            val inputBytes = inputSizeForUri(ctx, inUri)
-            // The extracted zip temp (pendingTempFile), when present, already
-            // occupies cache space, so StatFs available already excludes it:
-            // the base peak (staged copies + output, no zip temp) remains.
-            // Zip entries are charged that peak plus the temp upfront at
-            // pick time, before extraction.
-            when (val space = checkFreeSpace(ctx, spaceNeededBytes(inputBytes, spaceHeadroomMultiplier(
-                isNds = resolvedNdsInfo != null,
-                isTwlCia = resolvedNdsInfo?.isTwlCia == true,
-                threeDsRomName = displayName.isThreeDsRomName(),
-                useNcsdRebuild = format.useNcsdRebuild,
-            )), outUri)) {
-                is SpaceCheckResult.Low -> {
-                    val err = lowSpaceLogLine(inputBytes, space.needed, space.available)
-                    Log.e(TAG, err)
-                    logLines += "ERR: $err"
-                    LogStream.append("ERR: $err")
-                    LogStream.stop()
-                    isRunning = false
-                    runningJob = null
-                    lastResult = DecryptResult.Failure(
-                        ctx.getString(
-                            R.string.space_low_error,
-                            formatBytes(inputBytes),
-                            formatBytes(space.needed),
-                            formatBytes(space.available),
-                        )
-                    )
-                    status = (lastResult as DecryptResult.Failure).message
-                    pendingTempFile?.let { runCatching { it.delete() } }
-                    pendingTempFile = null
-                    return@launch
-                }
-                is SpaceCheckResult.Ok -> {
-                    val msg = lowSpaceLogLine(inputBytes, space.needed, space.available).replace("failed", "ok")
-                    Log.i(TAG, msg)
-                    LogStream.append(msg)
-                }
-                SpaceCheckResult.Unknown -> {
-                    val msg = "space preflight unknown: inputBytes=$inputBytes"
-                    Log.w(TAG, msg)
-                    LogStream.append(msg)
-                }
-            }
-            try {
-                val updates: Flow<DecryptUpdate> = if (resolvedNdsInfo != null) {
-                    engine.processNdsAsFlow(
-                        input = inUri,
-                        output = outUri,
-                        ops = capturedNdsFormat.opsFor(resolvedNdsInfo),
-                        originalName = displayName,
-                    )
-                } else {
-                    engine.decryptAsFlow(
-                        input = inUri,
-                        output = outUri,
-                        format = format,
-                        originalName = displayName,
-                    )
-                }
-                updates.collectLatest { upd ->
-                    when (upd) {
-                        is DecryptUpdate.Progress -> {
-                            percent = upd.percent
-                            status = upd.message
-                        }
-                        is DecryptUpdate.Log -> {
-                            logLines += upd.line
-                            if (logLines.size > MAX_LOG_LINES) logLines.removeAt(0)
-                        }
-                        is DecryptUpdate.Metadata -> { metadata = upd.metadata }
-                        is DecryptUpdate.Finished -> {
-                            isRunning = false
-                            lastResult = upd.result
-                            runningJob = null
-                            status = when (val r = upd.result) {
-                                is DecryptResult.Success -> ctx.getString(
-                                    if (resolvedNdsInfo != null && capturedNdsFormat.trimmed &&
-                                        !metadata.trimFallback
-                                    ) {
-                                        R.string.single_done_trimmed
-                                    } else {
-                                        R.string.single_done
-                                    }
-                                )
-                                is DecryptResult.AlreadyDecrypted -> ctx.getString(R.string.error_already_decrypted)
-                                is DecryptResult.Failure -> ctx.getString(R.string.error_generic, r.message)
-                            }
-                            pendingTempFile?.let { runCatching { it.delete() } }
-                            pendingTempFile = null
-                            LogStream.stop()
-                        }
-                    }
-                }
-            } catch (_: CancellationException) {
-                logLines += "Cancelled by user."
-                LogStream.append("Cancelled by user.")
-                LogStream.stop()
-                isRunning = false
-                runningJob = null
-                lastResult = DecryptResult.Failure(ctx.getString(R.string.single_cancelled))
-                status = ctx.getString(R.string.single_cancelled)
-                pendingTempFile?.let { runCatching { it.delete() } }
-                pendingTempFile = null
-            } catch (t: Throwable) {
-                Log.e(TAG, "decrypt flow threw", t)
-                val err = "ERR: ${t.javaClass.simpleName}: ${t.message}"
-                logLines += err
-                LogStream.append(err)
-                LogStream.stop()
-                isRunning = false
-                runningJob = null
-                lastResult = DecryptResult.Failure(t.message ?: t.javaClass.simpleName)
-                status = ctx.getString(R.string.error_generic, lastResult.toString())
-                pendingTempFile?.let { runCatching { it.delete() } }
-                pendingTempFile = null
-            }
-        }
-    }
-
-    fun startSingleAfterOutputPicked(ctx: Context, appScope: CoroutineScope, outUri: Uri) {
-        when (inputMode) {
+        val item = when (inputMode) {
             InputMode.SingleFile -> {
                 val inUri = singleFileUri ?: return
-                startSingleDecrypt(ctx, appScope, inUri, outUri, singleFileName ?: "input", null)
+                val name = singleFileName ?: "input"
+                BatchItem(
+                    source = BatchSource.Direct(inUri),
+                    output = outUri,
+                    displayName = name,
+                    inputSizeBytes = inputSizeForUri(ctx, inUri),
+                    verdict = ndsVerdict,
+                    isCia = name.isCiaName(),
+                    isThreeDsRom = name.isThreeDsRomName(),
+                )
             }
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return
-                val firstEntry = zipEntries.firstOrNull() ?: return
-                isRunning = true
-                status = ctx.getString(R.string.status_extracting_zip)
-                percent = 0
-                logLines.clear()
-                LogStream.start(ctx)
-                val extractMsg = "extracting ${firstEntry.name}…"
-                logLines += extractMsg
-                LogStream.append(extractMsg)
-                val extractGeneration = inputGeneration
-                runningJob = appScope.launch {
-                    val extracted = withContext(Dispatchers.IO) {
-                        extractZipEntryToTemp(ctx, zipUri, firstEntry.index, firstEntry.name)
-                    }
-                    if (inputGeneration != extractGeneration) {
-                        extracted?.let { runCatching { it.delete() } }
-                        return@launch
-                    }
-                    if (extracted == null) {
-                        val err = "ERR: could not extract entry from zip"
-                        logLines += err
-                        LogStream.append(err)
-                        LogStream.stop()
-                        isRunning = false
-                        runningJob = null
-                        val extractFailure = ctx.getString(R.string.error_zip_extract_failed)
-                        lastResult = DecryptResult.Failure(extractFailure)
-                        status = ctx.getString(R.string.error_generic, extractFailure)
-                        return@launch
-                    }
-                    val displayName = firstEntry.name.substringAfterLast('/').ifBlank { "entry.bin" }
-                    val extractedSniff = runCatchingCancellable {
-                        Cia3ds.get(ctx).ndsInfo(Uri.fromFile(extracted))
-                    }.getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
-                    // The one authoritative sniff of the extracted
-                    // entry (positive or negative), carried into
-                    // startSingleDecrypt so dispatch and space-check
-                    // run on it instead of sniffing the temp again.
-                    // A failure caches nothing: dispatch re-sniffs
-                    // the temp and surfaces the error if it fails
-                    // again.
-                    storeNdsSniff(extractGeneration, extractedSniff)
-                    startSingleDecrypt(
-                        ctx,
-                        appScope,
-                        Uri.fromFile(extracted),
-                        outUri,
-                        "${pickedZipName ?: "zip"} / $displayName",
-                        extracted,
-                        freshLog = false,
-                    )
-                }
+                val entry = zipEntries.firstOrNull() ?: return
+                val entryBase = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
+                BatchItem(
+                    source = BatchSource.ZipEntry(zipUri, entry.name, entry.index),
+                    output = outUri,
+                    displayName = "${pickedZipName ?: "zip"} / $entryBase",
+                    inputSizeBytes = entry.size,
+                    // The hint the service sniffs from: this input's
+                    // settled verdict when one has run (the
+                    // single-entry zip preview effect), otherwise
+                    // the entry's pick-time verdict.
+                    verdict = if (ndsVerdict == NdsVerdict.Unknown) entry.verdict else ndsVerdict,
+                    isCia = entry.name.isCiaName(),
+                    isThreeDsRom = entry.name.isThreeDsRomName(),
+                )
             }
-            else -> {}
+            InputMode.None -> return
         }
+        if (!DecryptionService.launch(ctx)) {
+            val msg = ctx.getString(R.string.error_fg_limit)
+            lastResult = DecryptResult.Failure(msg)
+            status = ctx.getString(R.string.error_generic, msg)
+            return
+        }
+        output = outUri
+        singleJob = true
+        isRunning = true
+        percent = 0
+        status = if (inputMode == InputMode.Zip) ctx.getString(R.string.status_extracting_zip) else ""
+        lastResult = null
+        metadata = DecryptMetadata()
+        logLines.clear()
+        boundService.startBatch(listOf(item), format, ndsFormat)
     }
 
     fun startBatch(
@@ -486,11 +306,11 @@ class DecryptUiState {
         // bound (canStart); this also covers the low-space Continue
         // path, which can land here after a disconnect.
         val boundService = service ?: run {
-            val err = "ERR: batch service unavailable"
+            val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
             status = ctx.getString(
                 R.string.error_generic,
-                ctx.getString(R.string.error_batch_service_unavailable),
+                ctx.getString(R.string.error_service_unavailable),
             )
             return
         }
@@ -527,8 +347,13 @@ class DecryptUiState {
                     )
                     return@launch
                 }
-                val intent = Intent(ctx, DecryptionService::class.java)
-                ctx.startForegroundService(intent)
+                if (!DecryptionService.launch(ctx)) {
+                    status = ctx.getString(
+                        R.string.error_generic,
+                        ctx.getString(R.string.error_fg_limit),
+                    )
+                    return@launch
+                }
                 boundService.startBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
@@ -586,7 +411,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var resolvingOutputName by state::resolvingOutputName
     var preparingBatch by state::preparingBatch
     val logLines = state.logLines
-    var pendingTempFile by state::pendingTempFile
 
     val batchState = service?.state?.collectAsState()
 
@@ -627,6 +451,59 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     }
 
     fun resetForNewInput() = state.resetForNewInput()
+
+    // Mirror a single-file service job into the single fields
+    // above. Keyed on the service state (a StateFlow, so a fresh
+    // bind or a recreated activity replays its current value and
+    // re-attaches here); gated on state.singleJob so a finished
+    // job the service still holds cannot resurrect onto a new
+    // input after resetForNewInput clears it.
+    LaunchedEffect(batchState?.value) {
+        val bs = batchState?.value ?: return@LaunchedEffect
+        if (isBatch || !state.singleJob) return@LaunchedEffect
+        when (bs) {
+            is BatchState.Running -> {
+                if (bs.total != 1) return@LaunchedEffect
+                isRunning = true
+                percent = bs.currentPercent
+                if (bs.statusMessage.isNotEmpty()) status = bs.statusMessage
+                metadata = bs.currentMetadata
+                logLines.clear()
+                logLines.addAll(bs.currentLog)
+            }
+            is BatchState.Done -> {
+                val r = bs.results.singleOrNull() ?: return@LaunchedEffect
+                isRunning = false
+                lastResult = r.result
+                metadata = r.metadata
+                logLines.clear()
+                logLines.addAll(r.log)
+                status = when (val result = r.result) {
+                    is DecryptResult.Success -> ctx.getString(
+                        if (ndsFormat.trimmed && !r.metadata.trimFallback &&
+                            r.metadata.ndsFamily != null
+                        ) {
+                            R.string.single_done_trimmed
+                        } else {
+                            R.string.single_done
+                        }
+                    )
+                    is DecryptResult.AlreadyDecrypted ->
+                        ctx.getString(R.string.error_already_decrypted)
+                    is DecryptResult.Failure ->
+                        ctx.getString(R.string.error_generic, result.message)
+                }
+            }
+            BatchState.Cancelled -> {
+                isRunning = false
+                lastResult = DecryptResult.Failure(ctx.getString(R.string.single_cancelled))
+                status = ctx.getString(R.string.single_cancelled)
+                val cancelledLine = "Cancelled by user."
+                if (logLines.lastOrNull() != cancelledLine) logLines += cancelledLine
+            }
+            BatchState.Idle -> {}
+        }
+    }
 
     var singleFileError by state::singleFileError
 
@@ -685,8 +562,28 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
-    fun startSingleAfterOutputPicked(outUri: Uri) =
-        state.startSingleAfterOutputPicked(ctx, appScope, outUri)
+    // The job notification is the only progress display while the
+    // app is in the background, so ask for notification permission
+    // (Android 13+) at the moment a job is about to start. The
+    // result only affects whether the notification is shown; the
+    // job itself runs either way.
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                ctx, Manifest.permission.POST_NOTIFICATIONS,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    fun startSingleAfterOutputPicked(outUri: Uri) {
+        requestNotificationsIfNeeded()
+        state.startSingleAfterOutputPicked(ctx, service, outUri)
+    }
 
     val pickOutputFile = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -705,9 +602,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 zipEntries.firstOrNull()?.size ?: 0L,
             )
             val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
-            // The one display verdict (see isNds). The
-            // post-extraction check in startSingleDecrypt re-checks
-            // on the authoritative settled verdict.
+            // The one display verdict (see isNds). The service
+            // re-checks space on its authoritative sniff.
             val spaceIsNds = state.isNds()
             val spaceIsTwlCia = (state.ndsVerdict as? NdsVerdict.Nds)?.info?.isTwlCia
                 ?: (spaceIsNds && spaceName.isCiaName())
@@ -727,8 +623,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
-    fun startBatchAfterTreePicked(uri: Uri) =
+    fun startBatchAfterTreePicked(uri: Uri) {
+        requestNotificationsIfNeeded()
         state.startBatch(ctx, appScope, service, outputTemplateState.value, uri)
+    }
 
     val pickOutputTree = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -974,11 +872,12 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
-                // A batch needs the bound service; a single decrypt does not.
+                // Every job needs the bound service; single jobs
+                // run through it too.
                 val canStart = !isRunning &&
                     !resolvingOutputName &&
                     !preparingBatch &&
-                    (!isBatch || service != null) &&
+                    service != null &&
                     (batchState?.value !is BatchState.Running) &&
                     !zipScanning &&
                     when (inputMode) {
@@ -1049,11 +948,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 if (isRunning && !isBatch) {
                     OutlinedButton(
                         modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            runCatching { Cia3ds.get(ctx).cancel() }
-                            runningJob?.cancel()
-                            service?.cancel()
-                        },
+                        onClick = { service?.cancel() },
                     ) { Text(stringResource(R.string.single_cancel)) }
                 }
 
@@ -1088,11 +983,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
                 BatchStateBlock(
                     state = batchState?.value,
-                    onCancel = {
-                        runCatching { Cia3ds.get(ctx).cancel() }
-                        runningJob?.cancel()
-                        service?.cancel()
-                    },
+                    onCancel = { service?.cancel() },
                 )
                 LogPanel(
                     lines = (batchState?.value as? BatchState.Running)?.currentLog ?: emptyList(),
@@ -1449,6 +1340,9 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
     val ctx = LocalContext.current
     when (state) {
         null, BatchState.Idle -> {}
+        BatchState.Cancelled -> {
+            Text(stringResource(R.string.single_cancelled))
+        }
         is BatchState.Running -> {
             Text(
                 stringResource(R.string.batch_overall_progress) + ": " +
@@ -1797,5 +1691,4 @@ private fun inputSizeForUri(ctx: Context, uri: Uri): Long = when (uri.scheme) {
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
-private const val MAX_LOG_LINES = 50000
 private const val TAG = "cia3ds-ui"

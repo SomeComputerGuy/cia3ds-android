@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
 
@@ -91,7 +92,7 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
         Cia3dsTheme(pref = themePref.value) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
             val appScope = rememberCoroutineScope()
-            val decryptState = remember { DecryptUiState() }
+            val decryptState = viewModel<DecryptUiState>()
             BackHandler(enabled = screen != Screen.Decrypt) {
                 screen = Screen.Decrypt
             }
