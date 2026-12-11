@@ -11,7 +11,7 @@
  * contains no JNI. Operation bits and return
  * codes (0 ok, 13 cancelled, 20 not an NDS/DSi ROM,
  * 21 op not applicable, 22 IO error, 23 secure-area verification
- * failed). */
+ * failed or truncated ROM). */
 
 /* Secure-area state, from the first two words at 0x4000. */
 enum NdsSecureState {
@@ -42,11 +42,13 @@ struct NdsInfo {
                                // when one follows it
     bool trim_available = false;
     /* True when the sniff stopped before judging the secure/modcrypt
-     * areas (the file is shorter than the 0x4000 header, or the secure
-     * words at 0x4000 could not be read): their fields above still
-     * hold the provisional NONE defaults and are no finding (the info
-     * text reports truncated=1 so callers map them to unknown
-     * instead). */
+     * areas because the file is shorter than they need (the 0x4000
+     * header, or the secure words at 0x4000 when the ARM9 offset is
+     * at or past 0x4000): their fields above still hold the
+     * provisional NONE defaults and are no finding (the info text
+     * reports truncated=1 so callers map them to unknown instead).
+     * A failed read of a big-enough file leaves this false: that is
+     * an IO error, not a truncation. */
     bool truncated = false;
     bool header_crc_ok = true;   // stored header CRC (0x15E) matches the
                                  // computed one; process warns and
@@ -59,9 +61,13 @@ struct NdsInfo {
  * left alone). Returns 0 and fills out when the fd is an NDS/DSi ROM,
  * 20 when it is not (logo CRC / unitcode sanity fails), 22 on IO error
  * or a truncated ROM with a valid header (out then holds the fields
- * readable from the first 0x160 bytes). */
-int nds_sniff_fd(int fd, NdsInfo &out);
-int nds_sniff_path(const char *path, NdsInfo &out);
+ * readable from the first 0x160 bytes). want_modcrypt gates the
+ * modcrypt detect pass: pass true when the caller will read
+ * out.modcrypt (the info previews); a process entry handing its
+ * info on to nds_process_staged passes the modcrypt ops bit, so a
+ * job that will not toggle the areas pays no AES+SHA1 pass and
+ * out.modcrypt stays at its NONE default (not a finding). */
+int nds_sniff_fd(int fd, NdsInfo &out, bool want_modcrypt);
 
 /* The header-only half of the sniff's ROM test, for callers holding
  * just a file prefix (the UI's save-as naming check): true when the
@@ -86,15 +92,22 @@ const char *nds_modcrypt_state_name(enum NdsModcryptState state);
  * ARGB8888 pixels, row-major, and the return is true; false when
  * there is no banner icon wholly inside the file. */
 bool nds_banner_icon_fd(int fd, uint32_t *out_argb);
-bool nds_banner_icon_path(const char *path, uint32_t *out_argb);
 
 /* Applies ops to the file at path in place (secure-area decrypt
  * via the vendored ndstool code, modcrypt via patch/nds_modcrypt.c,
  * trim by truncation). log/progress/cancelled may be null (progress is
  * reported 0..100 over this call). Calls on different files
  * may run concurrently: each works on its own staged file, and the
- * secure-area decrypt keeps its state in per-call locals. */
-int nds_process_staged(const char *path, int ops,
+ * secure-area decrypt keeps its state in per-call locals.
+ * info, when non-NULL, is the caller's validated sniff of this same
+ * file (from nds_sniff_fd on the input fd or its staged copy): the
+ * core trusts its secure/modcrypt/trim fields and reads only the
+ * 0x4000-byte header snapshot from the staged file, so a modcrypt
+ * job detects the state once, in that sniff. With info NULL the
+ * core sniffs the staged file itself. A truncated info (its sniff
+ * stopped at the header) is the caller's to reject first; here its
+ * header read simply fails as a short file. */
+int nds_process_staged(const char *path, int ops, const NdsInfo *info,
                        const std::function<void(const std::string &)> &log,
                        const std::function<void(int)> &progress,
                        const std::function<bool()> &cancelled);
