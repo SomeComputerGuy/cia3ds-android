@@ -24,11 +24,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -53,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,10 +68,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -1696,7 +1706,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (threeDsEntries.isNotEmpty()) {
                     ThreeDsFormatRow(
-                        label = stringResource(R.string.format_label_3ds),
+                        stackedLabel = stringResource(R.string.format_label_3ds),
+                        inlineLabel = stringResource(R.string.format_label_3ds_inline),
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
@@ -1731,7 +1742,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (ndsEntries.isNotEmpty()) {
                     NdsFormatRow(
-                        label = stringResource(R.string.format_label_nds),
+                        stackedLabel = stringResource(R.string.format_label_nds),
+                        inlineLabel = stringResource(R.string.format_label_nds_inline),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
@@ -1836,7 +1848,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 // them here, after its tile.
                 if (showThreeDsRow && inputMode != InputMode.MultiPick) {
                     ThreeDsFormatRow(
-                        label = stringResource(R.string.format_label_3ds),
+                        stackedLabel = stringResource(R.string.format_label_3ds),
+                        inlineLabel = stringResource(R.string.format_label_3ds_inline),
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
@@ -1844,7 +1857,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (showNdsRow && inputMode != InputMode.MultiPick) {
                     NdsFormatRow(
-                        label = stringResource(R.string.format_label_nds),
+                        stackedLabel = stringResource(R.string.format_label_nds),
+                        inlineLabel = stringResource(R.string.format_label_nds_inline),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
@@ -2689,26 +2703,87 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
 
 private const val TAG = "cia3ds-ui"
 
-// An output-format heading with a help button at its right edge: the
-// per-format explanations live in a dialog instead of under the chips.
+// One output-format section: its heading and selector, with the
+// per-format explanations in a help dialog instead of under the
+// chips. When the shortened heading ("3DS Output:"), the selector
+// and the help button all fit the available width on one row they
+// share it -- heading left, selector after it, help at the row's
+// end; otherwise the heading keeps its full wording over the
+// centred selector, as before. The fit is decided from measured
+// widths (the text measurer for the heading, the laid-out sizes
+// of the selector and the help button), never a fixed width
+// guess, so a larger font scale breaks to the stacked layout
+// sooner. Neither measured width depends on the layout chosen --
+// the selector is the same row either way -- so the decision
+// settles instead of flipping back and forth.
 @Composable
-private fun FormatHeader(label: String, help: List<String>) {
+private fun FormatSection(
+    inlineLabel: String,
+    stackedLabel: String,
+    help: List<String>,
+    content: @Composable () -> Unit,
+) {
     var showHelp by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.weight(1f),
-        )
-        IconButton(onClick = { showHelp = true }) {
+    // Laid-out widths, captured on the first (stacked) layout and
+    // kept current by onSizeChanged; the help button falls back
+    // to its 48dp touch target until it has been laid out.
+    var selectorWidthPx by remember { mutableIntStateOf(0) }
+    var helpWidthPx by remember { mutableIntStateOf(0) }
+    val helpButton: @Composable () -> Unit = {
+        IconButton(
+            onClick = { showHelp = true },
+            modifier = Modifier.onSizeChanged { helpWidthPx = it.width },
+        ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
                 contentDescription = stringResource(R.string.format_help),
                 modifier = Modifier.size(20.dp),
             )
+        }
+    }
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val density = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val labelWidthPx = textMeasurer.measure(
+            AnnotatedString(inlineLabel),
+            MaterialTheme.typography.labelLarge,
+        ).size.width
+        val helpPx = helpWidthPx.takeIf { it > 0 } ?: with(density) { 48.dp.roundToPx() }
+        val fitsInline = selectorWidthPx > 0 &&
+            labelWidthPx + with(density) { 12.dp.roundToPx() } + selectorWidthPx +
+                with(density) { 8.dp.roundToPx() } + helpPx <=
+                    with(density) { maxWidth.roundToPx() }
+        if (fitsInline) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(inlineLabel, style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
+                Spacer(Modifier.weight(1f))
+                helpButton()
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stackedLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    helpButton()
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
+                }
+            }
         }
     }
     if (showHelp) {
@@ -2717,7 +2792,7 @@ private fun FormatHeader(label: String, help: List<String>) {
             confirmButton = {
                 TextButton(onClick = { showHelp = false }) { Text(stringResource(android.R.string.ok)) }
             },
-            title = { Text(label) },
+            title = { Text(stackedLabel) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
@@ -2727,73 +2802,98 @@ private fun FormatHeader(label: String, help: List<String>) {
     }
 }
 
-// The one 3DS output selector: its heading (with help) over the
-// centred format chips. Shared by the single-file and multi-pick
-// layouts so the row reads and behaves identically in both.
+// The one 3DS output selector. Shared by the single-file and
+// multi-pick layouts so the row reads and behaves identically in
+// both (see FormatSection for the inline/stacked choice).
 @Composable
 private fun ThreeDsFormatRow(
-    label: String,
+    stackedLabel: String,
+    inlineLabel: String,
     format: OutputFormat,
     onFormatChange: (OutputFormat) -> Unit,
     enabled: Boolean,
 ) {
-    FormatHeader(
-        label = label,
+    FormatSection(
+        inlineLabel = inlineLabel,
+        stackedLabel = stackedLabel,
         help = listOf(
             stringResource(R.string.format_desc_cia),
             stringResource(R.string.format_desc_cci),
             stringResource(R.string.format_desc_3ds),
         ),
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
-        OutputFormat.entries.forEach { f ->
-            FilterChip(
-                selected = format == f,
-                onClick = { onFormatChange(f) },
-                enabled = enabled,
-                label = { Text(".${f.extension}") },
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutputFormat.entries.forEach { f ->
+                FilterChip(
+                    selected = format == f,
+                    onClick = { onFormatChange(f) },
+                    enabled = enabled,
+                    label = { Text(".${f.extension}") },
+                )
+            }
         }
     }
 }
 
-// The one NDS output selector, the NDS twin of ThreeDsFormatRow.
+// The one NDS output selector, the NDS twin of ThreeDsFormatRow:
+// the .nds/.dsi chips pick the extension, the Trim checkbox picks
+// whether the output is cut down to the used size.
 @Composable
 private fun NdsFormatRow(
-    label: String,
+    stackedLabel: String,
+    inlineLabel: String,
     ndsFormat: NdsOutputFormat,
     onFormatChange: (NdsOutputFormat) -> Unit,
     enabled: Boolean,
 ) {
-    FormatHeader(
-        label = label,
+    FormatSection(
+        inlineLabel = inlineLabel,
+        stackedLabel = stackedLabel,
         help = listOf(
             stringResource(R.string.format_desc_nds_decrypted, "nds"),
             stringResource(R.string.format_desc_nds_decrypted, "dsi"),
-            stringResource(R.string.format_desc_nds_trimmed_help),
+            stringResource(R.string.format_desc_nds_trim_help),
         ),
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
-        NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
-            FilterChip(
-                selected = ndsFormat.extension == f.extension,
-                onClick = { onFormatChange(ndsFormat.withExtension(f.extension)) },
-                enabled = enabled,
-                label = { Text(".${f.extension}") },
-            )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
+                FilterChip(
+                    selected = ndsFormat.extension == f.extension,
+                    onClick = { onFormatChange(ndsFormat.withExtension(f.extension)) },
+                    enabled = enabled,
+                    label = { Text(".${f.extension}") },
+                )
+            }
+            // One toggleable row: the checkbox and its label are a
+            // single 48dp-tall target, locked while a job runs
+            // like the chips beside it.
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {}
+                    .toggleable(
+                        value = ndsFormat.trimmed,
+                        enabled = enabled,
+                        role = Role.Checkbox,
+                        onValueChange = { onFormatChange(ndsFormat.withTrimmed(it)) },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Checkbox(
+                    checked = ndsFormat.trimmed,
+                    onCheckedChange = null,
+                    enabled = enabled,
+                )
+                Text(
+                    stringResource(R.string.nds_trim),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
         }
-        FilterChip(
-            selected = ndsFormat.trimmed,
-            onClick = { onFormatChange(ndsFormat.withTrimmed(!ndsFormat.trimmed)) },
-            enabled = enabled,
-            label = { Text(stringResource(R.string.nds_trimmed)) },
-        )
     }
 }
 
