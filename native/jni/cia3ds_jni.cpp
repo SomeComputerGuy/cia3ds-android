@@ -579,19 +579,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         sink.emit("Free up space (or clear the app's cache from Android settings) and try again.");
     };
 
-    if (!make_dir_p(tmp_dir)) {
-        sink.emitf("ERR: cannot create tmp dir %s", tmp_dir.c_str());
-        emit_workdir_help();
-        return 1;
-    }
     std::string work = tmp_dir + "/work";
-    rmtree(work);
-    if (!make_dir_p(work)) {
+    WorkGuard work_guard{work};
+    if (!prepare_work_dir(tmp_dir, work)) {
         sink.emitf("ERR: cannot create work dir %s", work.c_str());
         emit_workdir_help();
         return 1;
     }
-    WorkGuard work_guard{work};
 
     std::string input_path  = work + "/input.bin";
     std::string output_path = work + "/output.bin";
@@ -1133,11 +1127,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) return nullptr;
     CiaKind kind = classify_kind(sniffed.title_id);
 
-    if (!make_dir_p(tmp_dir)) return nullptr;
     std::string work = tmp_dir + "/pwork";
-    rmtree(work);
-    if (!make_dir_p(work)) return nullptr;
     WorkGuard work_guard{work};
+    if (!prepare_work_dir(tmp_dir, work)) return nullptr;
 
     std::string log_path = work + "/tool.log";
     std::string exefs_path = work + "/exefs.bin";

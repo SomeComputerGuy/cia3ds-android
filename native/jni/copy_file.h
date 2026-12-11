@@ -13,6 +13,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "log.h"
+
 #ifndef O_LARGEFILE
 #define O_LARGEFILE 0
 #endif
@@ -23,11 +25,12 @@
 #define SYNC_FILE_RANGE_WRITE 2
 #endif
 
-/* The one streaming-copy implementation for the whole native layer:
- * the 3DS and NDS pipelines stage and write their files through here,
- * and the .cci rebuild in cia3ds_jni.cpp streams its segments through
- * the range variant. Everything is header-only and JNI-free so that
- * patch/nds_core.cpp's neighbours in jni/ can share it.
+/* The one streaming-copy implementation for the JNI layer: both
+ * entry points (cia3ds_jni.cpp and nds_jni.cpp) stage and write
+ * their files through here, and the .cci rebuild in cia3ds_jni.cpp
+ * streams its segments through the range variant. Everything is
+ * header-only and JNI-free (the Log sink interface is log.h), so the
+ * host test build can include it too.
  *
  * Offset contract (the same for every caller):
  *  - Whole-file copies read their source sequentially from its
@@ -329,10 +332,10 @@ inline bool copy_flush_fd(int fd, CopyOutcome &out) {
  * in that phase. `dest_is_output` says whether the destination was
  * the caller's picked output (true) or a scratch staging file in
  * the app cache (false); read failures always blame the source,
- * never the destination. `sink` needs emit(const std::string &) and
- * emitf(const char *, ...) (both JNI LogSinks qualify). */
-template <typename Sink>
-void emit_copy_error(const Sink &sink, const char *what, const CopyOutcome &out,
+ * never the destination. `sink` is the log.h Log interface. When
+ * the total is unknown (0, a non-regular source) the line says how
+ * many bytes were copied without an "of <total>" clause. */
+inline void emit_copy_error(const Log &sink, const char *what, const CopyOutcome &out,
                      bool dest_is_output) {
     const char *phase = "copy";
     switch (out.phase) {
@@ -342,9 +345,15 @@ void emit_copy_error(const Sink &sink, const char *what, const CopyOutcome &out,
         case CopyPhase::Flush: phase = "flush"; break;
         case CopyPhase::None: break;
     }
-    sink.emitf("ERR: %s failed during %s after %lld of %lld bytes: %s (errno %d).",
-               what, phase, (long long)out.copied, (long long)out.total,
-               strerror(out.error), out.error);
+    if (out.total > 0) {
+        sink.emitf("ERR: %s failed during %s after %lld of %lld bytes: %s (errno %d).",
+                   what, phase, (long long)out.copied, (long long)out.total,
+                   strerror(out.error), out.error);
+    } else {
+        sink.emitf("ERR: %s failed during %s after %lld bytes: %s (errno %d).",
+                   what, phase, (long long)out.copied,
+                   strerror(out.error), out.error);
+    }
     if (out.phase == CopyPhase::Read) {
         sink.emit("The source could not be read in full (it changed, was "
                   "truncated, or became unreachable). Re-pick the input "

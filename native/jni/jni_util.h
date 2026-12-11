@@ -12,6 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "log.h"
+
 /* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
  * and log callbacks, jstring conversion, and the staging-dir helpers.
  * Kept here so a fix to any of it lands once, in both entry points. */
@@ -58,12 +60,12 @@ inline ProgressReporter progress_reporter(JNIEnv *env, jobject callback) {
     return progress;
 }
 
-struct LogSink {
+struct LogSink : Log {
     JNIEnv *env;
     jobject callback;
     jmethodID onLine;
 
-    void emit(const std::string &line) const {
+    void emit(const std::string &line) const override {
         __android_log_print(ANDROID_LOG_INFO, "cia3ds-jni", "%s", line.c_str());
         if (!callback || !onLine) return;
         jstring jline = env->NewStringUTF(line.c_str());
@@ -76,16 +78,9 @@ struct LogSink {
         env->DeleteLocalRef(jline);
     }
 
-    void emitf(const char *fmt, ...) const __attribute__((format(printf, 2, 3))) {
-        char buf[1024];
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
-        emit(buf);
-    }
-
-    void emitBlock(const std::string &text) const {
+    /* Same line split as Log::emitBlock, bounded by local frames so a
+     * long captured block cannot exhaust the local reference table. */
+    void emitBlock(const std::string &text) const override {
         if (env) env->PushLocalFrame(16);
         size_t start = 0;
         size_t emitted = 0;
@@ -112,7 +107,10 @@ struct LogSink {
 };
 
 inline LogSink log_sink(JNIEnv *env, jobject callback) {
-    LogSink sink{env, callback, nullptr};
+    LogSink sink;
+    sink.env = env;
+    sink.callback = callback;
+    sink.onLine = nullptr;
     if (callback) {
         jclass cls = env->GetObjectClass(callback);
         if (!cls) {
@@ -258,6 +256,18 @@ struct WorkGuard {
     ~WorkGuard() { if (!p.empty()) rmtree(p); }
 };
 
+/* Prepares a staging work dir under tmp_dir for one job: clears any
+ * stale work dir, then creates tmp_dir and work. A failed rmtree is
+ * an error, not a silent reuse of the stale dir, and the result is
+ * verified to be a directory. Declare the WorkGuard before calling
+ * so a partial cleanup is still removed on failure. */
+inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work) {
+    if (!rmtree(work)) return false;
+    if (!make_dir_p(tmp_dir) || !make_dir_p(work)) return false;
+    struct stat st;
+    return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 /* Closes an fd the caller opened itself on scope exit. */
 struct FdGuard {
     int fd = -1;
@@ -269,4 +279,26 @@ struct LocalFrameGuard {
     JNIEnv *e;
     LocalFrameGuard(JNIEnv *e, jint cap) : e(e) { e->PushLocalFrame(cap); }
     ~LocalFrameGuard() { e->PopLocalFrame(nullptr); }
+};
+
+/* Borrowed elements of a jbyteArray prefix, released with JNI_ABORT on
+ * scope exit. ok() is false for a null or empty array and when the
+ * elements cannot be borrowed; len is the array length when ok(). */
+struct ByteArrayGuard {
+    JNIEnv *env = nullptr;
+    jbyteArray arr = nullptr;
+    jbyte *bytes = nullptr;
+    jsize len = 0;
+    bool ok() const { return bytes != nullptr; }
+    ByteArrayGuard(JNIEnv *env_, jbyteArray arr_) : env(env_), arr(arr_) {
+        if (!arr) return;
+        len = env->GetArrayLength(arr);
+        if (len <= 0) return;
+        bytes = env->GetByteArrayElements(arr, nullptr);
+    }
+    ByteArrayGuard(const ByteArrayGuard &) = delete;
+    ByteArrayGuard &operator=(const ByteArrayGuard &) = delete;
+    ~ByteArrayGuard() {
+        if (bytes) env->ReleaseByteArrayElements(arr, bytes, JNI_ABORT);
+    }
 };

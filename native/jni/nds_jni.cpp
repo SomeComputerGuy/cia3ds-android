@@ -44,20 +44,51 @@ bool fd_is_regular(int fd) {
     return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* Sink for the paths that log nowhere (the browse-time info sniff
- * has no log callback): emit_copy_error and twl_cia_extract_srl both
- * talk to a sink with emit/emitf, and this one drops every line. */
-struct NullSink {
-    void emit(const std::string &) const {}
-    void emitf(const char *, ...) const {}
+/* The one input classification, shared by every entry point: a
+ * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
+ * rest. Truncated is a ROM with a valid header whose sniff stopped
+ * early (family filled, rc 22): the info tails still report it,
+ * process refuses it as unreadable. Each edge maps the kind to its
+ * own return code or result exactly once. */
+enum class InputKind { Rom, Twl, NotRom, IoError, Truncated };
+
+struct SniffedInput {
+    InputKind kind = InputKind::IoError;
+    SniffedMetadata meta;
+    NdsInfo info;
 };
+
+InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
+    if (is_twl) return InputKind::Twl;
+    if (sniff_rc == 20) return InputKind::NotRom;
+    if (sniff_rc != 0) {
+        return info.family.empty() ? InputKind::IoError : InputKind::Truncated;
+    }
+    return InputKind::Rom;
+}
+
+SniffedInput sniff_input_fd(int fd) {
+    SniffedInput in;
+    bool is_twl = sniff_metadata_from_fd(fd, in.meta) && in.meta.valid &&
+                  in.meta.is_twl_cia;
+    int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info);
+    in.kind = classify_sniff(is_twl, sniff_rc, in.info);
+    return in;
+}
+
+SniffedInput sniff_input_path(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return SniffedInput{};
+    SniffedInput in = sniff_input_fd(fd);
+    close(fd);
+    return in;
+}
 
 /* Stages fd to dest (which must be writable), reporting the copy's
  * raw 0..100 percentage to progress when the total is known and
  * polling cancelled between chunks. Returns 0 on success, 13 when
  * cancelled and 22 on IO error (already logged through sink). */
-template <typename Sink>
-int stage_fd_to_path(int fd, const std::string &dest, const Sink &sink,
+int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
                      const std::function<void(int)> &progress,
                      const std::function<bool()> &cancelled) {
     CopyOptions opts;
@@ -85,10 +116,9 @@ int stage_fd_to_path(int fd, const std::string &dest, const Sink &sink,
  * percentage into the caller's range is the caller's job, done in
  * exactly one place per entry point. Return codes match
  * twl_cia_extract_srl (0, 13, 22, 24). */
-template <typename Sink>
 int extract_twl_srl(int fd, const std::string &cia_path,
                     const std::string &seeddb_path, const std::string &work,
-                    const SniffedMetadata &meta, const Sink &sink,
+                    const SniffedMetadata &meta, const Log &sink,
                     const std::function<void(int)> &progress,
                     const std::function<bool()> &cancelled,
                     std::string &srl_path) {
@@ -149,24 +179,18 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
 }
 
 /* The plain-ROM info tail, shared by the lock-free regular-fd path
- * and the staged pipe path in nativeNdsInfo. rc 20 is the settled
- * not-a-ROM verdict and gets null; a truncated ROM with a valid
- * header still reports what was found (sniff filled the family) and
- * returns info even though its rc is 22; an empty family with any
- * other rc is a sniff that could not settle (unreadable input) and
- * reports failed instead of a confident not-NDS. */
-jobject make_info_result_from_fd(JNIEnv *env, int fd) {
-    NdsInfo info;
-    int sniff_rc = nds_sniff_fd(fd, info);
-    if (sniff_rc == 20) {
-        return nullptr;
-    }
-    if (info.family.empty()) {
+ * and the staged pipe path in nativeNdsInfo. NotRom is the settled
+ * not-a-ROM verdict and gets null; a truncated ROM still reports
+ * what was found; IoError reports failed instead of a confident
+ * not-NDS. Twl never reaches here (callers branch on it first). */
+jobject make_info_result_from_fd(JNIEnv *env, int fd, const SniffedInput &in) {
+    if (in.kind == InputKind::NotRom) return nullptr;
+    if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
         return make_failed_nds_info_result(env);
     }
     uint32_t pixels[32 * 32];
     bool has_icon = nds_banner_icon_fd(fd, pixels);
-    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
+    return make_nds_info_result(env, nds_format_info(in.info), pixels, has_icon, false);
 }
 
 /* The TWL info tail, shared by both nativeNdsInfo TWL branches: the
@@ -177,14 +201,13 @@ jobject make_info_result_from_fd(JNIEnv *env, int fd) {
  * cache is needed. */
 jobject make_info_result_from_twl_srl(JNIEnv *env,
                                       const std::string &srl_path) {
-    NdsInfo info;
-    int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
-    if (sniff_rc == 20 || info.family.empty()) {
+    SniffedInput in = sniff_input_path(srl_path.c_str());
+    if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
         return make_failed_nds_info_result(env);
     }
     uint32_t pixels[32 * 32];
     bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
-    std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
+    std::string text = nds_format_info(in.info) + "\ncontainer=twl-cia";
     return make_nds_info_result(env, text, pixels, has_icon, false);
 }
 
@@ -209,9 +232,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         return g_cancel.load(std::memory_order_relaxed);
     };
     if (fd_is_regular((int)inFd)) {
-        SniffedMetadata meta;
-        if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid
-                && meta.is_twl_cia) {
+        SniffedInput in = sniff_input_fd((int)inFd);
+        if (in.kind == InputKind::Twl) {
             std::lock_guard<std::mutex> lock(g_process_mutex);
             g_cancel.store(false, std::memory_order_relaxed);
             std::string seeddb_path;
@@ -221,19 +243,18 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                 return make_failed_nds_info_result(env);
             }
             std::string work = tmp_dir + "/nds-info-work";
-            rmtree(work);
             WorkGuard work_guard{work};
-            if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
+            if (!prepare_work_dir(tmp_dir, work)) {
                 return make_failed_nds_info_result(env);
             }
             std::string srl_path;
-            int rc = extract_twl_srl((int)inFd, "", seeddb_path, work, meta,
+            int rc = extract_twl_srl((int)inFd, "", seeddb_path, work, in.meta,
                                      NullSink{}, std::function<void(int)>(),
                                      cancelled, srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
             return make_info_result_from_twl_srl(env, srl_path);
         }
-        return make_info_result_from_fd(env, (int)inFd);
+        return make_info_result_from_fd(env, (int)inFd, in);
     }
 
     /* A pipe-backed (non-regular) fd cannot be pread-sniffed: stage
@@ -250,9 +271,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             return make_failed_nds_info_result(env);
         }
         std::string work = tmp_dir + "/nds-info-work";
-        rmtree(work);
         WorkGuard work_guard{work};
-        if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
+        if (!prepare_work_dir(tmp_dir, work)) {
             return make_failed_nds_info_result(env);
         }
         std::string staged_path = work + "/input.bin";
@@ -262,18 +282,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         FdGuard staged_fd;
         staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
-        SniffedMetadata meta;
-        if (sniff_metadata_from_fd(staged_fd.fd, meta) && meta.valid
-                && meta.is_twl_cia) {
+        SniffedInput in = sniff_input_fd(staged_fd.fd);
+        if (in.kind == InputKind::Twl) {
             std::string srl_path;
             int rc = extract_twl_srl(staged_fd.fd, staged_path, seeddb_path,
-                                     work, meta, NullSink{},
+                                     work, in.meta, NullSink{},
                                      std::function<void(int)>(), cancelled,
                                      srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
             return make_info_result_from_twl_srl(env, srl_path);
         }
-        return make_info_result_from_fd(env, staged_fd.fd);
+        return make_info_result_from_fd(env, staged_fd.fd, in);
     }
 }
 
@@ -283,14 +302,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
     /* TWL test on a CIA prefix (see sniff_cia_twl_prefix): lets the UI
      * tell a DSiWare entry from a plain 3DS one without extracting the
      * whole entry first. */
-    if (!jPrefix) return -1;
-    jsize len = env->GetArrayLength(jPrefix);
-    if (len <= 0) return -1;
-    jbyte *bytes = env->GetByteArrayElements(jPrefix, nullptr);
-    if (!bytes) return -1;
-    int rc = sniff_cia_twl_prefix((const uint8_t *)bytes, (size_t)len);
-    env->ReleaseByteArrayElements(jPrefix, bytes, JNI_ABORT);
-    return rc;
+    ByteArrayGuard prefix(env, jPrefix);
+    if (!prefix.ok()) return -1;
+    return sniff_cia_twl_prefix((const uint8_t *)prefix.bytes, (size_t)prefix.len);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -299,14 +313,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
     /* Header-only ROM test on a file prefix (nds_looks_like_rom_header):
      * lets the UI pick a save-as name template without sniffing the
      * whole file -- or, for a zip entry, extracting it first. */
-    if (!jPrefix) return JNI_FALSE;
-    jsize len = env->GetArrayLength(jPrefix);
-    if (len <= 0) return JNI_FALSE;
-    jbyte *bytes = env->GetByteArrayElements(jPrefix, nullptr);
-    if (!bytes) return JNI_FALSE;
-    bool ok = nds_looks_like_rom_header((const uint8_t *)bytes, (size_t)len);
-    env->ReleaseByteArrayElements(jPrefix, bytes, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    ByteArrayGuard prefix(env, jPrefix);
+    if (!prefix.ok()) return JNI_FALSE;
+    return nds_looks_like_rom_header((const uint8_t *)prefix.bytes,
+                                     (size_t)prefix.len) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -368,33 +378,30 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     SniffedMetadata meta;
     bool is_twl = false;
     NdsInfo info;
+    auto emit_twl_meta = [&](const SniffedMetadata &m) {
+        sink.emitf("twl: DSiWare CIA title=%s version=%s",
+                   m.title_id.c_str(),
+                   m.title_version.empty() ? "0" : m.title_version.c_str());
+    };
     if (regular) {
-        is_twl = sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia;
-        if (!is_twl) {
-            int sniff_rc = nds_sniff_fd((int)inFd, info);
-            if (sniff_rc == 20) {
-                sink.emit("ERR: not an NDS/DSi ROM");
-                return 20;
-            }
-            if (sniff_rc != 0) {
-                sink.emit("ERR: cannot read the input (short file?)");
-                return 22;
-            }
-        } else {
-            sink.emitf("twl: DSiWare CIA title=%s version=%s",
-                       meta.title_id.c_str(),
-                       meta.title_version.empty() ? "0" : meta.title_version.c_str());
+        SniffedInput in = sniff_input_fd((int)inFd);
+        meta = in.meta;
+        info = in.info;
+        is_twl = in.kind == InputKind::Twl;
+        if (in.kind == InputKind::NotRom) {
+            sink.emit("ERR: not an NDS/DSi ROM");
+            return 20;
         }
+        if (in.kind == InputKind::IoError || in.kind == InputKind::Truncated) {
+            sink.emit("ERR: cannot read the input (short file?)");
+            return 22;
+        }
+        if (is_twl) emit_twl_meta(meta);
     }
 
-    if (!make_dir_p(tmp_dir)) {
-        sink.emitf("ERR: cannot create tmp dir %s", tmp_dir.c_str());
-        return 22;
-    }
     std::string work = tmp_dir + "/nds-work";
-    rmtree(work);
     WorkGuard work_guard{work};
-    if (!make_dir_p(work)) {
+    if (!prepare_work_dir(tmp_dir, work)) {
         sink.emitf("ERR: cannot create work dir %s", work.c_str());
         return 22;
     }
@@ -418,21 +425,19 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
             sink.emit("ERR: cannot read the input (short file?)");
             return 22;
         }
-        is_twl = sniff_metadata_from_fd(staged_fd.fd, meta) && meta.valid && meta.is_twl_cia;
+        SniffedInput in = sniff_input_path(staged_input.c_str());
+        meta = in.meta;
+        info = in.info;
+        is_twl = in.kind == InputKind::Twl;
         if (is_twl) {
-            sink.emitf("twl: DSiWare CIA title=%s version=%s",
-                       meta.title_id.c_str(),
-                       meta.title_version.empty() ? "0" : meta.title_version.c_str());
-        } else {
-            int sniff_rc = nds_sniff_path(staged_input.c_str(), info);
-            if (sniff_rc == 20) {
-                sink.emit("ERR: not an NDS/DSi ROM");
-                return 20;
-            }
-            if (sniff_rc != 0) {
-                sink.emit("ERR: cannot read the input (short file?)");
-                return 22;
-            }
+            emit_twl_meta(meta);
+        } else if (in.kind == InputKind::NotRom) {
+            sink.emit("ERR: not an NDS/DSi ROM");
+            return 20;
+        } else if (in.kind == InputKind::IoError ||
+                   in.kind == InputKind::Truncated) {
+            sink.emit("ERR: cannot read the input (short file?)");
+            return 22;
         }
     }
 
@@ -457,8 +462,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         if (erc != 0) {
             return erc;
         }
-        int sniff_rc = nds_sniff_path(staged.c_str(), info);
-        if (sniff_rc == 20 || info.family.empty()) {
+        SniffedInput in = sniff_input_path(staged.c_str());
+        info = in.info;
+        if (in.kind != InputKind::Rom && in.kind != InputKind::Truncated) {
             sink.emit("ERR: the title inside this CIA is not a DS/DSi ROM");
             return 20;
         }
