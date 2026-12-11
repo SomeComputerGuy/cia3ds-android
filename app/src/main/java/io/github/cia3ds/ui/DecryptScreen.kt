@@ -162,11 +162,6 @@ class DecryptUiState : ViewModel() {
     var requestedFormat by mutableStateOf(OutputFormat.Cia)
     var requestedNdsFormat by mutableStateOf(NdsOutputFormat.Nds)
     var ndsVerdict by mutableStateOf<NdsVerdict>(NdsVerdict.Unknown)
-    // Why the current input's sniff failed, while its verdict is
-    // still Unknown; null once a sniff settles or a new input
-    // arrives. The UI shows it with a retry and keeps start
-    // disabled instead of guessing a family for the input.
-    var ndsSniffError by mutableStateOf<String?>(null)
     // Bumped to re-run the single-file sniff after a failure.
     var sniffRetry by mutableStateOf(0)
     var zipGrouped by mutableStateOf(false)
@@ -227,7 +222,6 @@ class DecryptUiState : ViewModel() {
         multiPickScanning = false
         gamePreview = null
         ndsVerdict = NdsVerdict.Unknown
-        ndsSniffError = null
         previewLoading = false
         resetRuntime()
     }
@@ -237,8 +231,8 @@ class DecryptUiState : ViewModel() {
     // and only while its generation is still current. A Failed
     // result is never cached and never overwrites a settled
     // verdict; while the verdict is still Unknown its reason is
-    // kept in ndsSniffError for the UI to show, and the next tap
-    // (the retry) re-sniffs.
+    // logged (it is diagnostic detail, not shown to the user), and
+    // the next tap (the retry) re-sniffs.
     fun storeNdsSniff(generation: Int, result: NdsSniffResult) {
         if (generation != inputGeneration) return
         ndsVerdict = when (result) {
@@ -246,10 +240,8 @@ class DecryptUiState : ViewModel() {
             NdsSniffResult.NotNds -> NdsVerdict.NotNds
             is NdsSniffResult.Failed -> ndsVerdict
         }
-        ndsSniffError = when {
-            result is NdsSniffResult.Failed && ndsVerdict == NdsVerdict.Unknown ->
-                result.reason
-            else -> null
+        if (result is NdsSniffResult.Failed && ndsVerdict == NdsVerdict.Unknown) {
+            Log.e(TAG, "ERR: NDS sniff failed: ${result.reason}")
         }
     }
 
@@ -436,7 +428,6 @@ class DecryptUiState : ViewModel() {
                 )
                 if (verdict != NdsVerdict.Unknown) {
                     ndsVerdict = verdict
-                    ndsSniffError = null
                 }
             } catch (t: CancellationException) {
                 throw t
@@ -569,7 +560,7 @@ class DecryptUiState : ViewModel() {
                     Log.e(TAG, err, t)
                     status = ctx.getString(
                         R.string.error_generic,
-                        t.message ?: ctx.getString(R.string.error_batch_prepare_failed),
+                        ctx.getString(R.string.error_batch_prepare_failed),
                     )
                 }
             } finally {
@@ -977,8 +968,8 @@ fun DecryptScreen(state: DecryptUiState) {
         val batchHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
         val batchNoSettled = isBatch && !batchHasNds && !batchHas3ds
         // A non-batch input whose verdict is still Unknown: its
-        // sniff is still running (detecting) or failed (reason in
-        // ndsSniffError). Neither format row may be shown for it --
+        // sniff is still running (detecting) or failed. Neither
+        // format row may be shown for it --
         // Unknown must not collapse into the 3DS row -- and start
         // stays disabled until a retry settles it.
         val singleUnsettled = !isBatch && when (inputMode) {
@@ -1213,13 +1204,8 @@ fun DecryptScreen(state: DecryptUiState) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     } else {
-                        val reason = state.ndsSniffError
                         Text(
-                            if (reason != null) {
-                                stringResource(R.string.nds_format_unsettled_reason, reason)
-                            } else {
-                                stringResource(R.string.nds_format_unsettled)
-                            },
+                            stringResource(R.string.nds_format_unsettled),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -1602,8 +1588,8 @@ fun DecryptScreen(state: DecryptUiState) {
         // too, and rows, naming, space and dispatch all read the
         // one verdict from state instead of sniffing this file
         // again. A failed sniff caches no verdict (see
-        // storeNdsSniff, which keeps its reason for the UI); the
-        // 3DS preview below is attempted just the same.
+        // storeNdsSniff); the 3DS preview below is attempted just
+        // the same.
         state.storeNdsSniff(effectGeneration, sniff)
         if (sniff !is NdsSniffResult.Nds) {
             gamePreview = runCatchingCancellable { Cia3ds.get(ctx).preview(uri) }.getOrNull()
@@ -1827,7 +1813,7 @@ private fun BatchStateBlock(state: BatchState?) {
                 val tag = when (val rr = r.result) {
                     is DecryptResult.Success -> stringResource(R.string.batch_result_ok)
                     is DecryptResult.AlreadyDecrypted -> stringResource(R.string.batch_result_already_decrypted)
-                    is DecryptResult.Cancelled -> "cancelled"
+                    is DecryptResult.Cancelled -> stringResource(R.string.batch_result_cancelled)
                     is DecryptResult.Failure -> rr.message
                 }
                 Text(

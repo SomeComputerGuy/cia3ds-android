@@ -186,8 +186,11 @@ private fun LogMenu() {
     }
     Box {
         IconButton(onClick = {
-            hasLog = LogStream.readableFile(ctx).let { it.exists() && it.length() > 0 }
+            hasLog = false
             expanded = true
+            scope.launch(Dispatchers.IO) {
+                hasLog = LogStream.readableFile(ctx).let { it.exists() && it.length() > 0 }
+            }
         }) {
             Icon(
                 imageVector = Icons.AutoMirrored.Filled.ReceiptLong,
