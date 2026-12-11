@@ -93,16 +93,19 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.NDS_HEADER_PREFIX_BYTES
+import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.checkFreeSpace
+import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isSupportedInputName
 import io.github.cia3ds.util.isThreeDsRomName
+import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.scanZip
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
@@ -117,7 +120,26 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class InputMode { None, SingleFile, Zip }
+enum class InputMode { None, SingleFile, Zip, MultiPick }
+
+// One supported file from a multi-pick: its uri and name, its size
+// for the space charges, and the verdict the pick-time settle stamped
+// on it (Unknown until that settle lands, or when its sniff failed --
+// batch prep retries those, as it does unsettled zip entries).
+data class MultiPickEntryInfo(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    val verdict: NdsVerdict = NdsVerdict.Unknown,
+)
+
+// One file a multi-pick did not take as a batch item, listed as
+// skipped in the tile's file list: a .zip (never expanded inside a
+// multi-pick) or an unsupported name.
+data class MultiPickSkippedInfo(
+    val name: String,
+    val isZip: Boolean,
+)
 
 // The current input's sniff verdict is held on DecryptUiState as
 // the shared jni NdsVerdict: Unknown until a sniff has settled it,
@@ -138,6 +160,9 @@ class DecryptUiState : ViewModel() {
     var pickedZipName by mutableStateOf<String?>(null)
     var zipEntries by mutableStateOf<List<ZipEntryInfo>>(emptyList())
     var zipScanning by mutableStateOf(false)
+    var multiPickEntries by mutableStateOf<List<MultiPickEntryInfo>>(emptyList())
+    var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
+    var multiPickScanning by mutableStateOf(false)
     var output by mutableStateOf<Uri?>(null)
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
@@ -192,6 +217,9 @@ class DecryptUiState : ViewModel() {
         pickedZipName = null
         zipEntries = emptyList()
         zipScanning = false
+        multiPickEntries = emptyList()
+        multiPickSkipped = emptyList()
+        multiPickScanning = false
         gamePreview = null
         ndsVerdict = NdsVerdict.Unknown
         previewLoading = false
@@ -284,6 +312,7 @@ class DecryptUiState : ViewModel() {
                     isThreeDsRom = entry.name.isThreeDsRomName(),
                 )
             }
+            InputMode.MultiPick -> return
             InputMode.None -> return
         }
         if (!DecryptionService.launch(ctx)) {
@@ -310,9 +339,23 @@ class DecryptUiState : ViewModel() {
         template: String,
         treeUri: Uri,
     ) {
-        val zipUri = pickedZipUri ?: return
+        // One batch entry point for both batch inputs: a zip (its
+        // entries) and a multi-pick (its direct files). Each prep
+        // settles unsettled verdicts and names its outputs the same
+        // way; only the item source differs.
         val zipName = pickedZipName ?: "archive.zip"
-        val entriesSnapshot = zipEntries.toList()
+        val zipSnapshot = if (inputMode == InputMode.Zip) {
+            val zipUri = pickedZipUri ?: return
+            zipUri to zipEntries.toList()
+        } else {
+            null
+        }
+        val multiSnapshot = if (inputMode == InputMode.MultiPick) {
+            multiPickEntries.toList()
+        } else {
+            null
+        }
+        if (zipSnapshot == null && multiSnapshot == null) return
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
@@ -338,17 +381,28 @@ class DecryptUiState : ViewModel() {
             try {
                 val items = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return@withContext null
-                    buildBatchItemsForZip(
-                        ctx = ctx,
-                        zipUri = zipUri,
-                        zipName = zipName,
-                        entries = entriesSnapshot,
-                        outDir = outDir,
-                        format = capturedFormat,
-                        ndsFormat = capturedNdsFormat,
-                        zipGrouped = capturedGrouped,
-                        template = template,
-                    )
+                    if (zipSnapshot != null) {
+                        buildBatchItemsForZip(
+                            ctx = ctx,
+                            zipUri = zipSnapshot.first,
+                            zipName = zipName,
+                            entries = zipSnapshot.second,
+                            outDir = outDir,
+                            format = capturedFormat,
+                            ndsFormat = capturedNdsFormat,
+                            zipGrouped = capturedGrouped,
+                            template = template,
+                        )
+                    } else {
+                        buildBatchItemsForDirect(
+                            ctx = ctx,
+                            entries = multiSnapshot ?: emptyList(),
+                            outDir = outDir,
+                            format = capturedFormat,
+                            ndsFormat = capturedNdsFormat,
+                            template = template,
+                        )
+                    }
                 } ?: emptyList()
                 if (inputGeneration != prepareGeneration) return@launch
                 if (items.isEmpty()) {
@@ -409,6 +463,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     var pickedZipName by state::pickedZipName
     var zipEntries by state::zipEntries
     var zipScanning by state::zipScanning
+    var multiPickEntries by state::multiPickEntries
+    var multiPickSkipped by state::multiPickSkipped
+    var multiPickScanning by state::multiPickScanning
     val zipEntryCount = zipEntries.size
     var output by state::output
 
@@ -440,6 +497,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     val isBatch = when (inputMode) {
         InputMode.Zip -> zipEntryCount > 1
+        InputMode.MultiPick -> true
         else -> false
     }
 
@@ -557,19 +615,85 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         }
     }
 
-    val pickFile = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-            val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
-            when {
-                lower.endsWith(".zip") -> acceptZip(uri, name)
-                lower.isSupportedInputName() -> acceptSingle(uri, name)
-                else -> {
-                    singleFileError = ctx.getString(R.string.single_pick_rejected_other)
+    // Two or more picked files: a batch of direct files, worked
+    // like a batch zip (see startBatch). Supported names become
+    // entries; a .zip inside the pick is never expanded -- it is
+    // listed as skipped, as is any unsupported name. Each entry's
+    // verdict is settled here, once, by the same sniff the preview
+    // effect runs, so the format rows read settled verdicts; a
+    // failed sniff leaves the entry Unknown for batch prep's retry.
+    fun acceptMultiPick(uris: List<Uri>) {
+        uris.forEach { uri ->
+            runCatching {
+                ctx.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+        val picked = uris.map { uri ->
+            val doc = DocumentFile.fromSingleUri(ctx, uri)
+            Triple(
+                uri,
+                doc?.name ?: uri.lastPathSegment ?: "",
+                doc?.length()?.takeIf { it > 0 } ?: 0L,
+            )
+        }
+        val split = multiPickSplit(picked.map { it.second })
+        resetForNewInput()
+        singleFileError = null
+        inputMode = InputMode.MultiPick
+        multiPickEntries = split.supportedIndices.map { index ->
+            val (uri, name, size) = picked[index]
+            MultiPickEntryInfo(uri, name, size)
+        }
+        multiPickSkipped = picked.indices
+            .filter { it !in split.supportedIndices.toSet() }
+            .map { index ->
+                MultiPickSkippedInfo(
+                    picked[index].second,
+                    isZip = index in split.skippedZipIndices.toSet(),
+                )
+            }
+        multiPickScanning = multiPickEntries.isNotEmpty()
+        if (!multiPickScanning) return
+        val scanGeneration = state.inputGeneration
+        val toSettle = multiPickEntries
+        appScope.launch {
+            val settled = withContext(Dispatchers.IO) {
+                toSettle.map { entry ->
+                    val verdict = when (val sniff = sniffDirectNds(ctx, entry.uri)) {
+                        is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                        NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                        is NdsSniffResult.Failed -> NdsVerdict.Unknown
+                    }
+                    entry.copy(verdict = verdict)
                 }
             }
+            if (state.inputGeneration != scanGeneration) return@launch
+            multiPickEntries = settled
+            multiPickScanning = false
+        }
+    }
+
+    // OpenMultipleDocuments: one file lands in exactly the old
+    // single-file flow, two or more become a multi-pick batch.
+    val pickFile = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        when {
+            uris.isEmpty() -> {}
+            uris.size == 1 -> {
+                val uri = uris.single()
+                val name = DocumentFile.fromSingleUri(ctx, uri)?.name
+                when (classifyPickedName(name)) {
+                    PickFileKind.Zip -> acceptZip(uri, name)
+                    PickFileKind.Supported -> acceptSingle(uri, name)
+                    PickFileKind.Unsupported -> {
+                        singleFileError = ctx.getString(R.string.single_pick_rejected_other)
+                    }
+                }
+            }
+            else -> acceptMultiPick(uris)
         }
     }
 
@@ -651,22 +775,31 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            val totalBytes = zipEntries.sumOf { it.size }
+            // One candidate list for both batch inputs: a zip's
+            // entries and a multi-pick's direct files contribute
+            // (name, size, settled verdict) the same way; only the
+            // zip charges carry the extracted-temp peak (fromZip).
+            val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
+                InputMode.Zip -> zipEntries.map { Triple(it.name, it.size, it.verdict) }
+                InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
+                else -> emptyList()
+            }
+            val totalBytes = spaceCandidates.sumOf { it.second }
             // Items run one at a time, so the upfront need is the
             // largest per-item peak (zip temp + base peak, on the
-            // same scanned verdicts the service re-sniffs per item;
+            // same settled verdicts the service re-sniffs per item;
             // an unsettled .cia is charged as DSiWare, its worst
             // case), not a multiplier of the summed sizes.
-            val peakNeededBytes = zipEntries.maxOfOrNull { entry ->
+            val peakNeededBytes = spaceCandidates.maxOfOrNull { (candName, candSize, candVerdict) ->
                 val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
-                    entry.verdict,
-                    entry.name.isCiaName(),
+                    candVerdict,
+                    candName.isCiaName(),
                 )
-                spaceNeededBytes(entry.size, spaceHeadroomMultiplier(
+                spaceNeededBytes(candSize, spaceHeadroomMultiplier(
                     isNds = entryIsNds,
                     isTwlCia = entryIsTwlCia,
-                    fromZip = true,
-                    threeDsRomName = entry.name.isThreeDsRomName(),
+                    fromZip = inputMode == InputMode.Zip,
+                    threeDsRomName = candName.isThreeDsRomName(),
                     useNcsdRebuild = format.useNcsdRebuild,
                 ))
             } ?: 0L
@@ -688,13 +821,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
-        val entryVerdicts = zipEntries.map { it.verdict }
-        val zipHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
-        val zipHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
-        val zipHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
-        val batchNoSettled = isBatch && !zipHasNds && !zipHas3ds
-        val showNdsRow = if (isBatch) zipHasNds else state.isNds()
-        val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
+        val entryVerdicts = when (inputMode) {
+            InputMode.Zip -> zipEntries.map { it.verdict }
+            InputMode.MultiPick -> multiPickEntries.map { it.verdict }
+            else -> emptyList()
+        }
+        val batchHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
+        val batchHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
+        val batchHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
+        val batchNoSettled = isBatch && !batchHasNds && !batchHas3ds
+        val showNdsRow = if (isBatch) batchHasNds else state.isNds()
+        val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow
         val bothRows = showThreeDsRow && showNdsRow
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
@@ -712,10 +849,12 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             service != null &&
             (batchState?.value !is BatchState.Running) &&
             !zipScanning &&
+            !multiPickScanning &&
             !batchNoSettled &&
             when (inputMode) {
                 InputMode.SingleFile -> singleFileUri != null
                 InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
+                InputMode.MultiPick -> multiPickEntries.isNotEmpty()
                 else -> false
             }
         val startAction: () -> Unit = {
@@ -736,8 +875,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
         }
         val actionLabel = when {
-            isBatch && zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
-            isBatch && !zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
+            isBatch && batchHas3ds && batchHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
+            isBatch && !batchHas3ds && batchHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
             isBatch -> stringResource(R.string.batch_decrypt_all)
             useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
             else -> stringResource(R.string.single_save_as)
@@ -778,6 +917,18 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
             }
+            if (inputMode == InputMode.MultiPick) {
+                if (multiPickScanning) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                if (!multiPickScanning && multiPickEntries.isEmpty()) {
+                    Text(
+                        stringResource(R.string.multi_pick_no_convertible),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
 
             // A single-entry zip whose scan-time settle sniffed the
             // entry already carries its info on the entry verdict;
@@ -813,6 +964,50 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     clear = clear,
                 )
                 MetadataLine(metadata)
+            } else if (inputMode == InputMode.MultiPick) {
+                // Like a picked zip, the tile names the whole
+                // selection; the files under it carry each one's
+                // settled verdict, and a skipped .zip (or unsupported
+                // name) says so instead of being dropped silently.
+                val pickedCount = multiPickEntries.size + multiPickSkipped.size
+                PreviewCard(
+                    title = pluralStringResource(R.plurals.multi_pick_files_count, pickedCount, pickedCount),
+                    subtitle = if (multiPickScanning) {
+                        stringResource(R.string.multi_pick_scanning)
+                    } else {
+                        ""
+                    },
+                    icon = null,
+                    reserveIconSlot = false,
+                    clear = clear,
+                )
+                multiPickEntries.forEach { entry ->
+                    val verdictLabel = when (entry.verdict) {
+                        is NdsVerdict.Nds -> stringResource(R.string.multi_pick_verdict_nds)
+                        NdsVerdict.NotNds -> stringResource(R.string.multi_pick_verdict_3ds)
+                        NdsVerdict.Unknown -> stringResource(R.string.multi_pick_verdict_unsettled)
+                    }
+                    Text(
+                        "• ${entry.name} — $verdictLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                multiPickSkipped.forEach { skipped ->
+                    Text(
+                        stringResource(
+                            if (skipped.isZip) {
+                                R.string.multi_pick_zip_skipped
+                            } else {
+                                R.string.multi_pick_unsupported_skipped
+                            },
+                            skipped.name,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.tertiary,
+                    )
+                }
+                MetadataLine(metadata)
             } else {
                 MetadataLine(metadata)
             }
@@ -821,8 +1016,9 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 // One verdict drives the rows. A single input follows
                 // isNds(): a DSiWare .cia shows the NDS row though its
                 // name looks 3DS, a sniffed-not-NDS file the 3DS row.
-                // A batch zip follows its entries' scanned verdicts
-                // (settled at pick time): a settled NDS entry counts
+                // A batch follows its entries' settled verdicts
+                // (zip entries scanned, multi-pick files sniffed, at
+                // pick time): a settled NDS entry counts
                 // toward the NDS row, a settled non-NDS entry toward
                 // the 3DS row. An entry whose settling sniff failed
                 // stays Unknown and counts toward neither row: when
@@ -833,9 +1029,15 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 // pick from, the failure takes the label's place and
                 // start stays disabled.
                 if (batchNoSettled) {
-                    if (!zipScanning) {
+                    if (!zipScanning && !multiPickScanning) {
                         Text(
-                            stringResource(R.string.batch_format_unsettled_all),
+                            stringResource(
+                                if (inputMode == InputMode.MultiPick) {
+                                    R.string.multi_pick_unsettled_all
+                                } else {
+                                    R.string.batch_format_unsettled_all
+                                }
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -891,7 +1093,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     }
                 }
 
-                if (isBatch && zipHasUnknown && (zipHasNds || zipHas3ds)) {
+                if (isBatch && batchHasUnknown && (batchHasNds || batchHas3ds)) {
                     Text(
                         stringResource(R.string.batch_format_unsettled_some),
                         style = MaterialTheme.typography.bodySmall,
@@ -899,7 +1101,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
-                if (isBatch && zipHas3ds && format != OutputFormat.Cia) {
+                if (isBatch && batchHas3ds && format != OutputFormat.Cia) {
                     Text(
                         stringResource(R.string.batch_format_fallback_warning),
                         style = MaterialTheme.typography.bodySmall,
@@ -1165,8 +1367,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         val effectGeneration = state.inputGeneration
         gamePreview = null
         previewLoading = true
-        val sniff = runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
-            .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
+        val sniff = sniffDirectNds(ctx, uri)
         if (state.inputGeneration != effectGeneration) return@LaunchedEffect
         // Cache settled verdicts either way: not-NDS is a result
         // too, and rows, naming, space and dispatch all read the
@@ -1190,11 +1391,10 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // user can open the file again once the job finishes.
             if (!inputSwitchDisabled) {
                 val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-                val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
-                when {
-                    lower.endsWith(".zip") -> acceptZip(uri, name)
-                    lower.isSupportedInputName() -> acceptSingle(uri, name)
-                    else -> {
+                when (classifyPickedName(name)) {
+                    PickFileKind.Zip -> acceptZip(uri, name)
+                    PickFileKind.Supported -> acceptSingle(uri, name)
+                    PickFileKind.Unsupported -> {
                         singleFileError = ctx.getString(R.string.incoming_unsupported)
                     }
                 }
@@ -1519,6 +1719,13 @@ private suspend fun scanZipIndex(ctx: Context, uri: Uri): List<ZipEntryInfo> {
     return out
 }
 
+// The sniff of one direct file (a single pick, a multi-pick settle,
+// or a multi-pick prep retry): the file is already on disk behind
+// its uri, so no temp copy is needed the way a zip entry's is.
+private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
+    runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }
+        .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
+
 private suspend fun sniffNdsEntry(
     ctx: Context,
     zipUri: Uri,
@@ -1626,38 +1833,120 @@ private suspend fun buildBatchItemsForZip(
                 }
             }
         }
-        var outName = if (verdict is NdsVerdict.Nds) {
-            applyTemplate(template, baseName, ndsFormat)
-        } else {
-            applyTemplate(template, baseName, format)
-        }
-        if (outName.lowercase(java.util.Locale.ROOT) in usedOutNames) {
-            val stem = outName.substringBeforeLast('.', outName)
-            val ext = outName.substringAfterLast('.', "")
-            var n = 2
-            while (true) {
-                val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
-                if (candidate.lowercase(java.util.Locale.ROOT) !in usedOutNames) {
-                    outName = candidate
-                    break
-                }
-                n += 1
-            }
-        }
-        usedOutNames.add(outName.lowercase(java.util.Locale.ROOT))
-        val outFile = targetDir.findFile(outName)?.also { it.delete() }
-            .let { targetDir.createFile("application/octet-stream", outName) }
-            ?: continue
+        val outUri = createBatchOutputFile(
+            targetDir = targetDir,
+            baseName = baseName,
+            verdictIsNds = verdict is NdsVerdict.Nds,
+            format = format,
+            ndsFormat = ndsFormat,
+            template = template,
+            usedOutNames = usedOutNames,
+        ) ?: continue
         out.add(
             BatchItem(
                 source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
-                output = outFile.uri,
+                output = outUri,
                 displayName = "$zipName / $entryFileName",
                 inputSizeBytes = entry.size,
                 ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
                 verdict = verdict,
                 isCia = entryName.isCiaName(),
                 isThreeDsRom = entryName.isThreeDsRomName(),
+            )
+        )
+    }
+    return out
+}
+
+// The one output-naming step of batch prep, shared by the zip and
+// multi-pick builders: name from the settled verdict's family,
+// de-duplicate within the batch (lowercased) so a later item never
+// reuses -- and deletes -- an earlier item's output, then create
+// the file (replacing a same-named one from an earlier run) and
+// hand back its uri. Null when the file cannot be created.
+private fun createBatchOutputFile(
+    targetDir: DocumentFile,
+    baseName: String,
+    verdictIsNds: Boolean,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    template: String,
+    usedOutNames: MutableSet<String>,
+): Uri? {
+    var outName = if (verdictIsNds) {
+        applyTemplate(template, baseName, ndsFormat)
+    } else {
+        applyTemplate(template, baseName, format)
+    }
+    if (outName.lowercase(java.util.Locale.ROOT) in usedOutNames) {
+        val stem = outName.substringBeforeLast('.', outName)
+        val ext = outName.substringAfterLast('.', "")
+        var n = 2
+        while (true) {
+            val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+            if (candidate.lowercase(java.util.Locale.ROOT) !in usedOutNames) {
+                outName = candidate
+                break
+            }
+            n += 1
+        }
+    }
+    usedOutNames.add(outName.lowercase(java.util.Locale.ROOT))
+    return targetDir.findFile(outName)?.also { it.delete() }
+        .let { targetDir.createFile("application/octet-stream", outName) }
+        ?.uri
+}
+
+// Batch prep for a multi-pick: the direct-file twin of
+// buildBatchItemsForZip. Outputs go straight into the picked
+// folder (there is no zip to group under), each file keeps its own
+// name as the display name, and an entry still Unknown after the
+// pick-time settle is retried here by sniffing the file itself --
+// skipped, with no output created, when that sniff fails, exactly
+// as an unsettled zip entry is.
+private suspend fun buildBatchItemsForDirect(
+    ctx: Context,
+    entries: List<MultiPickEntryInfo>,
+    outDir: DocumentFile,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    template: String,
+): List<BatchItem> {
+    val out = mutableListOf<BatchItem>()
+    val usedOutNames = mutableSetOf<String>()
+    for (entry in entries) {
+        currentCoroutineContext().ensureActive()
+        val baseName = entry.name.substringBeforeLast('.')
+        var verdict = entry.verdict
+        if (verdict == NdsVerdict.Unknown) {
+            verdict = when (val sniff = sniffDirectNds(ctx, entry.uri)) {
+                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                is NdsSniffResult.Failed -> {
+                    Log.e(TAG, "batch prep: could not settle ${entry.name}, skipping it")
+                    continue
+                }
+            }
+        }
+        val outUri = createBatchOutputFile(
+            targetDir = outDir,
+            baseName = baseName,
+            verdictIsNds = verdict is NdsVerdict.Nds,
+            format = format,
+            ndsFormat = ndsFormat,
+            template = template,
+            usedOutNames = usedOutNames,
+        ) ?: continue
+        out.add(
+            BatchItem(
+                source = BatchSource.Direct(entry.uri),
+                output = outUri,
+                displayName = entry.name,
+                inputSizeBytes = entry.size,
+                ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
+                verdict = verdict,
+                isCia = entry.name.isCiaName(),
+                isThreeDsRom = entry.name.isThreeDsRomName(),
             )
         )
     }
