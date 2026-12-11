@@ -236,7 +236,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
             21 -> DecryptResult.Failure("This operation does not apply to this ROM")
             22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
             23 -> DecryptResult.Failure("Secure area could not be verified (file may be corrupt, or truncated)")
-            24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys/seed)")
+            24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys)")
             else -> DecryptResult.Failure("Engine error code $rc")
         }
     }

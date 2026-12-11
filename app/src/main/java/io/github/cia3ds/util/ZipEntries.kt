@@ -283,11 +283,10 @@ fun classifyZipEntryPrefix(ctx: Context, entry: ZipEntryInfo): NdsVerdict = when
 
 // The settled verdict for one zip entry: the prefix classification
 // when it settles, otherwise the full native sniff of the extracted
-// entry (the same extraction and sniff the service runs on its own
-// temp per item). A failed sniff stays Unknown. Used for the
-// pick-time settle in scanSettledZip and batch prep's retry of any
-// entry still Unknown; the service still sniffs its own extracted
-// temp per item authoritatively.
+// entry. A failed sniff stays Unknown. Used for the pick-time settle
+// in scanSettledZip and batch prep's retry of any entry still
+// Unknown; the service reuses a carried NdsInfo and sniffs its own
+// extracted temp only for a prefix-settled (info-less) verdict.
 suspend fun settleZipEntryVerdict(ctx: Context, zipUri: Uri, entry: ZipEntryInfo): NdsVerdict {
     val verdict = classifyZipEntryPrefix(ctx, entry)
     if (verdict != NdsVerdict.Unknown) return verdict

@@ -279,7 +279,8 @@ class DecryptUiState : ViewModel() {
     }
 
     // No name fallback: a single file's sniff runs at pick time (the
-    // preview effect), and dispatch re-sniffs authoritatively.
+    // preview effect), and dispatch reuses its info when it has one
+    // (sniffing authoritatively only a verdict settled by prefix).
     // The verdict rows, naming and the pick-time space check all
     // read for this input: the settled sniff when one has run
     // (reset with every new input, so it always belongs to the
@@ -290,7 +291,8 @@ class DecryptUiState : ViewModel() {
     // and the UI shows detecting/failed with a retry, so no output
     // is ever named under a guessed family. The pick-time space
     // check still charges Unknown worst-case (spaceFlagsForVerdict)
-    // while the service's authoritative sniff decides dispatch.
+    // while the service decides dispatch (on the carried info, or
+    // its authoritative sniff when the verdict carries none).
     fun effectiveNdsVerdict(): NdsVerdict = when (val v = ndsVerdict) {
         NdsVerdict.Unknown -> zipEntries.singleOrNull()?.verdict ?: NdsVerdict.Unknown
         else -> v
@@ -300,8 +302,8 @@ class DecryptUiState : ViewModel() {
 
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
-    // a single zip entry), the sniff, the space check and the
-    // engine run, so the job keeps running -- and keeps reporting
+    // a single zip entry), any sniff the verdict still needs, the
+    // space check and the engine run, so the job keeps running -- and keeps reporting
     // progress through its notification -- while the app is in
     // the background. The fields above only mirror the service's
     // StateFlow back into the single-file display (see the mirror
@@ -349,10 +351,10 @@ class DecryptUiState : ViewModel() {
                     output = outUri,
                     displayName = "${pickedZipName ?: "zip"} / $entryBase",
                     inputSizeBytes = entry.size,
-                    // The hint the service sniffs from: the entry's
-                    // pick-time verdict. The service extracts the
-                    // entry and sniffs it authoritatively; this only
-                    // tells it whether a sniff is needed at all.
+                    // The entry's pick-time verdict: the service
+                    // extracts the entry and reuses its info when
+                    // the verdict carries one, sniffing its temp
+                    // authoritatively only for a prefix-settled one.
                     verdict = entry.verdict,
                     isCia = entry.name.isCiaName(),
                     isThreeDsRom = entry.name.isThreeDsRomName(),
@@ -1000,7 +1002,7 @@ fun DecryptScreen(state: DecryptUiState) {
             )
             val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
             // The one display verdict (see effectiveNdsVerdict). The
-            // service re-checks space on its authoritative sniff.
+            // service re-checks space on the verdict it dispatches on.
             val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
                 state.effectiveNdsVerdict(),
                 spaceName.isCiaName(),
