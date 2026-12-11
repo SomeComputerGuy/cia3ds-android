@@ -8,27 +8,22 @@ plugins {
 // show both full texts. Releases ship only the APK, so a "see COPYING"
 // pointer in the app would reach nobody. The repo-root files stay the
 // one copy of each text; these generated assets are copies of them.
-abstract class CopyLicenseAssets : DefaultTask() {
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.NAME_ONLY)
-    abstract val licenseFiles: ConfigurableFileCollection
-
+// The subclass only adds the output directory AGP's
+// addGeneratedSourceDirectory needs to wire: it sets this property to
+// build/generated/assets/syncLicenseAssets and makes the asset tasks
+// depend on this task through it, which a plain Copy/Sync task cannot
+// do (its destinationDir is a File, not a DirectoryProperty owned by
+// the task). The copying itself is Sync's, including removing
+// destination files whose inputs disappeared. into() below points
+// Sync at the same directory AGP sets here, so keep the two in step.
+abstract class SyncLicenseAssets : Sync() {
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
-
-    @TaskAction
-    fun copy() {
-        // Start from an empty directory so a renamed or removed license
-        // file does not keep shipping from an earlier build.
-        val out = outputDir.get().asFile
-        out.deleteRecursively()
-        out.mkdirs()
-        licenseFiles.forEach { it.copyTo(File(out, it.name)) }
-    }
 }
 
-val copyLicenseAssets by tasks.registering(CopyLicenseAssets::class) {
-    licenseFiles.from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
+val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
+    from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
+    into(layout.buildDirectory.dir("generated/assets/syncLicenseAssets"))
 }
 
 android {
@@ -129,7 +124,7 @@ android {
 // (merge, lint) depends on the copy.
 androidComponents {
     onVariants { variant ->
-        variant.sources.assets?.addGeneratedSourceDirectory(copyLicenseAssets, CopyLicenseAssets::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(syncLicenseAssets, SyncLicenseAssets::outputDir)
     }
 }
 

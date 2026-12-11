@@ -18,7 +18,7 @@ tool depended on. NDS/DSi secure-area crypto uses the vendored `ndstool`
 sources (see License); DSi modcrypt is this app's own code.
 
 Targets phones, tablets, Android TV, and ARM-handheld devices like the
-Retroid Pocket and Odin. Output is a fully-decrypted `.cia` (or `.cci` for
+Retroid Pocket and Odin. Output is a fully-decrypted `.cia` (or `.cci`/`.3ds` for
 games) that installs in any 3DS emulator that accepts plaintext content
 (Citra, Lime3DS, [Azahar][azahar]). For NDS/DSi files the output is decrypted,
 saved as `.nds` or `.dsi` (your choice in the app, `.nds` by default),
@@ -83,7 +83,29 @@ open from the icons at the top right.
    output) in the bar at the bottom of the screen, choose a
    destination filename, and watch that bar fill while the job runs.
 
-### Multiple files (zip)
+### Multiple files
+
+#### Several loose files
+
+1. Tap *Choose a file* and pick several
+   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files at once. Picking one
+   file uses the single-file flow above.
+   - A `.zip` picked among several is skipped and listed, not
+     expanded; pick a `.zip` on its own to convert the files inside
+     it. Files that are not one of the types above are likewise
+     listed as skipped.
+   - A pick can mix 3DS and NDS/DSi files: each file is handled with
+     its own family's selected output format, and both selectors are
+     shown when the pick holds both.
+2. Pick the output format, as for a single file.
+3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed pick,
+   when NDS/DSi trimming is on) in the bar at the bottom of the
+   screen and pick an output folder. Outputs go directly into the
+   folder you pick; there is no *No folder*/*Grouped* choice for
+   loose files (that choice is for a zip, below). If two files would
+   get the same output name, later ones get ` (2)`, ` (3)`, ...
+
+#### A zip file
 
 1. Tap *Choose a file* and pick a zip containing one or more
    `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files.
