@@ -7,7 +7,6 @@ import java.io.PrintWriter
 
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
-    @Volatile private var currentFile: File? = null
 
     fun file(ctx: Context): File {
         val dir = ctx.cacheDir.resolve("decrypt-logs").apply { mkdirs() }
@@ -18,7 +17,6 @@ object LogStream {
     fun start(ctx: Context, append: Boolean = false) {
         runCatching { writer?.flush(); writer?.close() }
         val f = file(ctx)
-        currentFile = f
         runCatching { f.parentFile?.mkdirs() }
         writer = runCatching { PrintWriter(FileWriter(f, append), false) }.getOrNull()
     }
