@@ -551,7 +551,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     ) { uri ->
         if (uri != null) {
             val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-            val lower = name?.lowercase() ?: ""
+            val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
             when {
                 lower.endsWith(".zip") -> acceptZip(uri, name)
                 lower.isSupportedInputName() -> acceptSingle(uri, name)
@@ -1177,7 +1177,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // user can open the file again once the job finishes.
             if (!inputSwitchDisabled) {
                 val name = DocumentFile.fromSingleUri(ctx, uri)?.name
-                val lower = name?.lowercase() ?: ""
+                val lower = name?.lowercase(java.util.Locale.ROOT) ?: ""
                 when {
                     lower.endsWith(".zip") -> acceptZip(uri, name)
                     lower.isSupportedInputName() -> acceptSingle(uri, name)
@@ -1626,20 +1626,20 @@ private suspend fun buildBatchItemsForZip(
         } else {
             applyTemplate(template, baseName, format)
         }
-        if (outName.lowercase() in usedOutNames) {
+        if (outName.lowercase(java.util.Locale.ROOT) in usedOutNames) {
             val stem = outName.substringBeforeLast('.', outName)
             val ext = outName.substringAfterLast('.', "")
             var n = 2
             while (true) {
                 val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
-                if (candidate.lowercase() !in usedOutNames) {
+                if (candidate.lowercase(java.util.Locale.ROOT) !in usedOutNames) {
                     outName = candidate
                     break
                 }
                 n += 1
             }
         }
-        usedOutNames.add(outName.lowercase())
+        usedOutNames.add(outName.lowercase(java.util.Locale.ROOT))
         val outFile = targetDir.findFile(outName)?.also { it.delete() }
             .let { targetDir.createFile("application/octet-stream", outName) }
             ?: continue
