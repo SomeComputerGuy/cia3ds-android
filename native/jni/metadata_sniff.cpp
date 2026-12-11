@@ -9,6 +9,7 @@
 #include <cstring>
 #include <sys/types.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -54,19 +55,27 @@ uint64_t sig_section_size(uint32_t sig_type) {
 
 /* Everything both CIA readers need from the header/signature/TMD
  * walk: where the TMD body starts, where the first content starts,
- * and the TMD title id. read_at(dst, n, off) moves n bytes from off
- * into dst or returns false (pread_full for an fd, a bounds-checked
- * memcpy for a prefix buffer) -- the only difference between the
- * two readers, so the layout walk exists exactly once. */
+ * the TMD title id, version and content count, and the header's
+ * content bitarray (header+0x20, 0x2000 bytes: kCiaMaxContentNum
+ * 0x10000 contents at one bit each in cia.h). read_at(dst, n, off)
+ * moves n bytes from off into dst or returns false (pread_full for
+ * an fd, a bounds-checked memcpy for a prefix buffer) -- the only
+ * difference between the two readers, so the layout walk exists
+ * exactly once, in three reads (the full 0x2020 header, the
+ * signature type, the 100-byte TMD header that carries the title
+ * id). */
 struct CiaTmdLayout {
     uint64_t tmd_body_off = 0;
     uint64_t content_off = 0;
     uint64_t title_id = 0;
+    uint16_t title_version = 0;
+    uint16_t num_contents = 0;
+    uint8_t content_bitarray[0x2000];
 };
 
 template <typename ReadAt>
 bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
-    uint8_t hdr[0x20];
+    uint8_t hdr[0x2020];
     if (!read_at(hdr, sizeof(hdr), 0)) return false;
     if (rd_u32_le(hdr + 0x00) != 0x2020) return false;
     uint32_t cert_size  = rd_u32_le(hdr + 0x08);
@@ -81,12 +90,17 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
     uint64_t sig_sz = sig_section_size(rd_u32_be(sig_type_buf));
     if (sig_sz == 0) return false;
 
-    uint8_t title_buf[8];
-    if (!read_at(title_buf, 8, tmd_off + sig_sz + 0x0C)) return false;
+    /* The 100-byte ESTitleMetaHeader: title id at +0x0C, version at
+     * +0x5C, content count at +0x5E. */
+    uint8_t tmd_hdr[100];
+    if (!read_at(tmd_hdr, sizeof(tmd_hdr), tmd_off + sig_sz)) return false;
 
     out.tmd_body_off = tmd_off + sig_sz;
     out.content_off = tmd_off + align_up(tmd_size, kAlign);
-    out.title_id = rd_u64_be(title_buf);
+    out.title_id = rd_u64_be(tmd_hdr + 0x0C);
+    out.title_version = rd_u16_be(tmd_hdr + 0x5C);
+    out.num_contents = rd_u16_be(tmd_hdr + 0x5E);
+    memcpy(out.content_bitarray, hdr + 0x20, sizeof(out.content_bitarray));
     return true;
 }
 
@@ -97,12 +111,9 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     CiaTmdLayout tmd;
     if (!read_cia_tmd_layout(fd_read, tmd)) return false;
 
-    uint8_t tmd_hdr[100];
-    if (!pread_full(fd, tmd_hdr, sizeof(tmd_hdr),
-                    (off_t)tmd.tmd_body_off)) return false;
     uint64_t title_id = tmd.title_id;
-    uint16_t title_version = rd_u16_be(tmd_hdr + 0x5C);
-    uint16_t num_contents = rd_u16_be(tmd_hdr + 0x5E);
+    uint16_t title_version = tmd.title_version;
+    uint16_t num_contents = tmd.num_contents;
 
     /* Every included content decides the decrypted verdict, the way
      * ctrtool's CiaProcess imports them: records in TMD order,
@@ -119,25 +130,29 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     bool saw_ncch = false;
     bool saw_content = false;
     {
-        uint64_t cmd_off = tmd.tmd_body_off + sizeof(tmd_hdr) + 0x920;
-        /* sizeof(tmd_hdr) is the 100-byte ESTitleMetaHeader and 0x920
+        uint64_t cmd_off = tmd.tmd_body_off + 100 + 0x920;
+        /* 100 is the 100-byte ESTitleMetaHeader and 0x920
          * (2336) is the ESV1TitleMetaHeader that follows it -- a
          * 32-byte hash plus 64 content-meta groups of 36 bytes each
          * (es_tmd.h next to the vendored ctrtool) -- so cmd_off is
          * where the content records start, one 48-byte
          * ESV1ContentMeta each (id@0, index@4, type@6, size@8,
-         * hash@16). Content 0's record is selected by its index
-         * field, not assumed to be the first record; when no record
-         * carries index 0 (or a read fails) content0_sha256 stays
-         * empty and the TMD hash gate in twl_cia refuses extraction. */
+         * hash@16), read in one pread (a DLC CIA's hundreds of
+         * records over FUSE/SAF are otherwise ~2 round trips each;
+         * the bitarray is the layout's header read above). Content
+         * 0's record is selected by its index field, not assumed
+         * to be the first record; when no record carries index 0
+         * (or the record read fails) content0_sha256 stays empty
+         * and the TMD hash gate in twl_cia refuses extraction. A
+         * failed bulk read settles not-decrypted exactly as the
+         * old per-record failure did (any_encrypted). */
+        std::vector<uint8_t> records((size_t)num_contents * 48);
+        bool records_ok = num_contents == 0 ||
+            pread_full(fd, records.data(), records.size(), (off_t)cmd_off);
+        if (!records_ok) any_encrypted = true;
         uint64_t content_pos = 0;
-        for (uint32_t i = 0; i < num_contents; ++i) {
-            uint8_t cmd[48];
-            if (!pread_full(fd, cmd, sizeof(cmd),
-                            (off_t)(cmd_off + (uint64_t)i * sizeof(cmd)))) {
-                any_encrypted = true;
-                break;
-            }
+        for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
+            const uint8_t *cmd = records.data() + (size_t)i * 48;
             uint16_t index = rd_u16_be(cmd + 0x04);
             uint16_t type = rd_u16_be(cmd + 0x06);
             uint64_t size = rd_u64_be(cmd + 0x08);
@@ -148,12 +163,7 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                 hbuf[64] = '\0';
                 out.content0_sha256 = hbuf;
             }
-            uint8_t bitbyte = 0;
-            if (!pread_full(fd, &bitbyte, 1, 0x20 + index / 8)) {
-                any_encrypted = true;
-                break;
-            }
-            if ((bitbyte & (1u << (7 - (index % 8)))) == 0) continue;
+            if ((tmd.content_bitarray[index / 8] & (1u << (7 - (index % 8)))) == 0) continue;
             uint64_t off = tmd.content_off + align_up(content_pos, 16);
             content_pos += size;
             if (size == 0) continue;
