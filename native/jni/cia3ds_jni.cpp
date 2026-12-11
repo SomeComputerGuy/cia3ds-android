@@ -760,6 +760,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
+    /* Re-ask the already-decrypted exit before the seed fetch: when
+     * the fd sniff failed (a pipe cannot be pread) and the metadata
+     * came from the ctrtool-info fallback, a same-container no-op
+     * must return 10 without the seed fetch's possible network work.
+     * The guard in already_decrypted_exit keeps this to one line
+     * when the first ask already ran. */
+    if (already_decrypted_exit()) return 10;
+
     std::string cdn_seed_hex;
     if (!info.title_id.empty() && seedFetcherCallback) {
         sink.emitf("seed-fetch: querying CDN for %s", info.title_id.c_str());
@@ -775,8 +783,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             sink.emit("seed-fetch: CDN miss, falling back to bundled seeddb.bin");
         }
     }
-
-    if (already_decrypted_exit()) return 10;
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1160,10 +1166,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
      * and a cancel during it is observed. */
     g_cancel.store(false, std::memory_order_relaxed);
 
-    SniffedMetadata sniffed;
-    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) return nullptr;
-    CiaKind kind = classify_kind(sniffed.title_id);
-
     std::string work = tmp_dir + "/pwork";
     WorkGuard work_guard{work};
     if (!prepare_work_dir(tmp_dir, work)) return nullptr;
@@ -1191,6 +1193,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
             input_for_tools = staged;
         }
     }
+
+    /* Sniff the staged input, not the picked fd: a pipe-backed SAF
+     * fd cannot be pread, so sniffing inFd first would fail the
+     * preview before staging (which exists precisely for such
+     * non-seekable inputs) is ever reached. The staged input is a
+     * regular file (or a /proc/self/fd path to one), the same
+     * re-sniff run_ctrtool_info does on the decrypt path. */
+    SniffedMetadata sniffed;
+    {
+        FdGuard staged_fd;
+        staged_fd.fd = open(input_for_tools.c_str(), O_RDONLY | O_LARGEFILE);
+        if (staged_fd.fd < 0
+            || !sniff_metadata_from_fd(staged_fd.fd, sniffed)
+            || !sniffed.valid) return nullptr;
+    }
+    CiaKind kind = classify_kind(sniffed.title_id);
 
     std::string ncch_input = input_for_tools;
     bool use_n = !sniffed.is_3ds;
