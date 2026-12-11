@@ -2,7 +2,6 @@
 #define CIA3DS_NDS_MODCRYPT_H
 
 #include <stdint.h>
-#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,17 +30,18 @@ int nds_modcrypt_areas(const uint8_t *header, struct NdsModcryptArea areas[2]);
 int nds_modcrypt_areas_sane(const struct NdsModcryptArea areas[2],
                             uint64_t file_size, int secure_present);
 
-/* XORs every modcrypt region of f in place with its AES-CTR keystream
- * (the transform is its own inverse, so this decrypts the areas).
- * f must be open
- * "r+b"; header is the file's 0x4000-byte cartridge header (only the
- * first 0x360 bytes are read) and file_size is used to validate the
- * region descriptors. progress, when non-NULL, is called with a
+/* XORs every modcrypt region of the file behind fd in place with its
+ * AES-CTR keystream (the transform is its own inverse, so this
+ * decrypts the areas). fd must be open read/write; its position is
+ * left alone. header is the file's 0x4000-byte cartridge header (only
+ * the first 0x360 bytes are read) and file_size is used to validate
+ * the region descriptors. progress, when non-NULL, is called with a
  * percentage 0..100 across both regions and may return nonzero to
- * abort. Returns 0 on success, EINVAL when modcrypt is disabled, the
- * descriptors fail nds_modcrypt_areas_sane, EIO on read/write failure,
- * and ECANCELED when progress requested an abort. */
-int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
+ * abort. Returns 0 on success, EINVAL when fd or header is NULL, when
+ * modcrypt is disabled or the descriptors fail
+ * nds_modcrypt_areas_sane, EIO on read/write failure, and ECANCELED
+ * when progress requested an abort. */
+int nds_modcrypt_apply(int fd, const uint8_t *header, uint64_t file_size,
                        int (*progress)(void *ctx, int percent), void *ctx);
 
 /* Modcrypt area state, from the header's SHA1-HMAC digests of the
@@ -58,7 +58,7 @@ enum NdsModcryptState {
  * The ARM9i digest is checked over the ARM9i binary (header 0x1C0 /
  * 0x1CC) and the ARM7i digest over the ARM7i binary (0x1D0 / 0x1DC);
  * the decrypted form XORs every byte with the keystream of each
- * modcrypt area overlapping it, mirroring nds_modcrypt_apply. A
+ * modcrypt area overlapping it. A
  * binary with size 0, one lying outside file_size, or one overlapped
  * by no modcrypt area (its stored and decrypted forms are then
  * identical) gives no evidence. Returns 0 with *state_out set (UNKNOWN
