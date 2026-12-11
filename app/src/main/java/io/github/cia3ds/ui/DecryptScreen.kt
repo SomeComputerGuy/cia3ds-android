@@ -33,6 +33,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
@@ -685,6 +687,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     // other, above it they have room.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
+        val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
         val entryVerdicts = zipEntries.map { it.verdict }
         val zipHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
         val zipHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
@@ -745,7 +748,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             if (inputMode == InputMode.None) {
                 Button(
                     enabled = !inputSwitchDisabled,
-                    onClick = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) },
+                    onClick = launchPicker,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(stringResource(R.string.single_pick))
@@ -991,8 +994,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted), startAction.takeIf { canStart })
                 !isBatch && lastResult is DecryptResult.Failure ->
                     ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed), startAction.takeIf { canStart })
-                inputMode == InputMode.None ->
-                    ProgressPillState(0f, scheme.primary, stringResource(R.string.progress_pick_file))
+                inputMode == InputMode.None -> ProgressPillState(
+                    fill = 0f,
+                    fillColor = scheme.primary,
+                    label = stringResource(R.string.progress_pick_file),
+                    onClick = launchPicker.takeIf { !inputSwitchDisabled },
+                    isButton = true,
+                )
                 else -> ProgressPillState(
                     fill = 0f,
                     fillColor = scheme.primary,
@@ -1008,27 +1016,33 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ProgressPill(pill, modifier = Modifier.weight(1f))
-                if (cancellable) {
-                    IconButton(onClick = {
+                // One icon, one job at a time: pause while nothing is
+                // loaded, play to start a loaded job, stop while it
+                // runs, share once a single file is decrypted (play
+                // again after a job that left nothing to share).
+                val shareUri = output.takeIf { !isBatch && lastResult is DecryptResult.Success }
+                val shareTitle = stringResource(R.string.single_share_decrypted)
+                when {
+                    cancellable -> IconButton(onClick = {
                         if (preparingBatch) runningJob?.cancel() else service?.cancel()
                     }) {
                         Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.single_cancel))
                     }
-                } else {
-                    val shareTitle = stringResource(R.string.single_share_decrypted)
-                    val shareUri = output.takeIf { !isBatch && lastResult is DecryptResult.Success }
-                    IconButton(
-                        enabled = shareUri != null,
-                        onClick = {
-                            val send = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/octet-stream"
-                                putExtra(Intent.EXTRA_STREAM, shareUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            ctx.startActivity(Intent.createChooser(send, shareTitle))
-                        },
-                    ) {
+                    shareUri != null -> IconButton(onClick = {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        ctx.startActivity(Intent.createChooser(send, shareTitle))
+                    }) {
                         Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.single_share))
+                    }
+                    inputMode == InputMode.None -> IconButton(onClick = {}, enabled = false) {
+                        Icon(Icons.Filled.Pause, contentDescription = null)
+                    }
+                    else -> IconButton(onClick = startAction, enabled = canStart) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = actionLabel)
                     }
                 }
             }

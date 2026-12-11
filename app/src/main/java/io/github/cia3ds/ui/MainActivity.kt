@@ -253,13 +253,13 @@ private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
         },
         expandedHeight = TOP_BAR_HEIGHT,
         actions = {
-            LogMenu()
             IconButton(onClick = onSettings) {
                 Icon(
                     imageVector = Icons.Filled.Settings,
                     contentDescription = stringResource(R.string.nav_settings),
                 )
             }
+            LogMenu()
             IconButton(onClick = onAbout) {
                 Icon(
                     imageVector = Icons.Filled.Info,
