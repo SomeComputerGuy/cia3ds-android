@@ -31,7 +31,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -39,7 +41,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -61,6 +62,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,8 +88,8 @@ import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.util.LogStream
-import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.NDS_HEADER_PREFIX_BYTES
+import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.checkFreeSpace
@@ -101,6 +103,7 @@ import io.github.cia3ds.util.scanZip
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -109,7 +112,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 
 enum class InputMode { None, SingleFile, Zip }
 
@@ -682,46 +684,21 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val controlsContent: @Composable () -> Unit = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+            val clearInput = { resetForNewInput(); inputMode = InputMode.None }
+            if (inputMode == InputMode.None) {
                 Button(
                     enabled = !inputSwitchDisabled,
                     onClick = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = when (inputMode) {
-                            InputMode.SingleFile ->
-                                singleFileName ?: stringResource(R.string.single_pick)
-                            InputMode.Zip -> when {
-                                zipScanning -> "${pickedZipName ?: "?"}  (scanning…)"
-                                else -> "${pickedZipName ?: "?"}  ($zipEntryCount inside)"
-                            }
-                            InputMode.None -> stringResource(R.string.single_pick)
-                        },
-                        maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
+                    Text(stringResource(R.string.single_pick))
                 }
-                if (inputMode != InputMode.None) {
-                    IconButton(
-                        onClick = { resetForNewInput(); inputMode = InputMode.None },
-                        enabled = !inputSwitchDisabled,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Close,
-                            contentDescription = stringResource(R.string.action_clear),
-                        )
-                    }
-                }
+                Text(
+                    stringResource(R.string.single_pick_help),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Text(
-                stringResource(R.string.single_pick_help),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             singleFileError?.let { msg ->
                 Text(
                     msg,
@@ -750,16 +727,32 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // (and the one full sniff it runs) for the job itself.
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
                 ?: (zipEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
+            // The loaded input's tile takes the pick button's place;
+            // its X unloads the input and brings the button back.
+            val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
             if (inputMode == InputMode.SingleFile) {
                 if (info != null) {
-                    NdsPreviewCard(info)
+                    NdsPreviewCard(info, clear)
                 } else {
-                    GamePreviewCard(gamePreview, previewLoading)
+                    GamePreviewCard(gamePreview, previewLoading, singleFileName ?: "?", clear)
                 }
             } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
                 // A single-entry zip sniffed as an NDS title gets
                 // the card (banner icon included) instead.
-                NdsPreviewCard(info)
+                NdsPreviewCard(info, clear)
+            } else if (inputMode == InputMode.Zip) {
+                PreviewCard(
+                    title = pickedZipName ?: "?",
+                    subtitle = if (zipScanning) {
+                        stringResource(R.string.zip_scanning)
+                    } else {
+                        pluralStringResource(R.plurals.zip_entries_inside, zipEntryCount, zipEntryCount)
+                    },
+                    icon = null,
+                    reserveIconSlot = false,
+                    clear = clear,
+                )
+                MetadataLine(metadata)
             } else {
                 MetadataLine(metadata)
             }
@@ -796,22 +789,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                } else if (!bothRows) {
-                    Text(
-                        stringResource(R.string.format_label),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
                 }
                 if (showThreeDsRow) {
-                    if (bothRows) {
-                        Text(
-                            stringResource(R.string.format_label_3ds),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
+                    FormatHeader(
+                        label = stringResource(if (bothRows) R.string.format_label_3ds else R.string.format_label),
+                        help = listOf(
+                            stringResource(R.string.format_desc_cia),
+                            stringResource(R.string.format_desc_cci),
+                            stringResource(R.string.format_desc_3ds),
+                        ),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     ) {
                         OutputFormat.entries.forEach { f ->
                             FilterChip(
@@ -821,28 +811,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                             )
                         }
                     }
-                    Text(
-                        text = stringResource(
-                            when (format) {
-                                OutputFormat.Cia -> R.string.format_desc_cia
-                                OutputFormat.Cci -> R.string.format_desc_cci
-                                OutputFormat.ThreeDs -> R.string.format_desc_3ds
-                            }
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
                 if (showNdsRow) {
-                    if (bothRows) {
-                        Text(
-                            stringResource(R.string.format_label_nds),
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    }
+                    FormatHeader(
+                        label = stringResource(if (bothRows) R.string.format_label_nds else R.string.format_label),
+                        help = listOf(
+                            stringResource(R.string.format_desc_nds_decrypted, "nds"),
+                            stringResource(R.string.format_desc_nds_decrypted, "dsi"),
+                            stringResource(R.string.format_desc_nds_trimmed_help),
+                        ),
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     ) {
                         NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
                             FilterChip(
@@ -857,18 +838,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                             label = { Text(stringResource(R.string.nds_trimmed)) },
                         )
                     }
-                    Text(
-                        text = stringResource(
-                            if (ndsFormat.trimmed) {
-                                R.string.format_desc_nds_trimmed
-                            } else {
-                                R.string.format_desc_nds_decrypted
-                            },
-                            ndsFormat.extension,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
 
                 if (isBatch && zipHasUnknown && (zipHasNds || zipHas3ds)) {
@@ -1012,15 +981,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                BatchStateBlock(
-                    state = batchState?.value,
-                    onCancel = { service?.cancel() },
-                )
                 LogPanel(
                     lines = (batchState?.value as? BatchState.Running)?.currentLog ?: emptyList(),
                     modifier = Modifier.weight(1f),
                 )
+                BatchStateBlock(
+                    state = batchState?.value,
+                    onCancel = { service?.cancel() },
+                )
             } else {
+                LogPanel(
+                    lines = logLines,
+                    modifier = Modifier.weight(1f),
+                )
                 if (isRunning || lastResult != null) {
                     ProgressCard(
                         percent = percent,
@@ -1029,10 +1002,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         lastResult = lastResult,
                     )
                 }
-                LogPanel(
-                    lines = logLines,
-                    modifier = Modifier.weight(1f),
-                )
             }
         }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
@@ -1205,6 +1174,7 @@ private fun PreviewCard(
     loading: Boolean = false,
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
+    clear: ClearAction? = null,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1243,7 +1213,7 @@ private fun PreviewCard(
                 }
                 Spacer(Modifier.width(12.dp))
             }
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall,
@@ -1270,17 +1240,29 @@ private fun PreviewCard(
                     )
                 }
             }
+            if (clear != null) {
+                IconButton(onClick = clear.onClick, enabled = clear.enabled) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = stringResource(R.string.action_clear),
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
-    if (preview == null && !loading) return
+private fun GamePreviewCard(
+    preview: GamePreview?,
+    loading: Boolean,
+    fileName: String,
+    clear: ClearAction,
+) {
     PreviewCard(
         title = preview?.name
             ?: preview?.titleId?.takeIf { it.isNotBlank() }
-            ?: stringResource(R.string.preview_reading),
+            ?: fileName,
         subtitle = titleSubtitleParts(preview?.kind, preview?.version, preview?.titleId)
             .joinToString("  ·  "),
         icon = preview?.icon,
@@ -1290,11 +1272,12 @@ private fun GamePreviewCard(preview: GamePreview?, loading: Boolean) {
             null
         },
         loading = loading,
+        clear = clear,
     )
 }
 
 @Composable
-private fun NdsPreviewCard(info: NdsInfo) {
+private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
     // FilterQuality.None keeps the 32x32 banner pixels sharp
     // (nearest-neighbour) at 48dp.
     PreviewCard(
@@ -1313,8 +1296,12 @@ private fun NdsPreviewCard(info: NdsInfo) {
         }.joinToString("  ·  "),
         reserveIconSlot = false,
         filterQuality = FilterQuality.None,
+        clear = clear,
     )
 }
+
+// The X on a loaded input's tile.
+private class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
 
 @Composable
 private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMetadata) {
@@ -1694,3 +1681,42 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val TAG = "cia3ds-ui"
+
+// An output-format heading with a help button at its right edge: the
+// per-format explanations live in a dialog instead of under the chips.
+@Composable
+private fun FormatHeader(label: String, help: List<String>) {
+    var showHelp by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelLarge,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = { showHelp = true }, modifier = Modifier.size(32.dp)) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+                contentDescription = stringResource(R.string.format_help),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+    if (showHelp) {
+        AlertDialog(
+            onDismissRequest = { showHelp = false },
+            confirmButton = {
+                TextButton(onClick = { showHelp = false }) { Text(stringResource(android.R.string.ok)) }
+            },
+            title = { Text(label) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                }
+            },
+        )
+    }
+}
+

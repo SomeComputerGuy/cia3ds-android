@@ -27,7 +27,6 @@
     <string name="action_back">Back</string>
     <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, or a .zip containing them.</string>
     <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip file.</string>
-    <string name="preview_reading">Reading game info…</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_share">Share</string>
@@ -48,7 +47,8 @@
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
     <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
     <string name="nds_trimmed">Trimmed</string>
-    <string name="format_desc_nds_trimmed">.%1$s: decrypted and cut down to the used size.</string>
+    <string name="format_desc_nds_trimmed_help">Trimmed: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
+    <string name="format_help">What do these formats mean?</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
     <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
@@ -81,7 +81,6 @@
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>
     <string name="about_license_mit">MIT License</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
-    <string name="about_app_title">App</string>
     <string name="about_engine_label">Engine</string>
     <string name="about_appearance_title">Appearance</string>
     <string name="about_appearance_system">System</string>
@@ -110,4 +109,9 @@
     <string name="notif_text_percent">%1$d%%</string>
     <string name="notif_done_title">Decryption finished</string>
     <string name="notif_done_text">%1$d ok / %2$d skipped / %3$d failed</string>
+    <string name="zip_scanning">Scanning…</string>
+    <plurals name="zip_entries_inside">
+        <item quantity="one">%1$d file inside</item>
+        <item quantity="other">%1$d files inside</item>
+    </plurals>
 </resources>
