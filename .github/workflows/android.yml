@@ -13,14 +13,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Check tag, versionName and release notes agree
+      - name: Check tag, versionName, versionCode and release notes agree
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           name=$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts)
           test -n "$name" || { echo "could not read versionName from app/build.gradle.kts"; exit 1; }
           test "v$name" = "$GITHUB_REF_NAME" || { echo "versionName $name does not match tag $GITHUB_REF_NAME"; exit 1; }
           test -s "release-notes/$GITHUB_REF_NAME.md" || { echo "missing or empty release-notes/$GITHUB_REF_NAME.md"; exit 1; }
+          code=$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/build.gradle.kts)
+          test -n "$code" || { echo "could not read versionCode from app/build.gradle.kts"; exit 1; }
+          prev=$(git tag --list 'v*' --sort=-version:refname | awk -v t="$GITHUB_REF_NAME" 'found { print; exit } $0 == t { found=1 }')
+          if test -n "$prev"; then
+            prevcode=$(git show "$prev:app/build.gradle.kts" | sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+            test -n "$prevcode" || { echo "could not read versionCode from $prev"; exit 1; }
+            test "$code" -gt "$prevcode" || { echo "versionCode $code does not increase over $prev ($prevcode)"; exit 1; }
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -37,13 +47,8 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;28.2.13676358" "cmake;4.1.2"
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Lint release (vital checks)
         run: ./gradlew :app:lintVitalRelease --no-daemon
@@ -81,13 +86,8 @@ jobs:
         run: |
           yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --install "ndk;28.2.13676358" "cmake;4.1.2"
 
-      - name: Cache Gradle
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Decode keystore
         env:
