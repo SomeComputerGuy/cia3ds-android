@@ -113,8 +113,9 @@ private fun createBatchOutputFile(
 // folder, named from the entry's settled verdict, and hands the
 // service one BatchItem per created file. The service later
 // extracts each zip entry (extractZipEntryToTemp, the same
-// extraction the settling sniff uses) and sniffs its own temp
-// authoritatively before dispatching.
+// extraction the settling sniff uses) and dispatches on the
+// carried info when the verdict has one, sniffing its own temp
+// authoritatively only for a prefix-settled verdict.
 //
 // Created outputs are tracked and deleted again when prep stops
 // early (cancel at the loop's ensureActive, losing the scope, or any
@@ -157,9 +158,9 @@ suspend fun buildBatchItemsForZip(
             val baseName = entryFileName.substringBeforeLast('.')
             // Prep names the output from the settled verdict only. A
             // settled entry is never extracted at prep (the service
-            // extracts it once and sniffs its own temp before
-            // dispatching, so a batch of large ROMs pays one extraction,
-            // not two); an entry still Unknown after the scan-time
+            // extracts it once -- and sniffs its own temp only when
+            // the verdict settled by prefix alone, so a batch of
+            // large ROMs pays one extraction, not two); an entry still Unknown after the scan-time
             // settle is retried here by sniffing its extracted entry
             // first, so the created file's extension always matches the
             // family the service will dispatch. An entry whose settling

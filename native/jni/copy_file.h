@@ -406,8 +406,7 @@ inline void emit_copy_error(const Log &sink, const char *what, const CopyOutcome
                         "hold files of 4 GiB or more). Pick internal storage "
                         "or an exFAT card instead.");
             } else {
-                sink.emit(dest + " refused the file size. Free up space on "
-                        "internal storage and try again.");
+                sink.emit(dest + " refused the file size. Try again.");
             }
             break;
         case EACCES:
@@ -419,16 +418,10 @@ inline void emit_copy_error(const Log &sink, const char *what, const CopyOutcome
                             "cache from Android settings and retry."));
             break;
         case EIO:
-            sink.emit(dest + " reported an I/O error. " +
-                      std::string(dest_is_output
-                          ? "Reconnect the storage (card removed, unplugged, "
-                            "or failing) and try again."
-                          : "Free up space and try again."));
+            sink.emit(dest + " reported an I/O error. Try again.");
             break;
         default:
-            sink.emit(dest_is_output
-                      ? "Free up space and pick the output again."
-                      : "Free up space and try again.");
+            sink.emit(dest + " could not complete the copy. Try again.");
             break;
     }
 }

@@ -9,6 +9,7 @@
  * like that cart dump. */
 #include <jni.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -36,8 +37,11 @@ namespace {
 
 /* Only a regular file can be pread/sniffed in place. Anything else
  * (a pipe-backed SAF fd from a cloud/streaming provider, a socket)
- * must be staged to a regular file first -- copy_file.h reads such
- * fds sequentially, so staging works exactly like the copy the 3DS
+ * is read sequentially instead: nativeProcessNds stages it to a
+ * regular file first, and nativeNdsInfo reads a bounded prefix and
+ * stages the whole input only when that prefix could be an NDS
+ * ROM or a DSiWare CIA (below). copy_file.h reads such fds
+ * sequentially, so staging works exactly like the copy the 3DS
  * path already does before sniffing. */
 bool fd_is_regular(int fd) {
     struct stat st;
@@ -163,6 +167,82 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
         }
         return out.cancelled ? 13 : 22;
     }
+    return 0;
+}
+
+/* Reads up to cap bytes from fd sequentially into prefix (stopping
+ * early at EOF, which eof then reports), polling cancelled between
+ * chunks. Returns 0 on success (prefix may be short at EOF), 13
+ * when cancelled and 22 on IO error. Used to settle a pipe-backed
+ * fd's first bytes without staging the whole input: the sniff runs
+ * on every single-file pick, including plain 3DS files, and a
+ * multi-gigabyte .cci from a pipe provider must not be downloaded
+ * into the cache just to be told it is not an NDS ROM. */
+int read_fd_prefix(int fd, size_t cap, const std::function<bool()> &cancelled,
+                   std::vector<uint8_t> &prefix, bool &eof) {
+    prefix.clear();
+    eof = false;
+    uint8_t buf[8192];
+    while (prefix.size() < cap) {
+        if (cancelled && cancelled()) return 13;
+        size_t want = std::min(sizeof(buf), cap - prefix.size());
+        ssize_t n;
+        do {
+            n = ::read(fd, buf, want);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) return 22;
+        if (n == 0) {
+            eof = true;
+            break;
+        }
+        prefix.insert(prefix.end(), buf, buf + n);
+    }
+    return 0;
+}
+
+/* The bounded-prefix test for a pipe-backed fd: the ROM header test
+ * (0x160 bytes) or the CIA TWL prefix test settles every ordinary
+ * input, so only a settled ROM or DSiWare CIA is staged whole
+ * below. A CIA-shaped prefix (header_size 0x2020 little-endian at
+ * offset 0) the TWL test could not settle within the prefix --
+ * an oversized cert chain pushes the TMD past it -- is staged too,
+ * letting the full sniff of the staged file settle it rather than
+ * returning a confident not-NDS for a real DSiWare CIA. */
+bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
+    if (nds_looks_like_rom_header(prefix.data(), prefix.size())) return true;
+    if (sniff_cia_twl_prefix(prefix.data(), prefix.size()) == 1) return true;
+    return !eof && prefix.size() >= 4 && prefix[0] == 0x20 && prefix[1] == 0 &&
+           prefix[2] == 0 && prefix[3] == 0;
+}
+
+/* Stages dest as the already-read prefix followed by the rest of
+ * fd (whose sequential offset sits just past the prefix), polling
+ * cancelled through the copy. Returns 0 on success, 13 when
+ * cancelled and 22 on IO error. */
+int stage_prefix_and_rest(int fd, const std::vector<uint8_t> &prefix,
+                          const std::string &dest,
+                          const std::function<bool()> &cancelled) {
+    int out_fd = open(dest.c_str(),
+                      O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE | O_CLOEXEC,
+                      0600);
+    if (out_fd < 0) return 22;
+    size_t written = 0;
+    while (written < prefix.size()) {
+        ssize_t n = ::write(out_fd, prefix.data() + written,
+                            prefix.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            ::close(out_fd);
+            return 22;
+        }
+        written += (size_t)n;
+    }
+    CopyOutcome out;
+    CopyOptions opts;
+    opts.cancelled = cancelled;
+    bool ok = copy_fd_to_fd(fd, out_fd, out, opts);
+    if (::close(out_fd) != 0) ok = false;
+    if (!ok) return out.cancelled ? 13 : 22;
     return 0;
 }
 
@@ -335,13 +415,26 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         return make_info_result_from_fd(env, (int)inFd, in);
     }
 
-    /* A pipe-backed (non-regular) fd cannot be pread-sniffed: stage
-     * it to a regular file first (copy_file.h reads it sequentially,
-     * like the 3DS path's staging copy), then run the same tests on
-     * the staged file through the shared tails above. */
+    /* A pipe-backed (non-regular) fd cannot be pread-sniffed. Read
+     * a bounded 64 KiB prefix first and run the two prefix tests on
+     * it: neither matching is the settled not-NDS verdict, returned
+     * without staging anything -- this sniff runs on every pick,
+     * plain 3DS files included, and staging a whole multi-gigabyte
+     * .cci from a pipe provider into the cache just to reject it
+     * (holding the mutex throughout) is the failure this avoids.
+     * Only a matching prefix (a ROM, a DSiWare CIA, or a CIA the
+     * prefix could not settle) is staged whole -- prefix, then the
+     * rest of the fd -- and run through the same tails above on
+     * the staged file. */
     {
         std::lock_guard<std::mutex> lock(g_process_mutex);
         g_cancel.store(false, std::memory_order_relaxed);
+        std::vector<uint8_t> prefix;
+        bool at_eof = false;
+        int prc = read_fd_prefix((int)inFd, 64 * 1024, cancelled, prefix,
+                                 at_eof);
+        if (prc != 0) return make_failed_nds_info_result(env);
+        if (!prefix_might_be_nds(prefix, at_eof)) return nullptr;
         std::string tmp_dir;
         if (!jstring_to_string(env, jTmpDir, tmp_dir)) {
             return make_failed_nds_info_result(env);
@@ -352,8 +445,8 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
             return make_failed_nds_info_result(env);
         }
         std::string staged_path = work + "/input.bin";
-        int src = stage_fd_to_path((int)inFd, staged_path, NullSink{},
-                                   std::function<void(int)>(), cancelled);
+        int src = stage_prefix_and_rest((int)inFd, prefix, staged_path,
+                                        cancelled);
         if (src != 0) return make_failed_nds_info_result(env);
         FdGuard staged_fd;
         staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
@@ -413,8 +506,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-
-    LocalFrameGuard _frame{env, 64};
 
     sink.emitf("== cia3ds: process NDS %s (ops=%d) ==",
                orig_name.c_str(), (int)ops);

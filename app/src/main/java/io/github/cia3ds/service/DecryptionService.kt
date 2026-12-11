@@ -380,21 +380,29 @@ class DecryptionService : Service() {
                                 Uri.fromFile(tmp)
                             }
                         }
-                        // The service sniffs its own input
-                        // authoritatively, whatever the prep-settled verdict
-                        // (BatchItem.verdict, settled at prep before the
-                        // output was named) said: the sniff reads a file
-                        // already on disk and supplies the info the NDS
-                        // dispatch needs. A failed sniff fails this item
-                        // below instead of silently routing an NDS item
-                        // to the 3DS engine.
-                        // Space before the sniff: for a DSiWare CIA the
-                        // sniff itself stages the CIA and extracts its
-                        // SRL (native/jni/nds_jni.cpp extract_twl_srl),
-                        // so charge the full job peak first -- on the
-                        // hint (an unsettled .cia as DSiWare, its worst
-                        // case). The exact check on the sniffed info
-                        // below still gates the engine itself.
+                        // An item whose verdict already carries the
+                        // pick-time (or prep-time) NdsInfo reuses it
+                        // here: re-sniffing would extract and verify
+                        // a DSiWare CIA a second time just to re-derive
+                        // the same ops, and nativeProcessNds gates the
+                        // input itself (its 20/22/23/24 rejects) before
+                        // transforming it. Only an item settled by
+                        // prefix alone (Nds with no info) or still
+                        // Unknown is sniffed here, authoritatively,
+                        // whatever the prep-settled verdict said: the
+                        // sniff reads a file already on disk and
+                        // supplies the info the NDS dispatch needs. A
+                        // failed sniff fails this item below instead
+                        // of silently routing an NDS item to the 3DS
+                        // engine.
+                        // Space before the sniff: when the sniff does
+                        // run on a DSiWare CIA it stages the CIA and
+                        // extracts its SRL (native/jni/nds_jni.cpp
+                        // extract_twl_srl), so charge the full job
+                        // peak first -- on the hint (an unsettled .cia
+                        // as DSiWare, its worst case). The exact check
+                        // on the sniffed info below still gates the
+                        // engine itself.
                         var preSniffCharge: Pair<Long, Long>? = null
                         var preSniffResult: SpaceCheckResult? = null
                         if (item.verdict != NdsVerdict.NotNds) {
@@ -403,8 +411,9 @@ class DecryptionService : Service() {
                             preSniffResult = checkSpace(charge.first, charge.second)
                         }
                         val preSniffLow = preSniffResult as? SpaceCheckResult.Low
+                        val carriedInfo = (item.verdict as? NdsVerdict.Nds)?.info
                         val sniffResult: NdsSniffResult? =
-                            if (preSniffLow != null) {
+                            if (preSniffLow != null || carriedInfo != null) {
                                 null
                             } else if (item.verdict != NdsVerdict.NotNds) {
                                 engine.ndsInfo(inputUri)
@@ -412,7 +421,7 @@ class DecryptionService : Service() {
                                 null
                             }
                         ensureActive()
-                        val sniffedInfo = (sniffResult as? NdsSniffResult.Nds)?.info
+                        val sniffedInfo = carriedInfo ?: (sniffResult as? NdsSniffResult.Nds)?.info
                         // The one engine API the single-file UI uses:
                         // collect its Flow here too, so the typed
                         // DecryptMetadata the engine already produces
@@ -836,12 +845,12 @@ data class BatchItem(
     // The settled verdict for this item when one has run (batch
     // prep settles unsettled entries by sniffing them before naming
     // the output; a single direct file may still be Unknown here).
-    // The service sniffs its own input for every
-    // item that is not settled NotNds here and dispatches on that
-    // result; a failed sniff fails the item instead of being
-    // carried here as a null that reads as "3DS engine". Any
-    // NdsInfo riding on the verdict is ignored -- the service
-    // sniffs authoritatively itself.
+    // An NdsInfo riding on the verdict is reused by the service
+    // for dispatch (opsFor) instead of re-sniffing -- nativeProcessNds
+    // gates the input itself -- while an item settled by prefix
+    // alone (Nds with no info) or still Unknown is sniffed by the
+    // service, and a failed sniff fails the item instead of being
+    // carried here as a null that reads as "3DS engine".
     val verdict: NdsVerdict = NdsVerdict.Unknown,
     // The entry-name facts the space charges need, set once at prep
     // where the entry name is known: whether the entry is a .cia
