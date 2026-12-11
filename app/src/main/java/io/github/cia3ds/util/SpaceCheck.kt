@@ -17,7 +17,7 @@ sealed interface SpaceCheckResult {
 
 private const val TAG = "cia3ds-space"
 
-const val SPACE_HEADROOM_MULTIPLIER = 2.5
+const val SPACE_HEADROOM_MULTIPLIER = 3.0
 const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.5
 const val TWL_CIA_SPACE_HEADROOM_MULTIPLIER = 3.0
@@ -36,10 +36,23 @@ const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
 // that extract_twl_srl (native/jni/nds_jni.cpp, using
 // native/jni/twl_cia.cpp) pulled out of it while the output is
 // written, roughly CIA + SRL + output, each at most the CIA, so
-// 3.0; the 3DS/NCSD-rebuild jobs (nativeDecryptCia in
-// native/jni/cia3ds_jni.cpp) hold their staged input, the extracted
-// partitions and the rebuilt output at once, covered by the 2.5 and
-// 4.0 bases. fromZip adds one extracted-zip temp copy of the input
+// 3.0; the 3DS jobs (nativeDecryptCia in native/jni/cia3ds_jni.cpp)
+// hold at their cache peak the extracted partitions plus the
+// makerom output being written -- region files are freed as each
+// partition is spliced and the partitions as soon as makerom
+// finishes, so neither stacks on top of that peak, and an
+// already-decrypted conversion skips the region pass entirely.
+// Measured with the host driver on real dumps (direct fd, no
+// staging copy) the work dir peaks at 2.0x the input for the
+// makerom rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
+// already-decrypted conversion), so cache 2.0x + destination
+// output 1.0x = 3.0; a pipe-backed input adds its one staged
+// input copy on top of the cache peak (the fromZip charge below
+// covers that shape for zip inputs). The NCSD streaming rebuild
+// keeps 4.0: same partitions + one partition's regions at peak
+// (2.0x direct-fd), + 1.0x staged pipe copy = 3.0x cache, + the
+// 1.0x streamed destination. fromZip adds one extracted-zip temp
+// copy of the input
 // on top of the base peak in every branch -- false once that temp
 // already exists (its bytes are already out of the free-space
 // total). threeDsRomName + useNcsdRebuild pick the NCSD rebuild
@@ -87,11 +100,13 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // The destination side is one input-sized output file -- a trimmed
 // NDS output is smaller, a rebuilt NCSD streamed to the destination
 // is the input's own size, a rebuilt CIA is about the input CIA
-// (native/jni/nds_jni.cpp:525, cia3ds_jni.cpp:1021,1122) -- and the
+// (native/jni/nds_jni.cpp:525, cia3ds_jni.cpp:1055,1164) -- and the
 // cache side takes the rest of the multiplier total: the staged
 // copies, extracted partitions and makerom output the multiplier
-// comment above counts, plus the zip temp when fromZip (a cache
-// copy, already inside that rest). A negative input size is the
+// comment above counts (region files and, after makerom, the
+// partitions are freed as consumed, so they are not on top of
+// that peak), plus the zip temp when fromZip (a cache copy,
+// already inside that rest). A negative input size is the
 // unknown sentinel (the provider reported no size): it charges
 // nothing, so the check reads Unknown and proceeds -- never a
 // fabricated 0-byte input the gate would pass as measured.
