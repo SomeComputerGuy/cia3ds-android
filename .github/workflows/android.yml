@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    branches: [nds-support, release]
+    branches: [nds-support]
     tags: ['v*']
   pull_request:
     branches: [nds-support, release]
