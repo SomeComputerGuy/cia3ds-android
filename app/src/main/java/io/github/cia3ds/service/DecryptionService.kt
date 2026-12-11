@@ -13,17 +13,16 @@ import androidx.core.app.NotificationCompat
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
+import io.github.cia3ds.jni.NdsInfo
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.isThreeDsRomName
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
-import io.github.cia3ds.util.NCSD_SPACE_HEADROOM_MULTIPLIER
-import io.github.cia3ds.util.NDS_SPACE_HEADROOM_MULTIPLIER
-import io.github.cia3ds.util.SPACE_HEADROOM_MULTIPLIER
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.spaceHeadroomMultiplier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -102,7 +101,12 @@ class DecryptionService : Service() {
                             Uri.fromFile(tmp)
                         }
                     }
-                    val ndsInfo = engine.ndsInfo(inputUri)
+                    // Dispatch rides on the sniff the UI already ran
+                    // when building the batch (BatchItem.ndsInfo):
+                    // re-sniffing here would pay a second ctrtool
+                    // extraction per DSiWare entry before preflight,
+                    // and a transient sniff failure would silently
+                    // route an NDS item to the 3DS engine.
                     val progressEmit: (Int, String) -> Unit = { pct, _ ->
                         currentPercent = pct
                         publish()
@@ -113,7 +117,7 @@ class DecryptionService : Service() {
                         publish()
                     }
                     suspend fun runEngine(): DecryptResult {
-                        val info = ndsInfo
+                        val info = item.ndsInfo
                         return if (info != null) {
                             val requestedNdsFormat = item.ndsFormat ?: ndsFormat
                             engine.processNds(
@@ -139,7 +143,15 @@ class DecryptionService : Service() {
                         this@DecryptionService,
                         item.inputSizeBytes,
                         item.output,
-                        spaceHeadroomMultiplier(item.displayName, format, ndsInfo != null),
+                        // The zip temp (when any) already exists here,
+                        // so its bytes are out of the free total and
+                        // only staged + output remain: fromZip stays
+                        // false.
+                        spaceHeadroomMultiplier(
+                            isNds = item.ndsInfo != null,
+                            threeDsRomName = item.displayName.isThreeDsRomName(),
+                            useNcsdRebuild = format.useNcsdRebuild,
+                        ),
                     )) {
                         is SpaceCheckResult.Low -> {
                             val err = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available)
@@ -292,6 +304,12 @@ data class BatchItem(
     val displayName: String,
     val inputSizeBytes: Long = 0L,
     val ndsFormat: NdsOutputFormat? = null,
+    // The UI's sniff verdict for this item, carried so dispatch and
+    // the space preflight run on it instead of re-sniffing here:
+    // non-null (family/secure/modcrypt, icon stripped) means NDS,
+    // null means the 3DS engine. The batch builder sniffs every
+    // candidate entry, so null also covers "sniffed, not NDS".
+    val ndsInfo: NdsInfo? = null,
 )
 
 sealed interface BatchSource {
@@ -319,15 +337,6 @@ sealed interface BatchState {
         val results: List<BatchResult>,
         val requestedFormat: OutputFormat,
     ) : BatchState
-}
-
-private fun spaceHeadroomMultiplier(name: String, format: OutputFormat, isNds: Boolean = false): Double {
-    if (isNds) return NDS_SPACE_HEADROOM_MULTIPLIER
-    return if (name.isThreeDsRomName() && format.useNcsdRebuild) {
-        NCSD_SPACE_HEADROOM_MULTIPLIER
-    } else {
-        SPACE_HEADROOM_MULTIPLIER
-    }
 }
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =

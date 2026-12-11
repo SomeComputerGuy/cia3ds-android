@@ -20,6 +20,30 @@ const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.0
 const val NDS_ZIP_SPACE_HEADROOM_MULTIPLIER = 3.0
 
+// The one headroom chooser, beside the constants it selects among.
+// isNds is the caller's sniff verdict for the input (never a name
+// guess where a sniff has run); fromZip means the input still sits
+// in its zip, so the extracted temp will occupy space next to the
+// staged copy and the output -- false once that temp already exists
+// (its bytes are already out of the free-space total) and for batch
+// upfront totals, which sum sequential per-item peaks.
+// threeDsRomName + useNcsdRebuild pick the NCSD rebuild multiplier.
+fun spaceHeadroomMultiplier(
+    isNds: Boolean,
+    fromZip: Boolean = false,
+    threeDsRomName: Boolean = false,
+    useNcsdRebuild: Boolean = false,
+): Double {
+    if (isNds) {
+        return if (fromZip) NDS_ZIP_SPACE_HEADROOM_MULTIPLIER else NDS_SPACE_HEADROOM_MULTIPLIER
+    }
+    return if (threeDsRomName && useNcsdRebuild) {
+        NCSD_SPACE_HEADROOM_MULTIPLIER
+    } else {
+        SPACE_HEADROOM_MULTIPLIER
+    }
+}
+
 fun checkFreeSpace(
     ctx: Context,
     inputSizeBytes: Long,
