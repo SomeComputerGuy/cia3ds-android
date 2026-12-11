@@ -33,6 +33,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -683,6 +685,61 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
     // other, above it they have room.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
+        val entryVerdicts = zipEntries.map { it.verdict }
+        val zipHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
+        val zipHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
+        val zipHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
+        val batchNoSettled = isBatch && !zipHasNds && !zipHas3ds
+        val showNdsRow = if (isBatch) zipHasNds else state.isNds()
+        val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
+        val bothRows = showThreeDsRow && showNdsRow
+        val useNdsForAction = !isBatch && showNdsRow
+        // Every job needs the bound service; single jobs
+        // run through it too. previewLoading gates the
+        // single-file sniff: until it settles, the verdict
+        // (and with it the rows, the suggested name and the
+        // pick-time charge) is not yet made. A batch whose
+        // entries all failed to settle cannot start either.
+        // Single-entry zips have no separate preview flight:
+        // their entries settled in the pick-time scan, which
+        // zipScanning above already gates.
+        val canStart = !isRunning &&
+            !previewLoading &&
+            !preparingBatch &&
+            service != null &&
+            (batchState?.value !is BatchState.Running) &&
+            !zipScanning &&
+            !batchNoSettled &&
+            when (inputMode) {
+                InputMode.SingleFile -> singleFileUri != null
+                InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
+                else -> false
+            }
+        val startAction: () -> Unit = {
+                if (isBatch) {
+                    pickOutputTree.launch(null)
+                } else {
+                    val baseName = when (inputMode) {
+                        InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
+                        InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
+                        else -> null
+                    } ?: "decrypted"
+                    val suggestedName = if (state.isNds()) {
+                        applyTemplate(outputTemplateState.value, baseName, ndsFormat)
+                    } else {
+                        applyTemplate(outputTemplateState.value, baseName, format)
+                    }
+                    pickOutputFile.launch(suggestedName)
+                }
+        }
+        val actionLabel = when {
+            isBatch && zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
+            isBatch && !zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
+            isBatch -> stringResource(R.string.batch_decrypt_all)
+            useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
+            else -> stringResource(R.string.single_save_as)
+        }
+
         val controlsContent: @Composable () -> Unit = {
             val clearInput = { resetForNewInput(); inputMode = InputMode.None }
             if (inputMode == InputMode.None) {
@@ -772,15 +829,6 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 // families; when none settled there is no row to
                 // pick from, the failure takes the label's place and
                 // start stays disabled.
-                val entryVerdicts = zipEntries.map { it.verdict }
-                val zipHasNds = entryVerdicts.any { it is NdsVerdict.Nds }
-                val zipHas3ds = entryVerdicts.any { it == NdsVerdict.NotNds }
-                val zipHasUnknown = entryVerdicts.any { it == NdsVerdict.Unknown }
-                val batchNoSettled = isBatch && !zipHasNds && !zipHas3ds
-                val showNdsRow = if (isBatch) zipHasNds else state.isNds()
-                val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
-                val bothRows = showThreeDsRow && showNdsRow
-                val useNdsForAction = !isBatch && showNdsRow
                 if (batchNoSettled) {
                     if (!zipScanning) {
                         Text(
@@ -879,95 +927,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     )
                 }
 
-                // Every job needs the bound service; single jobs
-                // run through it too. previewLoading gates the
-                // single-file sniff: until it settles, the verdict
-                // (and with it the rows, the suggested name and the
-                // pick-time charge) is not yet made. A batch whose
-                // entries all failed to settle cannot start either.
-                // Single-entry zips have no separate preview flight:
-                // their entries settled in the pick-time scan, which
-                // zipScanning above already gates.
-                val canStart = !isRunning &&
-                    !previewLoading &&
-                    !preparingBatch &&
-                    service != null &&
-                    (batchState?.value !is BatchState.Running) &&
-                    !zipScanning &&
-                    !batchNoSettled &&
-                    when (inputMode) {
-                        InputMode.SingleFile -> singleFileUri != null
-                        InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
-                        else -> false
-                    }
-                Button(
-                    enabled = canStart,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        if (isBatch) {
-                            pickOutputTree.launch(null)
-                        } else {
-                            val baseName = when (inputMode) {
-                                InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
-                                InputMode.Zip -> pickedZipName?.substringBeforeLast('.')
-                                else -> null
-                            } ?: "decrypted"
-                            val suggestedName = if (state.isNds()) {
-                                applyTemplate(outputTemplateState.value, baseName, ndsFormat)
-                            } else {
-                                applyTemplate(outputTemplateState.value, baseName, format)
-                            }
-                            pickOutputFile.launch(suggestedName)
-                        }
-                    },
-                ) {
-                    Text(
-                        when {
-                            isBatch && zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_process_all)
-                            isBatch && !zipHas3ds && zipHasNds && ndsFormat.trimmed -> stringResource(R.string.batch_trim_all)
-                            isBatch -> stringResource(R.string.batch_decrypt_all)
-                            useNdsForAction && ndsFormat.trimmed -> stringResource(R.string.single_trim_save_as)
-                            else -> stringResource(R.string.single_save_as)
-                        }
-                    )
-                }
-
-                if (preparingBatch) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text(
-                        stringResource(R.string.batch_preparing),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { runningJob?.cancel() },
-                    ) { Text(stringResource(R.string.batch_cancel)) }
-                }
-
-                if (isRunning && !isBatch) {
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { service?.cancel() },
-                    ) { Text(stringResource(R.string.single_cancel)) }
-                }
-
                 FormatFallbackWarning(requested = format, metadata = metadata)
 
-                if (!isBatch && lastResult is DecryptResult.Success && output != null) {
-                    val shareTitle = stringResource(R.string.single_share_decrypted)
-                    OutlinedButton(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = {
-                            val send = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/octet-stream"
-                                putExtra(Intent.EXTRA_STREAM, output)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            ctx.startActivity(Intent.createChooser(send, shareTitle))
-                        },
-                    ) { Text(stringResource(R.string.single_share)) }
-                }
             }
 
             Box(modifier = Modifier.fillMaxWidth())
@@ -985,33 +946,91 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     lines = (batchState?.value as? BatchState.Running)?.currentLog ?: logLines,
                     modifier = Modifier.weight(1f),
                 )
-                when (batchState?.value) {
-                    null, BatchState.Idle -> ProgressCard(
-                        percent = 0,
-                        statusMessage = "",
-                        isRunning = false,
-                        lastResult = null,
-                        idleText = stringResource(R.string.progress_ready),
-                    )
-                    else -> BatchStateBlock(
-                        state = batchState?.value,
-                        onCancel = { service?.cancel() },
-                    )
-                }
+                BatchStateBlock(state = batchState?.value)
             } else {
                 LogPanel(
                     lines = logLines,
                     modifier = Modifier.weight(1f),
                 )
-                ProgressCard(
-                    percent = percent,
-                    statusMessage = if (isRunning) status.ifEmpty { "Working…" } else status,
-                    isRunning = isRunning,
-                    lastResult = lastResult,
-                    idleText = stringResource(
-                        if (inputMode == InputMode.None) R.string.progress_pick_file else R.string.progress_ready,
-                    ),
+            }
+        }
+        // The bar along the bottom is the start button and the
+        // progress in one: tap it to start, it fills while the job
+        // runs and says how the job ended. The icon at its right
+        // cancels a running job and shares a finished single output.
+        val actionBar: @Composable () -> Unit = {
+            val bs = batchState?.value
+            val scheme = MaterialTheme.colorScheme
+            val pill: ProgressPillState = when {
+                bs is BatchState.Running -> ProgressPillState(
+                    fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
+                    fillColor = scheme.primary,
+                    label = stringResource(R.string.batch_progress, bs.index + 1, bs.total) +
+                        " · ${bs.currentPercent}% · ${bs.currentName}",
                 )
+                preparingBatch -> ProgressPillState(0f, scheme.primary, stringResource(R.string.batch_preparing))
+                isRunning -> ProgressPillState(
+                    fill = percent.coerceIn(0, 100) / 100f,
+                    fillColor = scheme.primary,
+                    label = if (status.isNotEmpty()) "$percent% · $status" else "$percent%",
+                )
+                isBatch && bs is BatchState.Done -> {
+                    val ok = bs.results.count { it.result is DecryptResult.Success }
+                    val skipped = bs.results.count { it.result is DecryptResult.AlreadyDecrypted }
+                    val failed = bs.results.size - ok - skipped
+                    ProgressPillState(
+                        fill = 1f,
+                        fillColor = if (failed > 0) scheme.error else scheme.primary,
+                        label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
+                        onClick = startAction.takeIf { canStart },
+                    )
+                }
+                !isBatch && lastResult is DecryptResult.Success ->
+                    ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done), startAction.takeIf { canStart })
+                !isBatch && lastResult is DecryptResult.AlreadyDecrypted ->
+                    ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted), startAction.takeIf { canStart })
+                !isBatch && lastResult is DecryptResult.Failure ->
+                    ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed), startAction.takeIf { canStart })
+                inputMode == InputMode.None ->
+                    ProgressPillState(0f, scheme.primary, stringResource(R.string.progress_pick_file))
+                else -> ProgressPillState(
+                    fill = 0f,
+                    fillColor = scheme.primary,
+                    label = actionLabel,
+                    onClick = startAction.takeIf { canStart },
+                    isButton = true,
+                )
+            }
+            val cancellable = bs is BatchState.Running || preparingBatch || isRunning
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ProgressPill(pill, modifier = Modifier.weight(1f))
+                if (cancellable) {
+                    IconButton(onClick = {
+                        if (preparingBatch) runningJob?.cancel() else service?.cancel()
+                    }) {
+                        Icon(Icons.Filled.Stop, contentDescription = stringResource(R.string.single_cancel))
+                    }
+                } else {
+                    val shareTitle = stringResource(R.string.single_share_decrypted)
+                    val shareUri = output.takeIf { !isBatch && lastResult is DecryptResult.Success }
+                    IconButton(
+                        enabled = shareUri != null,
+                        onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/octet-stream"
+                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            ctx.startActivity(Intent.createChooser(send, shareTitle))
+                        },
+                    ) {
+                        Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.single_share))
+                    }
+                }
             }
         }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
@@ -1030,11 +1049,17 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 }
             }
         }
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
         if (singleColumn) {
             Column(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                    .fillMaxWidth()
+                    .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 // A batch zip stacks both format rows and the zip
@@ -1058,8 +1083,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         } else {
             Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                    .fillMaxWidth()
+                    .weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 controlsCard(
@@ -1076,6 +1101,8 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     statusLogContent()
                 }
             }
+        }
+        actionBar()
         }
     }
 
@@ -1334,53 +1361,18 @@ private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMeta
 }
 
 @Composable
-private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
+private fun BatchStateBlock(state: BatchState?) {
     val ctx = LocalContext.current
     when (state) {
         null, BatchState.Idle -> {}
         BatchState.Cancelled -> {
             Text(stringResource(R.string.single_cancelled))
         }
-        is BatchState.Running -> {
-            Text(
-                stringResource(R.string.batch_overall_progress) + ": " +
-                    stringResource(R.string.batch_progress, state.index + 1, state.total),
-                fontWeight = FontWeight.Medium,
-            )
-            LinearProgressIndicator(
-                progress = { (state.index.toFloat() / state.total.coerceAtLeast(1)) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Text(
-                stringResource(R.string.batch_file_progress) + ": ${state.currentName}",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            val runningMeta = state.currentMetadata
-            val runningSubtitle = runningMeta.subtitleText()
-            if (runningSubtitle.isNotEmpty()) {
-                Text(
-                    runningSubtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            LinearProgressIndicator(
-                progress = { (state.currentPercent.coerceIn(0, 100)) / 100f },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            OutlinedButton(
-                onClick = onCancel,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(stringResource(R.string.batch_cancel)) }
-        }
+        is BatchState.Running -> {}
         is BatchState.Done -> {
             val ok = state.results.count { it.result is DecryptResult.Success }
             val skipped = state.results.count { it.result is DecryptResult.AlreadyDecrypted }
             val failed = state.results.size - ok - skipped
-            Text(
-                stringResource(R.string.batch_done_summary, ok, skipped, failed),
-                fontWeight = FontWeight.Medium,
-            )
             state.results.forEach { r ->
                 val color = when (r.result) {
                     is DecryptResult.Success -> MaterialTheme.colorScheme.onSurface

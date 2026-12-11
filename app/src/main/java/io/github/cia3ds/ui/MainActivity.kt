@@ -232,6 +232,10 @@ private fun LogMenu() {
     }
 }
 
+// Shorter than the 64dp Material default: the landscape handheld
+// screen has little height to spare.
+private val TOP_BAR_HEIGHT = 48.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
@@ -241,12 +245,13 @@ private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
                 Image(
                     painter = painterResource(R.drawable.app_logo),
                     contentDescription = null,
-                    modifier = Modifier.size(32.dp).clip(CircleShape),
+                    modifier = Modifier.size(28.dp).clip(CircleShape),
                 )
-                Spacer(Modifier.width(12.dp))
-                Text(stringResource(R.string.app_name))
+                Spacer(Modifier.width(10.dp))
+                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium)
             }
         },
+        expandedHeight = TOP_BAR_HEIGHT,
         actions = {
             LogMenu()
             IconButton(onClick = onSettings) {
@@ -269,7 +274,8 @@ private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
 @Composable
 private fun SubScreenTopBar(titleRes: Int, onBack: () -> Unit) {
     TopAppBar(
-        title = { Text(stringResource(titleRes)) },
+        title = { Text(stringResource(titleRes), style = MaterialTheme.typography.titleMedium) },
+        expandedHeight = TOP_BAR_HEIGHT,
         navigationIcon = {
             IconButton(onClick = onBack) {
                 Icon(

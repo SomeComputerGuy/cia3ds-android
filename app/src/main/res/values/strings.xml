@@ -115,5 +115,6 @@
         <item quantity="other">%1$d files inside</item>
     </plurals>
     <string name="progress_pick_file">Pick a file to start</string>
-    <string name="progress_ready">Ready</string>
+    <string name="progress_done">Done</string>
+    <string name="progress_failed">Failed</string>
 </resources>

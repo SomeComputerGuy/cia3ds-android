@@ -3,6 +3,7 @@ package io.github.cia3ds.ui
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,67 +17,69 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.cia3ds.jni.DecryptResult
+
+// What the bottom bar shows: how full it is and in which colour,
+// its one line of text, and what a tap does (null: not tappable).
+// isButton draws it as a filled start button instead of a track.
+class ProgressPillState(
+    val fill: Float,
+    val fillColor: Color,
+    val label: String,
+    val onClick: (() -> Unit)? = null,
+    val isButton: Boolean = false,
+)
 
 @Composable
-fun ProgressCard(
-    percent: Int,
-    statusMessage: String,
-    isRunning: Boolean,
-    lastResult: DecryptResult?,
-    modifier: Modifier = Modifier,
-    idleText: String = "Ready",
-) {
-    val targetFraction = (percent.coerceIn(0, 100)) / 100f
+fun ProgressPill(state: ProgressPillState, modifier: Modifier = Modifier) {
     val animated by animateFloatAsState(
-        targetValue = targetFraction,
+        targetValue = state.fill.coerceIn(0f, 1f),
         animationSpec = tween(durationMillis = 300),
-        label = "decryptProgress",
+        label = "progressFill",
     )
-
-    // One rounded pill that is always on screen: it fills left to
-    // right with the job and its single line of text says where things
-    // stand -- idleText while idle ("Pick a file to start" or "Ready"), "42% · <step>" while running, the
-    // outcome when the job ends (then the pill is full in that
-    // outcome's colour).
     val scheme = MaterialTheme.colorScheme
-    val (fillColor, fill, label) = when {
-        lastResult is DecryptResult.Success -> Triple(scheme.primary, 1f, "Done")
-        lastResult is DecryptResult.AlreadyDecrypted -> Triple(scheme.tertiary, 1f, "Already decrypted")
-        lastResult is DecryptResult.Failure -> Triple(
-            scheme.error,
-            1f,
-            if (statusMessage.isNotEmpty()) "Failed · $statusMessage" else "Failed",
-        )
-        isRunning -> Triple(
-            scheme.primary,
-            animated,
-            if (statusMessage.isNotEmpty()) "$percent% · $statusMessage" else "$percent%",
-        )
-        else -> Triple(scheme.primary, 0f, idleText)
+    val enabledButton = state.isButton && state.onClick != null
+    val track = when {
+        enabledButton -> scheme.primary
+        state.isButton -> scheme.onSurface.copy(alpha = 0.12f)
+        else -> scheme.surfaceVariant
     }
-
+    val textColor = when {
+        enabledButton -> scheme.onPrimary
+        state.isButton -> scheme.onSurface.copy(alpha = 0.38f)
+        else -> scheme.onSurface
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(40.dp)
             .clip(RoundedCornerShape(percent = 50))
-            .background(scheme.surfaceVariant),
+            .background(track)
+            .then(
+                if (state.onClick != null) {
+                    Modifier.clickable(role = Role.Button, onClick = state.onClick)
+                } else {
+                    Modifier
+                }
+            ),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(fill)
-                .background(fillColor.copy(alpha = 0.35f)),
-        )
+        if (!state.isButton) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(animated)
+                    .background(state.fillColor.copy(alpha = 0.35f)),
+            )
+        }
         Text(
-            text = label,
+            text = state.label,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = scheme.onSurface,
+            color = textColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
