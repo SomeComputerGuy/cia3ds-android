@@ -32,8 +32,10 @@ int makerom_main(int argc, char *argv[]);
 #include "argv.h"
 #include "cancel_flag.h"
 #include "copy_file.h"
+#include "io_util.h"
 #include "jni_util.h"
 #include "metadata_sniff.h"
+#include "ncsd_header.h"
 #include "stdout_capture.h"
 
 int ctrtool_main(int argc, char *argv[], char *envp[]);
@@ -59,32 +61,6 @@ enum class CiaKind {
     Patch = 4,
     TWL = 5,
     Unknown = 6,
-};
-
-struct SeedFetcher {
-    JNIEnv *env;
-    jobject callback;
-    jmethodID onFetch;
-
-    std::string fetch(const std::string &tid_hex) const {
-        std::string out;
-        if (!callback || !onFetch) return out;
-        jstring jtid = env->NewStringUTF(tid_hex.c_str());
-        jbyteArray jbytes = (jbyteArray)env->CallObjectMethod(callback, onFetch, jtid);
-        env->DeleteLocalRef(jtid);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            return out;
-        }
-        if (!jbytes) return out;
-        jsize n = env->GetArrayLength(jbytes);
-        if (n > 0) {
-            out.resize((size_t)n);
-            env->GetByteArrayRegion(jbytes, 0, n, (jbyte *)out.data());
-        }
-        env->DeleteLocalRef(jbytes);
-        return out;
-    }
 };
 
 std::string try_fd_path(int inFd, int &out_dup_fd) {
@@ -190,45 +166,31 @@ struct Partition {
     uint32_t content_id;
 };
 
-bool pread_full_at(int fd, void *buf, size_t n, off_t off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = pread(fd, p + got, n - got, off + (off_t)got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return false;
-        got += (size_t)r;
-    }
-    return true;
-}
-
-uint32_t rd_u32_le_at(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
-         | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
-                           std::vector<Partition> &out) {
+                           std::vector<Partition> &out,
+                           const CopyOptions &opts = {}) {
     int fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
     if (fd < 0) return false;
     uint8_t hdr[0x100];
-    bool hdr_ok = pread_full_at(fd, hdr, sizeof(hdr), 0x100);
-    if (!hdr_ok || memcmp(hdr, "NCSD", 4) != 0) { close(fd); return false; }
-    uint32_t block_size = (uint32_t)0x200u << hdr[0x8E];
+    NcsdHeader ncsd;
+    if (!pread_full(fd, hdr, sizeof(hdr), 0x100) || !parse_ncsd_header(hdr, ncsd)) {
+        close(fd);
+        return false;
+    }
     bool any = false;
     bool failed = false;
     for (int i = 0; i < 8; ++i) {
-        uint32_t blk_off  = rd_u32_le_at(hdr + 0x20 + i * 8 + 0);
-        uint32_t blk_size = rd_u32_le_at(hdr + 0x20 + i * 8 + 4);
+        uint32_t blk_off  = ncsd.partitions[i].offset_blocks;
+        uint32_t blk_size = ncsd.partitions[i].size_blocks;
         if (blk_size == 0) continue;
-        uint64_t off = (uint64_t)blk_off * block_size;
-        uint64_t len = (uint64_t)blk_size * block_size;
+        uint64_t off = (uint64_t)blk_off * ncsd.block_size;
+        uint64_t len = (uint64_t)blk_size * ncsd.block_size;
         char name[32];
         snprintf(name, sizeof(name), "c.%04x.%08x", i, i);
         std::string dst = contents_dir + "/" + name;
         CopyOutcome copy_out;
-        if (!copy_range_to_path(fd, off, len, dst, copy_out)) { failed = true; break; }
+        if (!copy_range_to_path(fd, off, len, dst, copy_out, opts)) { failed = true; break; }
         Partition p;
         p.path = dst;
         p.slot = i;
@@ -263,10 +225,11 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
 
     struct stat src_st{};
     uint8_t hdr[0x100];
+    NcsdHeader ncsd;
     bool header_ok = fstat(src_fd, &src_st) == 0
                   && src_st.st_size >= 0x200
-                  && pread_full_at(src_fd, hdr, sizeof(hdr), 0x100)
-                  && memcmp(hdr, "NCSD", 4) == 0;
+                  && pread_full(src_fd, hdr, sizeof(hdr), 0x100)
+                  && parse_ncsd_header(hdr, ncsd);
     if (!header_ok) {
         out.error = EIO;
         out.phase = CopyPhase::Read;
@@ -281,17 +244,14 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
         const Partition *partition;
     };
     std::vector<Region> regions;
-    uint32_t block_size = static_cast<uint32_t>(0x200u) << hdr[0x8E];
     for (const auto &partition : partitions) {
-        const uint8_t *entry = nullptr;
         uint64_t offset = 0;
         uint64_t size = 0;
         if (partition.slot >= 0 && partition.slot < 8) {
-            entry = hdr + 0x20 + partition.slot * 8;
-            offset = static_cast<uint64_t>(rd_u32_le_at(entry)) * block_size;
-            size = static_cast<uint64_t>(rd_u32_le_at(entry + 4)) * block_size;
+            offset = (uint64_t)ncsd.partitions[partition.slot].offset_blocks * ncsd.block_size;
+            size = (uint64_t)ncsd.partitions[partition.slot].size_blocks * ncsd.block_size;
         }
-        if (!entry || size == 0 || offset > out.total || size > out.total - offset) {
+        if (size == 0 || offset > out.total || size > out.total - offset) {
             out.error = EIO;
             out.phase = CopyPhase::Read;
             close(src_fd);
@@ -357,7 +317,8 @@ bool stream_rebuilt_ncsd_to_fd(const std::string &input_path,
 
 bool splice_region(const std::string &part_path,
                    uint64_t dst_offset,
-                   const std::string &src_path) {
+                   const std::string &src_path,
+                   const CopyOptions &opts = {}) {
     int src = open(src_path.c_str(), O_RDONLY | O_LARGEFILE | O_CLOEXEC);
     if (src < 0) return false;
     int dst = open(part_path.c_str(), O_WRONLY | O_LARGEFILE | O_CLOEXEC);
@@ -370,7 +331,7 @@ bool splice_region(const std::string &part_path,
         close(src); close(dst); return false;
     }
     CopyOutcome out;
-    bool ok = copy_fd_to_fd(src, dst, out);
+    bool ok = copy_fd_to_fd(src, dst, out, opts);
     close(src);
     close(dst);
     return ok;
@@ -392,10 +353,7 @@ bool read_ncch_regions(const std::string &part_path, NcchRegions &out) {
     fclose(f);
     if (got != sizeof(hdr)) return false;
     auto rd_u32 = [&](size_t off) -> uint32_t {
-        return (uint32_t)hdr[off]
-             | ((uint32_t)hdr[off+1] << 8)
-             | ((uint32_t)hdr[off+2] << 16)
-             | ((uint32_t)hdr[off+3] << 24);
+        return rd_u32_le(hdr + off);
     };
     uint32_t exhdr_size_field = rd_u32(0x180);
     uint32_t exefs_blk_off    = rd_u32(0x1A0);
@@ -540,7 +498,7 @@ bool parse_exefs_icon(const std::string &exefs_path,
     int fd = open(exefs_path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     uint8_t header[0x200];
-    bool ok = pread_full_at(fd, header, sizeof(header), 0);
+    bool ok = pread_full(fd, header, sizeof(header), 0);
     if (!ok) { close(fd); return false; }
     uint64_t icon_off = 0, icon_size = 0;
     bool found = false;
@@ -550,15 +508,15 @@ bool parse_exefs_icon(const std::string &exefs_path,
         memcpy(nm, e, 8);
         nm[8] = '\0';
         if (strncmp(nm, "icon", 8) == 0) {
-            icon_off  = rd_u32_le_at(e + 0x08);
-            icon_size = rd_u32_le_at(e + 0x0C);
+            icon_off  = rd_u32_le(e + 0x08);
+            icon_size = rd_u32_le(e + 0x0C);
             found = true;
             break;
         }
     }
     if (!found || icon_size < kSmdhSize) { close(fd); return false; }
     std::vector<uint8_t> smdh(kSmdhSize);
-    ok = pread_full_at(fd, smdh.data(), kSmdhSize, (off_t)(0x200 + icon_off));
+    ok = pread_full(fd, smdh.data(), kSmdhSize, 0x200 + icon_off);
     close(fd);
     if (!ok) return false;
     if (memcmp(smdh.data(), "SMDH", 4) != 0) return false;
@@ -593,12 +551,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     ProgressReporter progress = progress_reporter(env, progressCallback);
     LogSink sink = log_sink(env, logCallback);
-    SeedFetcher seedFetcher{env, seedFetcherCallback, nullptr};
-    if (seedFetcherCallback) {
-        jclass cls = env->GetObjectClass(seedFetcherCallback);
-        seedFetcher.onFetch = env->GetMethodID(cls, "onFetch", "(Ljava/lang/String;)[B");
-        env->DeleteLocalRef(cls);
-    }
+    SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
     LocalFrameGuard _frame{env, 64};
 
@@ -613,11 +566,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         return g_cancel.load(std::memory_order_relaxed);
     };
 
-    std::string work_for_cleanup;
     auto bail_if_cancelled = [&]() -> bool {
         if (!cancelled()) return false;
         sink.emit("Cancelled by user.");
-        if (!work_for_cleanup.empty()) rmtree(work_for_cleanup);
         return true;
     };
 
@@ -640,12 +591,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         emit_workdir_help();
         return 1;
     }
-    work_for_cleanup = work;
+    WorkGuard work_guard{work};
 
     std::string input_path  = work + "/input.bin";
     std::string output_path = work + "/output.bin";
     std::string contents_dir = work + "/contents";
     std::string log_path = work + "/tool.log";
+    std::string input_path_for_tools;
     if (!make_dir_p(contents_dir)) {
         sink.emitf("ERR: cannot create contents dir %s", contents_dir.c_str());
         emit_workdir_help();
@@ -682,11 +634,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * failed. */
     if (sniffed_ok && sniffed.is_twl_cia) {
         sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
-        rmtree(work);
         return 25;
     }
 
-    if (info.already_decrypted) {
+    /* Both already-decrypted exits copy the input to the output the
+     * same way; only the source differs (the picked fd before
+     * staging, the staged file after the ctrtool fallback). The work
+     * dir is removed by work_guard on every exit. */
+    auto finish_already_decrypted = [&](bool from_staged_path) -> jint {
         sink.emit("input is already decrypted; copying input to output");
         CopyOutcome copy_out;
         CopyOptions copy_opts;
@@ -695,23 +650,25 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         copy_opts.progress = [&](int pct) {
             progress.post(pct, "Copying input to output");
         };
-        if (!copy_fd_to_fd(inFd, outFd, copy_out, copy_opts)) {
+        bool ok = from_staged_path
+            ? copy_path_to_fd(input_path_for_tools, outFd, copy_out, copy_opts)
+            : copy_fd_to_fd(inFd, outFd, copy_out, copy_opts);
+        if (!ok) {
             if (copy_out.cancelled) {
                 sink.emit("Cancelled by user.");
-                rmtree(work);
                 return 13;
             }
             emit_copy_error(sink, "copy of input to output fd", copy_out, true);
             return 4;
         }
         progress.post(100, "Already decrypted; nothing to do.");
-        rmtree(work);
         return 10;
-    }
+    };
+
+    if (info.already_decrypted) return finish_already_decrypted(false);
 
     FdGuard fd_guard;
 
-    std::string input_path_for_tools;
     {
         int dup_fd = -1;
         std::string p = try_fd_path(inFd, dup_fd);
@@ -731,7 +688,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             if (!copy_fd_to_path(inFd, input_path, copy_out, copy_opts)) {
                 if (copy_out.cancelled) {
                     sink.emit("Cancelled by user.");
-                    rmtree(work);
                     return 13;
                 }
                 emit_copy_error(sink, "staging input to work file", copy_out, false);
@@ -767,7 +723,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             sink.emit("  - The file is not a Nintendo 3DS CIA/3DS/CCI at all.");
             sink.emit("  - The file is corrupt or truncated.");
             sink.emit("Pick a still-encrypted .cia, .3ds or .cci and try again.");
-            rmtree(work);
             return 12;
         }
 
@@ -776,7 +731,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
          * it must not enter the NCCH pipeline below either. */
         if (is_twl_title_id_hex(info.title_id)) {
             sink.emit("ERR: this is a DSiWare CIA; it is decrypted as a DS/DSi title, not as a 3DS title.");
-            rmtree(work);
             return 25;
         }
     }
@@ -797,35 +751,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
-    if (info.already_decrypted) {
-        sink.emit("input is already decrypted; copying input to output");
-        CopyOutcome copy_out;
-        CopyOptions copy_opts;
-        copy_opts.flush = true;
-        copy_opts.cancelled = cancelled;
-        copy_opts.progress = [&](int pct) {
-            progress.post(pct, "Copying input to output");
-        };
-        if (!copy_path_to_fd(input_path_for_tools, outFd, copy_out, copy_opts)) {
-            if (copy_out.cancelled) {
-                sink.emit("Cancelled by user.");
-                rmtree(work);
-                return 13;
-            }
-            emit_copy_error(sink, "copy of input to output fd", copy_out, true);
-            return 4;
-        }
-        progress.post(100, "Already decrypted; nothing to do.");
-        rmtree(work);
-        return 10;
-    }
+    if (info.already_decrypted) return finish_already_decrypted(true);
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
     std::vector<Partition> partitions;
     if (info.is_3ds) {
         sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
-        if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions)) {
+        CopyOptions carve_opts;
+        carve_opts.cancelled = cancelled;
+        if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions, carve_opts)) {
+            if (cancelled()) {
+                sink.emit("Cancelled by user.");
+                return 13;
+            }
             sink.emit("ERR: could not carve NCCH partitions from this NCSD (.3ds/.cci) file.");
             sink.emit("Most common reasons:");
             sink.emit("  - The file is corrupt or truncated (incomplete dump).");
@@ -1010,15 +949,21 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             jobs[2] = { true, reg.romfs_off, rf_path, "romfs" };
         }
 
+        CopyOptions splice_opts;
+        splice_opts.cancelled = cancelled;
         std::array<std::thread, 3> threads;
         std::array<bool, 3> results{ true, true, true };
         for (int i = 0; i < 3; ++i) {
             if (!jobs[i].needed) continue;
             threads[i] = std::thread([&, i]() {
-                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path);
+                results[i] = splice_region(p.path, jobs[i].dst_offset, jobs[i].src_path, splice_opts);
             });
         }
         for (auto &t : threads) if (t.joinable()) t.join();
+        if (cancelled()) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
 
         for (int i = 0; i < 3; ++i) {
             if (jobs[i].needed && !results[i]) {
@@ -1065,7 +1010,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
         sink.emit("META: format_actual=ncsd");
         progress.post(100, "Done");
-        rmtree(work);
         return 0;
     }
 
@@ -1147,11 +1091,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     if (!copy_path_to_fd(final_input, outFd, copy_out, copy_opts)) {
         if (copy_out.cancelled) {
             sink.emit("Cancelled by user.");
-            rmtree(work);
             return 13;
         }
         emit_copy_error(sink, "copy of result to caller fd", copy_out, true);
-        rmtree(work);
         return 8;
     }
     {
@@ -1161,7 +1103,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         }
     }
 
-    rmtree(work);
     progress.post(100, "Done");
     return 0;
 }
@@ -1181,12 +1122,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         return nullptr;
     }
 
-    SeedFetcher seedFetcher{env, seedFetcherCallback, nullptr};
-    if (seedFetcherCallback) {
-        jclass cls = env->GetObjectClass(seedFetcherCallback);
-        seedFetcher.onFetch = env->GetMethodID(cls, "onFetch", "(Ljava/lang/String;)[B");
-        env->DeleteLocalRef(cls);
-    }
+    SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
+
+    /* Clear the cancel flag like the job entry points, so a cancel
+     * left over from a previous job cannot fail this preview's carve
+     * and a cancel during it is observed. */
+    g_cancel.store(false, std::memory_order_relaxed);
 
     SniffedMetadata sniffed;
     if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) return nullptr;
@@ -1226,7 +1167,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     bool use_n = !sniffed.is_3ds;
     if (sniffed.is_3ds) {
         std::vector<Partition> parts;
-        if (!carve_ncsd_partitions(input_for_tools, work, parts) || parts.empty()) {
+        CopyOptions carve_opts;
+        carve_opts.cancelled = [&]() {
+            return g_cancel.load(std::memory_order_relaxed);
+        };
+        if (!carve_ncsd_partitions(input_for_tools, work, parts, carve_opts) || parts.empty()) {
             return nullptr;
         }
         ncch_input = parts[0].path;
@@ -1286,11 +1231,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         env->DeleteLocalRef(arr);
     }
     return result;
-}
-
-extern "C" JNIEXPORT jstring JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeVersion(JNIEnv *env, jobject /*thiz*/) {
-    return env->NewStringUTF("cia3ds 1.0.0 (ctrtool+makerom)");
 }
 
 extern "C" JNIEXPORT void JNICALL

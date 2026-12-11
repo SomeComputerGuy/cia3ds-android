@@ -132,6 +132,67 @@ inline LogSink log_sink(JNIEnv *env, jobject callback) {
     return sink;
 }
 
+struct SeedFetcher {
+    JNIEnv *env;
+    jobject callback;
+    jmethodID onFetch;
+
+    std::string fetch(const std::string &tid_hex) const {
+        std::string out;
+        if (!callback || !onFetch) return out;
+        jstring jtid = env->NewStringUTF(tid_hex.c_str());
+        if (!jtid) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return out;
+        }
+        jbyteArray jbytes = (jbyteArray)env->CallObjectMethod(callback, onFetch, jtid);
+        env->DeleteLocalRef(jtid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (jbytes) env->DeleteLocalRef(jbytes);
+            return out;
+        }
+        if (!jbytes) return out;
+        jsize n = env->GetArrayLength(jbytes);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(jbytes);
+            return out;
+        }
+        if (n > 0) {
+            out.resize((size_t)n);
+            env->GetByteArrayRegion(jbytes, 0, n, (jbyte *)out.data());
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                out.clear();
+            }
+        }
+        env->DeleteLocalRef(jbytes);
+        return out;
+    }
+};
+
+inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
+    SeedFetcher fetcher{env, callback, nullptr};
+    if (callback) {
+        jclass cls = env->GetObjectClass(callback);
+        if (!cls) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetObjectClass for onFetch failed");
+            return fetcher;
+        }
+        fetcher.onFetch = env->GetMethodID(cls, "onFetch", "(Ljava/lang/String;)[B");
+        if (!fetcher.onFetch && env->ExceptionCheck()) {
+            env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetMethodID onFetch failed");
+        }
+        env->DeleteLocalRef(cls);
+    }
+    return fetcher;
+}
+
 inline bool make_dir_p(const std::string &path) {
     if (path.empty()) return true;
     if (mkdir(path.c_str(), 0700) == 0) return true;

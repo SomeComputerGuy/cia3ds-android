@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
+import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
 import kotlinx.coroutines.CancellationException
@@ -62,11 +63,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         log: NativeLogCallback?,
     ): Int
 
-    private external fun nativeVersion(): String
-
     private external fun nativeCancel()
 
-    fun version(): String = nativeVersion()
+    // The engine version is the app version, so it cannot drift from
+    // the release the user installed.
+    fun version(): String = "cia3ds ${BuildConfig.VERSION_NAME} (ctrtool+makerom)"
 
     fun cancel() {
         runCatching { nativeCancel() }
