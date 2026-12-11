@@ -148,9 +148,9 @@ class DecryptionService : Service() {
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
-            batchLog.finish(failedResults) { ok, skipped, failed ->
+            batchLog.finish(failedResults, { ok, skipped, failed ->
                 getString(R.string.batch_done_summary, ok, skipped, failed)
-            }
+            })
             _state.value = BatchState.Done(
                 failedResults,
                 format,
@@ -189,9 +189,9 @@ class DecryptionService : Service() {
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
                 val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
                 batchLog.append("ERR: failed to load native engine: ${t.message}")
-                val summary = batchLog.finish(failedResults) { ok, skipped, failed ->
+                val summary = batchLog.finish(failedResults, { ok, skipped, failed ->
                     getString(R.string.batch_done_summary, ok, skipped, failed)
-                }
+                })
                 LogStream.start(this@DecryptionService)
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
                 summary.forEach { LogStream.append(it) }
@@ -224,19 +224,40 @@ class DecryptionService : Service() {
                     LogStream.append("")
                     LogStream.append("== ${index + 1}/${items.size} ${item.displayName} ==")
                     batchLog.beginItem(index, items.size, item.displayName)
-                    val currentLog = mutableListOf<String>()
+                    // An ArrayDeque, not a list: at the per-file cap
+                    // each new line evicts the oldest with
+                    // removeFirst() instead of shifting the whole
+                    // retained log.
+                    val currentLog = ArrayDeque<String>()
                     // One line, three homes: this item's log (the
                     // BatchResult and the single-job mirror), the
                     // whole-batch log published in BatchState, and
                     // -- at the call sites below -- the log file.
+                    var logVersion = 0
                     fun addLog(line: String) {
                         currentLog += line
+                        logVersion++
                         batchLog.append(line)
                     }
                     var currentPercent = 0
                     var currentStatus = ""
                     var lastNotifiedPercent = 0
                     var currentMetadata = DecryptMetadata()
+                    // The last published list snapshots, reused
+                    // while the thing they copy has not changed:
+                    // batchLog.snapshot already returns its cached
+                    // instance until a line is appended, and the
+                    // finished results and this item's log only
+                    // change at an append (results grows between
+                    // items, the log by logVersion). Reusing the
+                    // instances means a progress-only publish copies
+                    // nothing and StateFlow/Compose equality on the
+                    // unchanged lists short-circuits, instead of
+                    // deep-comparing the whole batch log per tick.
+                    var publishedResults: List<BatchResult>? = null
+                    var publishedResultsSize = -1
+                    var publishedLog: List<String>? = null
+                    var publishedLogVersion = -1
                     fun publish() {
                         // A cancelled job must never resurrect Running:
                         // cancel() leaves the state to this job's own
@@ -244,12 +265,28 @@ class DecryptionService : Service() {
                         // from a native call that is finishing under the
                         // NonCancellable shield land here first.
                         if (!thisJob.isActive) return
+                        val finished = if (results.size == publishedResultsSize) {
+                            publishedResults!!
+                        } else {
+                            results.toList().also {
+                                publishedResults = it
+                                publishedResultsSize = results.size
+                            }
+                        }
+                        val log = if (logVersion == publishedLogVersion) {
+                            publishedLog!!
+                        } else {
+                            currentLog.toList().also {
+                                publishedLog = it
+                                publishedLogVersion = logVersion
+                            }
+                        }
                         _state.value = BatchState.Running(
                             index = index,
                             total = items.size,
                             currentName = item.displayName,
-                            finishedSoFar = results.toList(),
-                            currentLog = currentLog.toList(),
+                            finishedSoFar = finished,
+                            currentLog = log,
                             batchLog = batchLog.snapshot,
                             currentPercent = currentPercent,
                             currentMetadata = currentMetadata,
@@ -452,9 +489,17 @@ class DecryptionService : Service() {
                             updates.collect { upd ->
                                 when (upd) {
                                     is DecryptUpdate.Progress -> {
+                                        // The native side posts per
+                                        // chunk (~256 KiB); only a
+                                        // percent or message change
+                                        // is worth a state publish.
+                                        // The notification below
+                                        // already gated on percent.
+                                        val changed = upd.percent != currentPercent ||
+                                            (upd.message.isNotEmpty() && upd.message != currentStatus)
                                         currentPercent = upd.percent
                                         if (upd.message.isNotEmpty()) currentStatus = upd.message
-                                        publish()
+                                        if (changed) publish()
                                         if (upd.percent != lastNotifiedPercent) {
                                             lastNotifiedPercent = upd.percent
                                             updateNotification(items.size, index, failed, upd.percent)
@@ -462,7 +507,7 @@ class DecryptionService : Service() {
                                     }
                                     is DecryptUpdate.Log -> {
                                         addLog(upd.line)
-                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeAt(0)
+                                        if (currentLog.size > MAX_PER_FILE_LOG) currentLog.removeFirst()
                                         publish()
                                     }
                                     is DecryptUpdate.Metadata -> {
@@ -585,8 +630,29 @@ class DecryptionService : Service() {
                     LogStream.append("== batch item ${index + 1} result: $r ==")
                     ensureActive()
                 }
-                val summary = batchLog.finish(results.toList()) { ok, skipped, failed ->
+                val summary = batchLog.finish(results.toList(), { ok, skipped, failed ->
                     getString(R.string.batch_done_summary, ok, skipped, failed)
+                }) { r ->
+                    // The single view's format/trim fallback
+                    // notices, per item: a batch success saved as
+                    // .cia instead of the requested rebuild format,
+                    // or saved untrimmed, must not read as plain ok
+                    // in the summary. Same conditions as
+                    // FormatFallbackWarning in the UI.
+                    if (r.result !is DecryptResult.Success) {
+                        emptyList()
+                    } else {
+                        buildList {
+                            if (r.metadata.actualFormat == ActualFormat.Cia &&
+                                format.useNcsdRebuild
+                            ) {
+                                add(getString(R.string.single_format_fallback, format.extension))
+                            }
+                            if (r.metadata.trimFallback) {
+                                add(getString(R.string.single_trim_fallback))
+                            }
+                        }
+                    }
                 }
                 summary.forEach { LogStream.append(it) }
                 LogStream.stop()
@@ -604,7 +670,7 @@ class DecryptionService : Service() {
                 batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
-                _state.value = BatchState.Cancelled(batchLog.snapshot)
+                _state.value = BatchState.Cancelled(batchLog.snapshot, items.size)
                 stopForegroundCompat()
                 throw e
             } catch (t: Throwable) {
@@ -665,7 +731,7 @@ class DecryptionService : Service() {
                     // it already settled Cancelled above, so this
                     // branch is not taken a second time.)
                     unfinishedItems(items, completedCount.get()).forEach { deleteOutput(it) }
-                    _state.value = BatchState.Cancelled(running.batchLog)
+                    _state.value = BatchState.Cancelled(running.batchLog, running.total)
                     stopForegroundCompat()
                     stopSelf()
                 }
@@ -876,8 +942,14 @@ data class BatchResult(
 sealed interface BatchState {
     data object Idle : BatchState
     // Carries the batch log up to the cancel, so a cancelled
-    // batch keeps its log on screen like a finished one does.
-    data class Cancelled(val batchLog: List<String> = emptyList()) : BatchState
+    // batch keeps its log on screen like a finished one does, and
+    // the total, so the UI can tell a single cancel from a batch
+    // cancel after relaunch (when no input is loaded to say which
+    // it was).
+    data class Cancelled(
+        val batchLog: List<String> = emptyList(),
+        val total: Int = 0,
+    ) : BatchState
     data class Running(
         val index: Int,
         val total: Int,

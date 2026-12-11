@@ -349,8 +349,21 @@ class Cia3ds private constructor(private val appCtx: Context) {
         call: suspend (progressEmit: (Int, String) -> Unit, logEmit: (String) -> Unit) -> DecryptResult,
     ): Flow<DecryptUpdate> = callbackFlow {
         var meta = DecryptMetadata()
+        // The native side posts progress per chunk (~256 KiB, so
+        // ~16k posts for a 4 GiB file onto 101 percents): only a
+        // percent or message change is forwarded, so the
+        // UNLIMITED channel below cannot flood with repeats the
+        // collector would only publish and discard.
+        var lastPercent = -1
+        var lastMessage = ""
         val result = call(
-            { pct, msg -> trySend(DecryptUpdate.Progress(pct, msg)) },
+            { pct, msg ->
+                if (pct != lastPercent || msg != lastMessage) {
+                    lastPercent = pct
+                    lastMessage = msg
+                    trySend(DecryptUpdate.Progress(pct, msg))
+                }
+            },
             { line ->
                 trySend(DecryptUpdate.Log(line))
                 if (line.trim().startsWith("META:")) {
