@@ -6,6 +6,8 @@
     <string name="log_menu">Log</string>
     <string name="log_save">Save log</string>
     <string name="log_copy">Copy log</string>
+    <string name="log_save_failed">Could not save the log.</string>
+    <string name="log_copy_failed">Could not copy the log.</string>
 
     <string name="settings_title">Settings</string>
     <string name="settings_output_naming_title">Output filename</string>
@@ -49,6 +51,7 @@
     <string name="nds_preview_unknown_title">Unknown title</string>
 
     <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
+    <string name="batch_zip_scan_failed">Could not read this zip file.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
@@ -68,6 +71,7 @@
     <string name="nds_format_retry">Retry</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
+    <string name="multi_pick_scan_failed">Could not read the picked files.</string>
     <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
     <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>

@@ -962,7 +962,10 @@ data class BatchItem(
     val source: BatchSource,
     val output: Uri,
     val displayName: String,
-    val inputSizeBytes: Long = 0L,
+    // -1 when the provider reported no input size (unknown): the
+    // space charges then read Unknown and proceed, instead of
+    // treating a fabricated 0 as a measured empty input.
+    val inputSizeBytes: Long = -1L,
     // The settled verdict for this item when one has run (batch
     // prep settles unsettled entries by sniffing them before naming
     // the output; a single direct file may still be Unknown here).
