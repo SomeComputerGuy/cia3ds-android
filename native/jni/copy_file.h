@@ -130,9 +130,17 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
  * performance concern, never correctness. */
 inline void drop_cache_behind(int fd, uint64_t off, uint64_t len) {
 #if defined(__arm__) && defined(__NR_arm_sync_file_range)
+    /* 32-bit halves, not 64-bit values: a 64-bit argument to the
+     * variadic syscall() is padded to an even register and pushed on
+     * the stack (AAPCS), and bionic's syscall() shifts its arguments
+     * down one register, so the kernel would read the padding and
+     * off_lo as the offset. Halves land in registers/stack in the
+     * order the kernel's sync_file_range2 (fd, flags, offset, length)
+     * expects, like musl's __SYSCALL_LL_O split. */
     ::syscall(__NR_arm_sync_file_range, fd,
               SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER,
-              (off_t)off, (off_t)len);
+              (uint32_t)off, (uint32_t)(off >> 32),
+              (uint32_t)len, (uint32_t)(len >> 32));
 #elif defined(SYS_sync_file_range)
     ::syscall(SYS_sync_file_range, fd, (off_t)off, (off_t)len,
               SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);

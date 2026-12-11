@@ -17,7 +17,12 @@ sync_file_range only from API 26 -- then `POSIX_FADV_DONTNEED`).
 syscall is `__NR_arm_sync_file_range` (341), which is
 sync_file_range2 and takes (fd, flags, offset, length) instead of
 (fd, offset, length, flags); all three helpers use it under
-`__arm__` so the writeback is not compiled out on v7a.
+`__arm__` so the writeback is not compiled out on v7a. The v7a calls
+pass offset and length as 32-bit halves, not 64-bit values: a 64-bit
+argument to the variadic `syscall()` is padded to an even register and
+pushed on the stack (AAPCS), and bionic's `syscall()` shifts its
+arguments down one register, so the kernel would read the padding and
+the offset's low half as the offset.
 `WAIT_AFTER` is load-bearing: WRITE alone only queues writeback, so the
 pages are still dirty at the fadvise and cannot be evicted. Best-effort;
 errors are ignored, and the vendored helpers are no-ops off Linux so the
@@ -33,8 +38,7 @@ identical: the app copy is Android-only (no `_WIN32` branch) and drops
 both source and destination ranges, ctrtool drops only the destination,
 and makerom drops both input and output; the two vendored copies compile
 to no-op stubs wherever Linux's `sync_file_range` syscall is unavailable
-(`_WIN32`, macOS). Keep them in step by hand. Files: `ctrtool/src/util.{cpp,h}`, the 64 MiB loops in
-`ctrtool/src/util.cpp` and `ctrtool/src/NcchProcess.cpp`, `makerom/src/
+(`_WIN32`, macOS). Keep them in step by hand. Files: `ctrtool/src/util.{cpp,h}` (including the 64 MiB loop in `writeStreamToStream`, which `NcchProcess.cpp` region extraction calls instead of copying), `makerom/src/
 utils.{c,h}` and the 64 MiB loops in `makerom/src/cia.c` and
 `makerom/src/ncsd.c`, plus `FileStream::fd()` in
 `ctrtool/deps/libtoolchain/include/tc/io/FileStream.h` / `src/io/
