@@ -176,6 +176,15 @@ bool fix_header_crc(const char *path) {
 
 } // namespace
 
+bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len) {
+    if (!hdr || len < 0x160) return false;
+    /* Logo CRC sanity: a ROM whose logo does not check out is not an
+     * NDS/DSi ROM (GBATEK: the stored value is always 0xCF56). */
+    if (CalcCrc16(const_cast<uint8_t *>(hdr + 0xC0), 156) != rd_u16_le(hdr + 0x15C)) return false;
+    uint32_t unitcode = hdr[0x12];
+    return unitcode == 0 || unitcode == 2 || unitcode == 3;
+}
+
 int nds_sniff_fd(int fd, NdsInfo &out) {
     out = NdsInfo{};
     if (fd < 0) return 22;
@@ -188,14 +197,11 @@ int nds_sniff_fd(int fd, NdsInfo &out) {
     out.file_size = (uint64_t)st.st_size;
     if (st.st_size < 0x160) return 20;
 
-    /* Logo CRC sanity: a ROM whose logo does not check out is not an
-     * NDS/DSi ROM (GBATEK: the stored value is always 0xCF56). */
     uint8_t hdr[0x4000];
     if (!pread_full(fd, hdr, 0x160, 0)) return 22;
-    if (CalcCrc16(hdr + 0xC0, 156) != rd_u16_le(hdr + 0x15C)) return 20;
+    if (!nds_looks_like_rom_header(hdr, 0x160)) return 20;
 
     uint32_t unitcode = hdr[0x12];
-    if (unitcode != 0 && unitcode != 2 && unitcode != 3) return 20;
 
     /* Fill everything that lives in the first 0x160 bytes before the
      * truncation check, so a truncated ROM with a valid header still

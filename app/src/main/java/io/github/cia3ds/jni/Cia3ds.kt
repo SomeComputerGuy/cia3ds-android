@@ -42,11 +42,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): String
-
-    private external fun nativeNdsIcon(inFd: Int): IntArray?
+    private external fun nativeNdsInfo(inFd: Int, seedDbPath: String, tmpDir: String): NdsInfoResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
+
+    private external fun nativeIsNdsRomPrefix(prefix: ByteArray): Boolean
 
     private external fun nativeProcessNds(
         inFd: Int,
@@ -139,6 +139,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // 0 = CIA but not TWL, -1 = too short / not a CIA.
     fun isTwlCia(prefix: ByteArray): Int = nativeIsTwlCia(prefix)
 
+    // Header-only ROM test on a file's leading bytes (the logo-CRC and
+    // unitcode checks the full sniff applies first): lets naming and
+    // space checks tell an NDS/DSi ROM from anything else without
+    // sniffing -- or, for a zip entry, extracting -- the whole file.
+    fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
+
     suspend fun ndsInfo(input: Uri): NdsInfo? = withContext(Dispatchers.IO) {
         runCatching {
             ensureSeedDb()
@@ -146,11 +152,14 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@runCatching null
             pfd.use { pfd ->
-                val info = NdsInfo.fromNative(
-                    nativeNdsInfo(pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath)
-                ) ?: return@use null
-                val pixels = runCatching { nativeNdsIcon(pfd.fd) }.getOrNull()
-                val icon = pixels?.takeIf { it.size == 32 * 32 }?.let { px ->
+                // Info and banner icon arrive from the one native call
+                // that sniffed the ROM (for a DSiWare CIA, from the one
+                // extraction it made).
+                val result = nativeNdsInfo(
+                    pfd.fd, seedDbFile().absolutePath, tmpDir.absolutePath,
+                )
+                val info = NdsInfo.fromNative(result?.text) ?: return@use null
+                val icon = result?.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
                     Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
                         setPixels(px, 0, 32, 0, 0, 32, 32)
                     }
@@ -322,6 +331,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var iconRgba: ByteArray? = null
     }
 
+    class NdsInfoResult {
+        @JvmField var text: String = ""
+        @JvmField var icon: IntArray? = null
+    }
+
     companion object {
         private const val SEEDDB_ASSET = "seeddb.bin"
 
@@ -445,11 +459,18 @@ fun String.isThreeDsRomName(): Boolean {
     return lower.endsWith(".cci") || lower.endsWith(".3ds")
 }
 
+// Plain NDS/DSi ROM names (a DSiWare title inside a .cia does not
+// qualify; only the sniff or the TWL prefix test can tell those).
+// Accepts a plain file name or a zip entry path ("folder/game.nds").
+fun String.isNdsRomName(): Boolean {
+    val lower = substringAfterLast('/').lowercase()
+    return lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl")
+}
+
 // Every file name the single-file picker and incoming intents accept.
 fun String.isSupportedInputName(): Boolean {
     val lower = substringAfterLast('/').lowercase()
-    return lower.endsWith(".cia") || lower.isThreeDsRomName() ||
-        lower.endsWith(".nds") || lower.endsWith(".dsi") || lower.endsWith(".srl")
+    return lower.endsWith(".cia") || lower.isThreeDsRomName() || lower.isNdsRomName()
 }
 
 enum class NdsFamily(val display: String, val token: String) {

@@ -52,6 +52,13 @@ struct NdsOutcome {
 int nds_sniff_fd(int fd, NdsInfo &out);
 int nds_sniff_path(const char *path, NdsInfo &out);
 
+/* The header-only half of the sniff's ROM test, for callers holding
+ * just a file prefix (the UI's save-as naming check): true when the
+ * first 0x160 bytes pass the logo-CRC and unitcode sanity checks
+ * nds_sniff_fd applies before it fills the family. Needs at least
+ * 0x160 bytes; shorter input is false. */
+bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len);
+
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 

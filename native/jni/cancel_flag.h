@@ -16,7 +16,7 @@ extern std::atomic<bool> g_cancel;
  * stdout/stderr redirection in StdoutCapture, and fixed staging dirs
  * under tmpDir. nativeCancel never takes it (it only stores to the
  * atomic, so it can interrupt a running job); the pure sniffs
- * (nativeIsTwlCia, nativeVersion, the non-TWL paths of nativeNdsInfo
- * and nativeNdsIcon) touch none of that state and stay lock-free.
+ * (nativeIsTwlCia, nativeIsNdsRomPrefix, nativeVersion, the non-TWL
+ * path of nativeNdsInfo) touch none of that state and stay lock-free.
  * Defined in cia3ds_jni.cpp. */
 extern std::mutex g_process_mutex;

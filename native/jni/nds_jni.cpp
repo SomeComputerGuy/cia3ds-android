@@ -30,35 +30,6 @@ namespace {
 /* Jobs are serialized on g_process_mutex (cancel_flag.h), shared
  * with the 3DS entry point; see there for what it guards. */
 
-/* The banner icon decoded from the SRL by the last TWL nativeNdsInfo
- * extraction, keyed by the TMD content-0 SHA-256 hex. nativeNdsIcon
- * answers a TWL CIA from this cache instead of extracting the SRL a
- * second time just for the icon; the key is the extracted content's
- * own hash, so a different CIA can never be served this icon (at
- * worst the cache has moved on and the card stays text-only). One
- * entry only: the icon is 4 KiB and ndsInfo() asks info-then-icon
- * back to back on the same fd. */
-std::mutex icon_cache_mutex;
-std::string icon_cache_key;
-bool icon_cache_has_icon = false;
-uint32_t icon_cache_pixels[32 * 32];
-
-void cache_twl_icon(const std::string &key, const uint32_t *pixels, bool has_icon) {
-    if (key.empty()) return;
-    std::lock_guard<std::mutex> lock(icon_cache_mutex);
-    icon_cache_key = key;
-    icon_cache_has_icon = has_icon;
-    if (has_icon) memcpy(icon_cache_pixels, pixels, sizeof(icon_cache_pixels));
-}
-
-bool cached_twl_icon(const std::string &key, uint32_t *pixels) {
-    if (key.empty()) return false;
-    std::lock_guard<std::mutex> lock(icon_cache_mutex);
-    if (icon_cache_key != key || !icon_cache_has_icon) return false;
-    memcpy(pixels, icon_cache_pixels, sizeof(icon_cache_pixels));
-    return true;
-}
-
 /* Stages a DSiWare (TWL) CIA fd under work (which must exist) and
  * extracts its SRL content there, verifying it against the TMD hash
  * in meta. On success srl_path holds work/content.srl. Return codes
@@ -87,9 +58,42 @@ int extract_twl_srl(int fd, const std::string &seeddb_path,
     return rc;
 }
 
+/* Builds the Kotlin-side NdsInfoResult (text, icon) nativeNdsInfo
+ * returns, so info and banner icon come back from the one call that
+ * sniffed the ROM -- for a DSiWare CIA, from the one extraction that
+ * call already made. */
+jobject make_nds_info_result(JNIEnv *env, const std::string &text,
+                             const uint32_t *pixels, bool has_icon) {
+    jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$NdsInfoResult");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jobject result = ctor ? env->NewObject(cls, ctor) : nullptr;
+    if (!result) {
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    jstring jtext = new_string_or_empty(env, text.c_str());
+    jfieldID ft = env->GetFieldID(cls, "text", "Ljava/lang/String;");
+    if (ft && jtext) env->SetObjectField(result, ft, jtext);
+    if (jtext) env->DeleteLocalRef(jtext);
+    if (has_icon) {
+        jintArray arr = env->NewIntArray(32 * 32);
+        if (arr) {
+            env->SetIntArrayRegion(arr, 0, 32 * 32, (jint *)pixels);
+            jfieldID fi = env->GetFieldID(cls, "icon", "[I");
+            if (fi) env->SetObjectField(result, fi, arr);
+            env->DeleteLocalRef(arr);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    env->DeleteLocalRef(cls);
+    return result;
+}
+
 } // namespace
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     JNIEnv *env, jobject /*thiz*/, jint inFd,
     jstring jSeedDb, jstring jTmpDir) {
@@ -104,13 +108,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         std::string tmp_dir;
         if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
             !jstring_to_string(env, jTmpDir, tmp_dir)) {
-            return new_string_or_empty(env, "");
+            return nullptr;
         }
         std::string work = tmp_dir + "/nds-info-work";
         rmtree(work);
         WorkGuard work_guard{work};
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
-            return new_string_or_empty(env, "");
+            return nullptr;
         }
         /* The info sniff is not a cancellable job: pass no cancel
          * callback. Jobs clear g_cancel at start, so a stale flag
@@ -120,29 +124,31 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
                                  std::function<void(const std::string &)>(),
                                  std::function<void(int)>(),
                                  std::function<bool()>(), srl_path);
-        if (rc != 0) return new_string_or_empty(env, "");
+        if (rc != 0) return nullptr;
         NdsInfo info;
         int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
         if (sniff_rc == 20 || info.family.empty()) {
-            return new_string_or_empty(env, "");
+            return nullptr;
         }
         /* Decode the banner icon now, while the extracted SRL is at
-         * hand: nativeNdsIcon serves a TWL CIA from this cache
-         * instead of extracting the title again. */
+         * hand, and return it with the info: one extraction serves
+         * both, so no second icon call or cache is needed. */
         uint32_t pixels[32 * 32];
         bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
-        cache_twl_icon(meta.content0_sha256, pixels, has_icon);
         std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-        return new_string_or_empty(env, text.c_str());
+        return make_nds_info_result(env, text, pixels, has_icon);
     }
     NdsInfo info;
     int sniff_rc = nds_sniff_fd((int)inFd, info);
     /* A truncated ROM with a valid header still reports what was found
-     * (sniff filled the family); only a non-ROM / unreadable file gets "". */
+     * (sniff filled the family); only a non-ROM / unreadable file
+     * gets null. */
     if (sniff_rc == 20 || info.family.empty()) {
-        return new_string_or_empty(env, "");
+        return nullptr;
     }
-    return new_string_or_empty(env, nds_format_info(info).c_str());
+    uint32_t pixels[32 * 32];
+    bool has_icon = nds_banner_icon_fd((int)inFd, pixels);
+    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -159,6 +165,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeIsTwlCia(
     int rc = sniff_cia_twl_prefix((const uint8_t *)bytes, (size_t)len);
     env->ReleaseByteArrayElements(jPrefix, bytes, JNI_ABORT);
     return rc;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeIsNdsRomPrefix(
+    JNIEnv *env, jobject /*thiz*/, jbyteArray jPrefix) {
+    /* Header-only ROM test on a file prefix (nds_looks_like_rom_header):
+     * lets the UI pick a save-as name template without sniffing the
+     * whole file -- or, for a zip entry, extracting it first. */
+    if (!jPrefix) return JNI_FALSE;
+    jsize len = env->GetArrayLength(jPrefix);
+    if (len <= 0) return JNI_FALSE;
+    jbyte *bytes = env->GetByteArrayElements(jPrefix, nullptr);
+    if (!bytes) return JNI_FALSE;
+    bool ok = nds_looks_like_rom_header((const uint8_t *)bytes, (size_t)len);
+    env->ReleaseByteArrayElements(jPrefix, bytes, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -325,38 +347,4 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
 
     progress.post(100, "Done");
     return 0;
-}
-
-/* The 32x32 banner icon as ARGB8888 ints, row-major, or null when the
- * ROM has none in bounds. The fd is read from offset 0 (pread) and
- * left alone, like nativeNdsInfo. A DSiWare (TWL) CIA has no banner
- * at its own fd offset, so its icon comes from the cache the
- * preceding nativeNdsInfo extraction filled (keyed by the TMD
- * content-0 hash); a cache miss yields null rather than extracting
- * the SRL again. ndsInfo() always asks for the info first, on the
- * same fd, so the normal flow hits. */
-extern "C" JNIEXPORT jintArray JNICALL
-Java_io_github_cia3ds_jni_Cia3ds_nativeNdsIcon(
-    JNIEnv *env, jobject /*thiz*/, jint inFd) {
-    uint32_t pixels[32 * 32];
-    SniffedMetadata meta;
-    bool ok;
-    if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
-        ok = cached_twl_icon(meta.content0_sha256, pixels);
-    } else {
-        ok = nds_banner_icon_fd((int)inFd, pixels);
-    }
-    if (!ok) return nullptr;
-    jintArray out = env->NewIntArray(32 * 32);
-    if (!out) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        return nullptr;
-    }
-    env->SetIntArrayRegion(out, 0, 32 * 32, (jint *)pixels);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        env->DeleteLocalRef(out);
-        return nullptr;
-    }
-    return out;
 }
