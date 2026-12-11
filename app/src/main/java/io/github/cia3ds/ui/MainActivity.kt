@@ -241,7 +241,7 @@ private val TOP_BAR_HEIGHT = 48.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
+internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
     TopAppBar(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
