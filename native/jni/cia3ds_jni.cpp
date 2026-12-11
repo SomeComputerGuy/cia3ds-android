@@ -124,6 +124,23 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
                          const std::string &capture_path,
                          const LogSink &sink) {
     CiaInfo out;
+    /* The staged input is a regular file (or a /proc/self/fd path to
+     * one), so the binary sniff that failed on the picked fd -- a
+     * pipe cannot be pread -- can just run again here and read the
+     * title/version/crypto/NCSD fields from the formats directly.
+     * That is the metadata of record when it succeeds; the ctrtool
+     * output below is still captured for the log and as a fallback
+     * for inputs the sniff does not parse (e.g. a bare NCCH). */
+    SniffedMetadata sniffed;
+    bool sniffed_ok = false;
+    {
+        FdGuard staged_fd;
+        staged_fd.fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
+        if (staged_fd.fd >= 0) {
+            sniffed_ok = sniff_metadata_from_fd(staged_fd.fd, sniffed)
+                      && sniffed.valid;
+        }
+    }
     sink.emitf("$ ctrtool --info --seeddb=%s %s",
                seeddb_path.c_str(), input_path.c_str());
     StdoutCapture cap(capture_path);
@@ -135,26 +152,41 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
     sink.emitf("[ctrtool --info exit=%d]", rc);
     out.info_rc = rc;
 
-    // ctrtool prints "TitleId:" (no space).
+    if (sniffed_ok) {
+        out.title_id = sniffed.title_id;
+        out.title_version = sniffed.title_version;
+        out.already_decrypted = sniffed.already_decrypted;
+        out.is_3ds = sniffed.is_3ds;
+        out.kind = classify_kind(out.title_id);
+        return out;
+    }
+
+    // ctrtool prints "TitleId:" (CIA/CCI) or "Title id:" (bare NCCH).
     std::regex tid_re(R"(Title\s*[iI][dD]\s*:\s*([0-9a-fA-F]{16}))");
     std::smatch m;
     if (std::regex_search(text, m, tid_re)) {
         out.title_id = m[1].str();
         out.kind = classify_kind(out.title_id);
     }
-    std::regex ver_re(R"(Title\s+[vV]ersion\s*:\s*(\d+))");
+    // "TitleVersion:  1.2.3 (1234)" (CIA) or "... (v1234)" (CCI): the
+    // parenthesised decimal is the version makerom's -ver takes.
+    std::regex ver_re(R"(TitleVersion\s*:[^\n(]*\(v?(\d+)\))");
     if (std::regex_search(text, m, ver_re)) {
         out.title_version = m[1].str();
     } else {
         out.title_version = "0";
     }
-    std::regex ct_re(R"(Crypto\s+Type\s*:\s*(None|Decrypted))",
-                     std::regex::icase);
+    // NCCH prints "Crypto Key ... None" when no encryption is used
+    // ("Secure (n)" / "Fixed (...)" otherwise); a CCI's CryptoType
+    // line (Secure0/1/2, FixedKey) always describes encryption.
+    std::regex ct_re(R"(Crypto\s+Key\s+None)");
     if (std::regex_search(text, m, ct_re)) {
         out.already_decrypted = true;
     }
-    if (text.find("NCSD:") != std::string::npos
-        && text.find("CIA:") == std::string::npos) {
+    // A CCI prints "Header: ... NCSD" (a bare NCCH prints NCCH);
+    // there is no "NCSD:" line.
+    std::regex ncsd_re(R"(Header:\s+NCSD\b)");
+    if (std::regex_search(text, m, ncsd_re)) {
         out.is_3ds = true;
     }
     return out;
