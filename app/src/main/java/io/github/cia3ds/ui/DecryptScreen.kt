@@ -97,6 +97,7 @@ import io.github.cia3ds.util.isSupportedInputName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.scanZip
 import io.github.cia3ds.util.spaceHeadroomMultiplier
+import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -300,13 +301,15 @@ class DecryptUiState {
             val inputBytes = inputSizeForUri(ctx, inUri)
             // The extracted zip temp (pendingTempFile), when present, already
             // occupies cache space, so StatFs available already excludes it:
-            // staged + output is the remaining 2x. Zip entries are charged
-            // the full 3x upfront at pick time, before extraction.
-            when (val space = checkFreeSpace(ctx, inputBytes, outUri, spaceHeadroomMultiplier(
+            // the base peak (staged copies + output, no zip temp) remains.
+            // Zip entries are charged that peak plus the temp upfront at
+            // pick time, before extraction.
+            when (val space = checkFreeSpace(ctx, spaceNeededBytes(inputBytes, spaceHeadroomMultiplier(
                 isNds = resolvedNdsInfo != null,
+                isTwlCia = resolvedNdsInfo?.isTwlCia == true,
                 threeDsRomName = displayName.isThreeDsRomName(),
                 useNcsdRebuild = format.useNcsdRebuild,
-            ))) {
+            )), outUri)) {
                 is SpaceCheckResult.Low -> {
                     val err = lowSpaceLogLine(inputBytes, space.needed, space.available)
                     Log.e(TAG, err)
@@ -778,12 +781,15 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // startSingleDecrypt re-checks on the authoritative
             // settled verdict.
             val spaceIsNds = state.isNdsHint(ctx)
-            val check = checkFreeSpace(ctx, inputBytes, uri, spaceHeadroomMultiplier(
+            val spaceIsTwlCia = (state.ndsVerdict as? NdsVerdict.Nds)?.info?.isTwlCia
+                ?: (spaceIsNds && spaceName.isCiaName())
+            val check = checkFreeSpace(ctx, spaceNeededBytes(inputBytes, spaceHeadroomMultiplier(
                 isNds = spaceIsNds,
+                isTwlCia = spaceIsTwlCia,
                 fromZip = inputMode == InputMode.Zip,
                 threeDsRomName = spaceName.isThreeDsRomName(),
                 useNcsdRebuild = format.useNcsdRebuild,
-            ))
+            )), uri)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
@@ -808,14 +814,22 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 )
             }
             val totalBytes = zipEntries.sumOf { it.size }
-            // An all-NDS batch (plain-ROM names, plus .cia entries
-            // the index prefix proved DSiWare) takes the NDS
-            // multiplier upfront -- the same name/prefix hints the
-            // service sniffs authoritatively per item.
-            val allNds = zipEntries.isNotEmpty() && zipEntries.all { entry ->
-                zipEntryNdsHint(ctx, entry) == BatchNdsHint.Nds
-            }
-            val check = checkFreeSpace(ctx, totalBytes, uri, spaceHeadroomMultiplier(isNds = allNds))
+            // Items run one at a time, so the upfront need is the
+            // largest per-item peak (zip temp + base peak, on the
+            // same name/prefix hints the service sniffs per item;
+            // an unsettled .cia is charged as DSiWare, its worst
+            // case), not a multiplier of the summed sizes.
+            val peakNeededBytes = zipEntries.maxOfOrNull { entry ->
+                val hint = zipEntryNdsHint(ctx, entry)
+                spaceNeededBytes(entry.size, spaceHeadroomMultiplier(
+                    isNds = hint == BatchNdsHint.Nds,
+                    isTwlCia = hint != BatchNdsHint.NotNds && entry.name.isCiaName(),
+                    fromZip = true,
+                    threeDsRomName = entry.name.isThreeDsRomName(),
+                    useNcsdRebuild = format.useNcsdRebuild,
+                ))
+            } ?: 0L
+            val check = checkFreeSpace(ctx, peakNeededBytes, uri)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)

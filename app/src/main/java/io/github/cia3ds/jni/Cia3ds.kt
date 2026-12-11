@@ -555,6 +555,11 @@ data class NdsInfo(
     val usedSize: Long = 0,
     val fileSize: Long = 0,
     val trimAvailable: Boolean = false,
+    // True when the ROM came out of a DSiWare CIA container
+    // (native "container=twl-cia"): the native job then holds the
+    // staged CIA and the extracted SRL next to the output, which
+    // the space check charges for.
+    val isTwlCia: Boolean = false,
     val icon: Bitmap? = null,
 ) {
     companion object {
@@ -586,6 +591,7 @@ data class NdsInfo(
                 usedSize = kv["used_size"]?.toLongOrNull() ?: 0L,
                 fileSize = fileSize,
                 trimAvailable = kv["trim_available"] == "1",
+                isTwlCia = kv["container"] == "twl-cia",
             )
         }
     }

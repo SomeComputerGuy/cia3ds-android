@@ -17,41 +17,54 @@ private const val TAG = "cia3ds-space"
 
 const val SPACE_HEADROOM_MULTIPLIER = 2.5
 const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
-const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.0
-const val NDS_ZIP_SPACE_HEADROOM_MULTIPLIER = 3.0
+const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.5
+const val TWL_CIA_SPACE_HEADROOM_MULTIPLIER = 3.0
+const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
 
 // The one headroom chooser, beside the constants it selects among.
 // isNds is the caller's sniff verdict for the input (never a name
-// guess where a sniff has run); fromZip means the input still sits
-// in its zip, so the extracted temp will occupy space next to the
-// staged copy and the output -- false once that temp already exists
-// (its bytes are already out of the free-space total) and for batch
-// upfront totals, which sum sequential per-item peaks.
-// threeDsRomName + useNcsdRebuild pick the NCSD rebuild multiplier.
+// guess where a sniff has run); isTwlCia is the DSiWare-CIA case of
+// that verdict (NdsInfo.isTwlCia, native "container=twl-cia") and
+// wins over plain isNds. The base multipliers cover the peaks of
+// the native jobs, as multiples of the input size: a plain ROM is
+// staged to a copy and copied out to the output next to it
+// (native/jni/nds_jni.cpp:474,529), an exact 2x the 2.5 keeps a
+// margin over; a DSiWare CIA additionally holds the staged CIA
+// (nds_jni.cpp:88) and the extracted SRL (native/jni/twl_cia.cpp:124)
+// while the output is written (nds_jni.cpp:383,529), roughly
+// CIA + SRL + output, each at most the CIA, so 3.0; the 3DS and
+// NCSD-rebuild bases cover their staged input, extracted
+// partitions and rebuilt output (native/jni/cia3ds_jni.cpp:734,840
+// and :1054,1150). fromZip adds one extracted-zip temp copy of the
+// input on top of the base peak in every branch -- false once that
+// temp already exists (its bytes are already out of the free-space
+// total). threeDsRomName + useNcsdRebuild pick the NCSD rebuild
+// multiplier.
 fun spaceHeadroomMultiplier(
     isNds: Boolean,
+    isTwlCia: Boolean = false,
     fromZip: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
 ): Double {
-    if (isNds) {
-        return if (fromZip) NDS_ZIP_SPACE_HEADROOM_MULTIPLIER else NDS_SPACE_HEADROOM_MULTIPLIER
+    val base = when {
+        isTwlCia -> TWL_CIA_SPACE_HEADROOM_MULTIPLIER
+        isNds -> NDS_SPACE_HEADROOM_MULTIPLIER
+        threeDsRomName && useNcsdRebuild -> NCSD_SPACE_HEADROOM_MULTIPLIER
+        else -> SPACE_HEADROOM_MULTIPLIER
     }
-    return if (threeDsRomName && useNcsdRebuild) {
-        NCSD_SPACE_HEADROOM_MULTIPLIER
-    } else {
-        SPACE_HEADROOM_MULTIPLIER
-    }
+    return if (fromZip) base + ZIP_TEMP_EXTRA_MULTIPLIER else base
 }
+
+fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
+    (inputSizeBytes * headroomMultiplier).toLong()
 
 fun checkFreeSpace(
     ctx: Context,
-    inputSizeBytes: Long,
+    neededBytes: Long,
     destinationUri: Uri?,
-    headroomMultiplier: Double = SPACE_HEADROOM_MULTIPLIER,
 ): SpaceCheckResult {
-    if (inputSizeBytes <= 0L) return SpaceCheckResult.Unknown
-    val needed = (inputSizeBytes * headroomMultiplier).toLong()
+    if (neededBytes <= 0L) return SpaceCheckResult.Unknown
 
     val cacheAvail = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
         .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
@@ -62,8 +75,8 @@ fun checkFreeSpace(
     val limiting = listOfNotNull(cacheAvail, destAvail).minOrNull()
         ?: return SpaceCheckResult.Unknown
 
-    return if (limiting < needed) SpaceCheckResult.Low(limiting, needed)
-    else SpaceCheckResult.Ok(limiting, needed)
+    return if (limiting < neededBytes) SpaceCheckResult.Low(limiting, neededBytes)
+    else SpaceCheckResult.Ok(limiting, neededBytes)
 }
 
 private fun availableForUri(ctx: Context, uri: Uri): Long? {

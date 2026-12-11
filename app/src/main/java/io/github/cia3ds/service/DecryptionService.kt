@@ -21,8 +21,10 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.spaceHeadroomMultiplier
+import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -109,8 +111,28 @@ class DecryptionService : Service() {
                     // and the sniff reads a file already on disk. A
                     // failed sniff fails this item below instead of
                     // silently routing an NDS item to the 3DS engine.
+                    // Space before the sniff: for a DSiWare CIA the
+                    // sniff itself stages the CIA and extracts its
+                    // SRL (native/jni/nds_jni.cpp extract_twl_srl),
+                    // so charge the full job peak first -- on the
+                    // hint (an unsettled .cia as DSiWare, its worst
+                    // case). The exact check on the sniffed info
+                    // below still gates the engine itself.
+                    val preSniffLow = if (item.ndsHint != BatchNdsHint.NotNds) {
+                        checkFreeSpace(this@DecryptionService, spaceNeededBytes(
+                            item.inputSizeBytes,
+                            spaceHeadroomMultiplier(
+                                isNds = true,
+                                isTwlCia = item.displayName.isCiaName(),
+                            ),
+                        ), item.output) as? SpaceCheckResult.Low
+                    } else {
+                        null
+                    }
                     val sniffResult: NdsSniffResult? =
-                        if (item.ndsHint != BatchNdsHint.NotNds) {
+                        if (preSniffLow != null) {
+                            null
+                        } else if (item.ndsHint != BatchNdsHint.NotNds) {
                             engine.ndsInfo(inputUri)
                         } else {
                             null
@@ -147,7 +169,21 @@ class DecryptionService : Service() {
                             )
                         }
                     }
-                    if (sniffResult is NdsSniffResult.Failed) {
+                    if (preSniffLow != null) {
+                        val err = lowSpaceLogLine(item.inputSizeBytes, preSniffLow.needed, preSniffLow.available)
+                        android.util.Log.e(TAG, err)
+                        currentLog += "ERR: $err"
+                        LogStream.append("ERR: $err")
+                        publish()
+                        DecryptResult.Failure(
+                            getString(
+                                R.string.space_low_error,
+                                io.github.cia3ds.util.formatBytes(item.inputSizeBytes),
+                                io.github.cia3ds.util.formatBytes(preSniffLow.needed),
+                                io.github.cia3ds.util.formatBytes(preSniffLow.available),
+                            )
+                        )
+                    } else if (sniffResult is NdsSniffResult.Failed) {
                         val err = "NDS sniff failed: ${sniffResult.reason}"
                         currentLog += "ERR: $err"
                         LogStream.append("ERR: $err")
@@ -155,17 +191,20 @@ class DecryptionService : Service() {
                         DecryptResult.Failure(err)
                     } else when (val space = checkFreeSpace(
                         this@DecryptionService,
-                        item.inputSizeBytes,
-                        item.output,
                         // The zip temp (when any) already exists here,
                         // so its bytes are out of the free total and
-                        // only staged + output remain: fromZip stays
+                        // only the base peak remains: fromZip stays
                         // false.
-                        spaceHeadroomMultiplier(
-                            isNds = sniffedInfo != null,
-                            threeDsRomName = item.displayName.isThreeDsRomName(),
-                            useNcsdRebuild = format.useNcsdRebuild,
+                        spaceNeededBytes(
+                            item.inputSizeBytes,
+                            spaceHeadroomMultiplier(
+                                isNds = sniffedInfo != null,
+                                isTwlCia = sniffedInfo?.isTwlCia == true,
+                                threeDsRomName = item.displayName.isThreeDsRomName(),
+                                useNcsdRebuild = format.useNcsdRebuild,
+                            ),
                         ),
+                        item.output,
                     )) {
                         is SpaceCheckResult.Low -> {
                             val err = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available)
