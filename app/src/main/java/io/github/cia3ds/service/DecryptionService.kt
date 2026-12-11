@@ -18,13 +18,12 @@ import io.github.cia3ds.jni.DecryptUpdate
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
+import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.extractZipEntryToTemp
-import io.github.cia3ds.util.isCiaName
-import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
 import kotlinx.coroutines.CancellationException
@@ -117,8 +116,8 @@ class DecryptionService : Service() {
                         tempFile = tmp
                         val inputUri: Uri = Uri.fromFile(tmp)
                         // The service sniffs its own extracted temp
-                        // authoritatively, whatever the prep-time hint
-                        // (BatchItem.ndsHint, settled at prep before the
+                        // authoritatively, whatever the prep-settled verdict
+                        // (BatchItem.verdict, settled at prep before the
                         // output was named) said: the sniff reads a file
                         // already on disk and supplies the info the NDS
                         // dispatch needs. A failed sniff fails this item
@@ -131,12 +130,12 @@ class DecryptionService : Service() {
                         // hint (an unsettled .cia as DSiWare, its worst
                         // case). The exact check on the sniffed info
                         // below still gates the engine itself.
-                        val preSniffLow = if (item.ndsHint != BatchNdsHint.NotNds) {
+                        val preSniffLow = if (item.verdict != NdsVerdict.NotNds) {
                             checkFreeSpace(this@DecryptionService, spaceNeededBytes(
                                 item.inputSizeBytes,
                                 spaceHeadroomMultiplier(
                                     isNds = true,
-                                    isTwlCia = item.displayName.isCiaName(),
+                                    isTwlCia = item.isCia,
                                 ),
                             ), item.output) as? SpaceCheckResult.Low
                         } else {
@@ -145,7 +144,7 @@ class DecryptionService : Service() {
                         val sniffResult: NdsSniffResult? =
                             if (preSniffLow != null) {
                                 null
-                            } else if (item.ndsHint != BatchNdsHint.NotNds) {
+                            } else if (item.verdict != NdsVerdict.NotNds) {
                                 engine.ndsInfo(inputUri)
                             } else {
                                 null
@@ -244,7 +243,7 @@ class DecryptionService : Service() {
                                 spaceHeadroomMultiplier(
                                     isNds = sniffedInfo != null,
                                     isTwlCia = sniffedInfo?.isTwlCia == true,
-                                    threeDsRomName = item.displayName.isThreeDsRomName(),
+                                    threeDsRomName = item.isThreeDsRom,
                                     useNcsdRebuild = format.useNcsdRebuild,
                                 ),
                             ),
@@ -393,28 +392,28 @@ class DecryptionService : Service() {
     }
 }
 
-// Where a batch item stands before the service sniffs it: settled
-// by name/prefix at pick time (Nds / NotNds), or Unknown when the
-// prefix settles nothing. Batch prep rewrites Unknown by sniffing
-// the extracted entry before it creates and names the output file,
-// so a BatchItem never carries Unknown; the service still re-sniffs
-// authoritatively when it runs the item.
-enum class BatchNdsHint { Nds, NotNds, Unknown }
-
 data class BatchItem(
     val source: BatchSource,
     val output: Uri,
     val displayName: String,
     val inputSizeBytes: Long = 0L,
     val ndsFormat: NdsOutputFormat? = null,
-    // The prep-settled name/prefix verdict for this item (never
-    // Unknown; prep settles unsettled entries by sniffing them
-    // before naming the output). The service sniffs its own
-    // extracted temp for every item that is not settled NotNds
-    // here and dispatches on that tri-state result; a failed sniff
-    // fails the item instead of being carried here as a null that
-    // reads as "3DS engine".
-    val ndsHint: BatchNdsHint = BatchNdsHint.Unknown,
+    // The prep-settled verdict for this item (never Unknown; prep
+    // settles unsettled entries by sniffing them before naming the
+    // output). The service sniffs its own extracted temp for every
+    // item that is not settled NotNds here and dispatches on that
+    // result; a failed sniff fails the item instead of being
+    // carried here as a null that reads as "3DS engine". Any
+    // NdsInfo riding on the verdict is ignored -- the service
+    // sniffs authoritatively itself.
+    val verdict: NdsVerdict = NdsVerdict.Unknown,
+    // The entry-name facts the space charges need, set once at prep
+    // where the entry name is known: whether the entry is a .cia
+    // (an unsettled one is charged as DSiWare) and whether it is a
+    // 3DS ROM name. Never re-derived by the service from
+    // displayName, which is only a human-readable label.
+    val isCia: Boolean = false,
+    val isThreeDsRom: Boolean = false,
 )
 
 sealed interface BatchSource {

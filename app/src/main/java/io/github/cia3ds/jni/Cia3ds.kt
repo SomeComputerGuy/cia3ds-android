@@ -565,6 +565,18 @@ sealed interface NdsSniffResult {
     data class Failed(val reason: String) : NdsSniffResult
 }
 
+// The one stored NDS verdict, shared by the UI state, the pick-time
+// zip index and batch items: Unknown until a classification has
+// settled it, then Nds or NotNds. A prefix classification (a zip
+// entry's retained header bytes) settles Nds with no info; a full
+// sniff carries the NdsInfo it produced. A Failed sniff never lands
+// here -- callers surface it and the next classification retries.
+sealed interface NdsVerdict {
+    data object Unknown : NdsVerdict
+    data object NotNds : NdsVerdict
+    data class Nds(val info: NdsInfo? = null) : NdsVerdict
+}
+
 data class NdsInfo(
     val family: NdsFamily,
     val title: String = "",
