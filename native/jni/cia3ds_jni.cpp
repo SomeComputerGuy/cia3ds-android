@@ -576,8 +576,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     LogSink sink = log_sink(env, logCallback);
     SeedFetcher seedFetcher = seed_fetcher(env, seedFetcherCallback);
 
-    LocalFrameGuard _frame{env, 64};
-
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
     sink.emitf("aes-backend: %s",

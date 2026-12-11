@@ -253,9 +253,12 @@ struct FdGuard {
  * opens cleanly: the returned path works only while the dup (out
  * param) stays open -- park it in an FdGuard for the tool call.
  * Returns "" (out = -1) for pipes and anything non-seekable, where
- * the caller stages a copy instead. Seeking inFd to its start is
- * part of the deal: the dup shares the file offset, and a tool
- * opening the path reads from the start. */
+ * the caller stages a copy instead. Opening the path is a fresh
+ * open of the regular file at offset 0 (a new open file
+ * description, sharing neither inFd's offset nor its advise
+ * state), so a tool opening it reads from the start whatever
+ * inFd's offset is -- and inFd's offset is left alone: the
+ * seekability probe below only asks, it does not seek. */
 inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = -1;
     if (inFd < 0) return "";
@@ -263,10 +266,7 @@ inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     if (fstat(inFd, &st) != 0) return "";
     if (!S_ISREG(st.st_mode)) return "";
     if (lseek(inFd, 0, SEEK_CUR) == (off_t)-1) return "";
-    if (lseek(inFd, 0, SEEK_SET) == (off_t)-1) return "";
     int dup_fd = dup(inFd);
-    if (dup_fd < 0) return "";
-    posix_fadvise(dup_fd, 0, 0, POSIX_FADV_RANDOM);
     char buf[64];
     snprintf(buf, sizeof(buf), "/proc/self/fd/%d", dup_fd);
     int probe = open(buf, O_RDONLY);
@@ -278,13 +278,6 @@ inline std::string try_fd_path(int inFd, int &out_dup_fd) {
     out_dup_fd = dup_fd;
     return buf;
 }
-
-/* Bounded local-ref frame for the duration of a job. */
-struct LocalFrameGuard {
-    JNIEnv *e;
-    LocalFrameGuard(JNIEnv *e, jint cap) : e(e) { e->PushLocalFrame(cap); }
-    ~LocalFrameGuard() { e->PopLocalFrame(nullptr); }
-};
 
 /* Borrowed elements of a jbyteArray prefix, released with JNI_ABORT on
  * scope exit. ok() is false for a null or empty array and when the
