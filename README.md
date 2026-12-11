@@ -80,8 +80,8 @@ open from the icons at the top right.
    pick `.nds` or `.dsi` (the extension is your choice, `.nds` by
    default) and optionally trim; the output is always decrypted.
 3. Tap *Decrypt and save* (*Trim and save* for a trimmed NDS/DSi
-   output), choose a destination filename, and watch progress below
-   the controls (beside them on wide screens).
+   output) in the bar at the bottom of the screen, choose a
+   destination filename, and watch that bar fill while the job runs.
 
 ### Multiple files (zip)
 
@@ -95,9 +95,10 @@ open from the icons at the top right.
 2. Pick the output format and the output structure:
    - *No folder*: outputs go directly into the folder you pick.
    - *Grouped*: outputs go into a new subfolder named after the zip.
-3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed zip, when
-   NDS/DSi trimming is on) and pick an output folder. If two entries
-   would get the same output name, later ones get ` (2)`, ` (3)`, ...
+3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed zip,
+   when NDS/DSi trimming is on) in the bar at the bottom of the
+   screen and pick an output folder. If two entries would get the
+   same output name, later ones get ` (2)`, ` (3)`, ...
 
 Batch jobs run in a foreground service so they survive backgrounding. Zip
 entries are extracted lazily, one at a time, so cache pressure stays low
