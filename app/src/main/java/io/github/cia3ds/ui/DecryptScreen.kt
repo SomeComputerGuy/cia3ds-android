@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -52,6 +52,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,6 +88,8 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
+import io.github.cia3ds.service.BatchLog
+import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
@@ -206,6 +209,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // a finished batch the service still holds must not show on a
     // newly picked input. The batch twin of singleJob.
     var batchJob by mutableStateOf(false)
+    // Service-job mirrors written only by the mirror effect in
+    // ServiceMirror: while a job runs, the state flow's running
+    // value; after a batch finishes, its results (or its cancel),
+    // so the finished batch's summary and log survive a trip to
+    // Settings/About and the destruction of the finished service
+    // alike, exactly like the single-job mirrors below. Cleared
+    // with every new input (resetRuntime), which is also what
+    // re-arms "Decrypt all" -- for a new input, never the same
+    // finished one.
+    var jobRunning by mutableStateOf(false)
+    var runningBatch by mutableStateOf<BatchState.Running?>(null)
+    var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
+    var batchCancelled by mutableStateOf(false)
     var percent by mutableStateOf(0)
     var status by mutableStateOf("")
     var lastResult by mutableStateOf<DecryptResult?>(null)
@@ -219,18 +235,54 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     var singleFileError by mutableStateOf<String?>(null)
     val logLines = mutableStateListOf<String>().apply { addAll(SessionInfo.header()) }
-    // The service log lines currently mirrored below the header
-    // in logLines: the panel invariant is header lines, then
-    // exactly these. Tracking them lets a publish that did not
-    // change the log skip the panel rebuild (and its header
-    // restamp) entirely.
-    var mirroredLog: List<String> = emptyList()
+    // How many of logLines below the header are mirrored service
+    // lines: the panel invariant is header lines, then exactly
+    // these. A count, not a copy of the lines -- the mirror
+    // appends incrementally by cursor (catchUpSingleLog), so
+    // there is no second list to keep in step.
+    var mirroredLogSize = 0
+    // Cursor state for the incremental mirrors: the BatchLog
+    // instance being mirrored and how much of it has landed, per
+    // view. A new instance (a new job) resets the cursor; an
+    // eviction-count change means flat positions shifted and the
+    // mirror resyncs from one snapshot instead.
+    var mirroredSingleLog: BatchLog? = null
+    var singleLogSeen = 0
+    var singleLogSeenEvictions = 0
+    // The batch view's mirror of the service's append-only
+    // BatchLog, pulled by cursor as its version flow moves and
+    // held here so it (with the finished results above) outlives
+    // both this screen's composition and the service itself.
+    val batchLogLines = mutableStateListOf<String>()
+    var mirroredBatchLog: BatchLog? = null
+    var batchLogSeen = 0
+    var batchLogSeenEvictions = 0
+    // The log panel's scroll state, held here rather than in the
+    // panel's composition so the reading position survives
+    // navigation away and layout switches (see LogPanel).
+    val logListState = LazyListState()
+    val logPreviousSize = mutableStateOf(0)
 
     // Every cleared log starts again from the session header.
     fun resetLog() {
         logLines.clear()
         logLines.addAll(SessionInfo.header())
-        mirroredLog = emptyList()
+        mirroredLogSize = 0
+        mirroredSingleLog = null
+        singleLogSeen = 0
+        singleLogSeenEvictions = 0
+    }
+
+    // Drop the batch mirror (lines and finished outcome) without
+    // touching the single-job fields: a new input, or a new batch
+    // launch replacing the finished display.
+    fun clearBatchMirror() {
+        batchLogLines.clear()
+        mirroredBatchLog = null
+        batchLogSeen = 0
+        batchLogSeenEvictions = 0
+        finishedBatchResults = null
+        batchCancelled = false
     }
 
     // Replace the mirrored log body under the existing header.
@@ -240,17 +292,70 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // so it does not churn its Started/RAM/storage lines on every
     // progress publish.
     fun replaceLogBody(lines: List<String>) {
-        if (lines == mirroredLog) return
-        val headerSize = logLines.size - mirroredLog.size
+        val headerSize = logLines.size - mirroredLogSize
+        if (logLines.drop(headerSize) == lines) return
         while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
         logLines.addAll(lines)
-        mirroredLog = lines
+        mirroredLogSize = lines.size
+    }
+
+    // Append whatever the service's BatchLog has gained since the
+    // last catch-up: only the new slice is copied, however many
+    // ticks were missed while this screen was away. A different
+    // BatchLog instance is a new job, replacing the old display.
+    fun catchUpBatchLog(log: BatchLog) {
+        if (mirroredBatchLog !== log) {
+            mirroredBatchLog = log
+            batchLogLines.clear()
+            batchLogSeen = 0
+            batchLogSeenEvictions = log.evictions
+            finishedBatchResults = null
+            batchCancelled = false
+        }
+        if (batchLogSeenEvictions != log.evictions) {
+            batchLogLines.clear()
+            batchLogLines.addAll(log.snapshot())
+            batchLogSeen = log.visibleCount
+            batchLogSeenEvictions = log.evictions
+            return
+        }
+        val newLines = log.linesFrom(batchLogSeen)
+        if (newLines.isNotEmpty()) {
+            batchLogLines.addAll(newLines)
+            batchLogSeen += newLines.size
+        }
+    }
+
+    // The single-view twin: append the running item's body lines
+    // gained since the last catch-up under the header.
+    fun catchUpSingleLog(log: BatchLog) {
+        if (mirroredSingleLog !== log) {
+            mirroredSingleLog = log
+            singleLogSeen = 0
+            singleLogSeenEvictions = log.evictions
+        }
+        if (singleLogSeenEvictions != log.evictions) {
+            replaceLogBody(log.itemBodyLines(0))
+            singleLogSeen = log.bodySize(0)
+            singleLogSeenEvictions = log.evictions
+            return
+        }
+        val newLines = log.bodyLinesFrom(0, singleLogSeen)
+        if (newLines.isNotEmpty()) {
+            logLines.addAll(newLines)
+            mirroredLogSize += newLines.size
+            singleLogSeen += newLines.size
+        }
     }
 
     fun resetRuntime() {
         isRunning = false
         singleJob = false
         batchJob = false
+        jobRunning = false
+        runningBatch = null
+        clearBatchMirror()
+        logPreviousSize.value = 0
         requestedFormat = OutputFormat.Cia
         preparingBatch = false
         runningJob?.cancel()
@@ -1059,6 +1164,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     BatchStart.Started -> {
                         requestedFormat = capturedFormat
                         batchJob = true
+                        // The new job replaces any finished batch
+                        // display at once, not when its first log
+                        // line lands.
+                        clearBatchMirror()
+                        logPreviousSize.value = 0
                     }
                     BatchStart.Busy, BatchStart.StartFailed -> {
                         withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
@@ -1123,24 +1233,24 @@ fun DecryptScreen(state: DecryptUiState) {
     var zipGrouped by state::zipGrouped
 
     var isRunning by state::isRunning
+    var jobRunning by state::jobRunning
     var runningJob by state::runningJob
-    var percent by state::percent
-    var status by state::status
-    var lastResult by state::lastResult
     var metadata by state::metadata
     var gamePreview by state::gamePreview
     var previewLoading by state::previewLoading
     var preparingBatch by state::preparingBatch
-    val logLines = state.logLines
 
-    val batchState = service?.state?.collectAsState()
+    // Mirror the service job into this state (see ServiceMirror):
+    // a leaf composable, so its per-tick collections recompose
+    // only itself and the log/action leaves reading the mirrors --
+    // never this root, and so never the input tiles below.
+    ServiceMirror(service, state)
 
     // While a job runs (single, batch or batch prep) the input cannot
     // change: the pickers are disabled on this predicate, and an
     // incoming VIEW intent waits pending on it (see the effect at
     // the bottom of this composable).
-    val inputSwitchDisabled = isRunning ||
-        batchState?.value is BatchState.Running || preparingBatch
+    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch
 
     var pendingLowSpace by state::pendingLowSpace
 
@@ -1155,120 +1265,6 @@ fun DecryptScreen(state: DecryptUiState) {
     }
 
     fun resetForNewInput() = state.resetForNewInput()
-
-    // Mirror a single-file service job into the single fields
-    // above. Keyed on the service state (a StateFlow, so a fresh
-    // bind replays its current value and re-attaches here). A
-    // Running job is always adopted: inputSwitchDisabled blocks
-    // any new input while it runs, so it cannot be stale. A held
-    // Done/Cancelled is mirrored only for a job this state
-    // launched or adopted (state.singleJob), or adopted outright
-    // when no input is loaded (relaunch after the job ended);
-    // after resetForNewInput clears singleJob and loads a new
-    // input, a held Done must not resurrect onto it.
-    LaunchedEffect(batchState?.value) {
-        val bs = batchState?.value ?: return@LaunchedEffect
-        // Adopt a batch job this state owns, before the single
-        // mirror below: a Running batch always (inputSwitchDisabled
-        // blocks any new input while it runs, so it cannot be
-        // stale), a held Done/Cancelled batch only when this state
-        // launched it (state.batchJob) or adopted it outright with
-        // no input loaded (relaunch) -- the same guard the single
-        // Done mirror applies. A held batch state from a previous
-        // input (batchJob cleared by resetForNewInput) is never
-        // adopted onto the new one.
-        when (bs) {
-            is BatchState.Running -> if (bs.total > 1) state.batchJob = true
-            is BatchState.Done -> if (bs.results.size > 1 &&
-                (state.batchJob || inputMode == InputMode.None)
-            ) {
-                state.batchJob = true
-            }
-            is BatchState.Cancelled -> if (bs.total > 1 &&
-                (state.batchJob || inputMode == InputMode.None)
-            ) {
-                state.batchJob = true
-            }
-            BatchState.Idle -> {}
-        }
-        if (isBatch) return@LaunchedEffect
-        when (bs) {
-            is BatchState.Running -> {
-                if (bs.total != 1) return@LaunchedEffect
-                state.singleJob = true
-                isRunning = true
-                // Adopt the launched format too: a job adopted
-                // after relaunch never went through a launch
-                // here, so without this the fallback warning
-                // below would read the Cia default until Done.
-                requestedFormat = bs.requestedFormat
-                percent = bs.currentPercent
-                if (bs.statusMessage.isNotEmpty()) status = bs.statusMessage
-                metadata = bs.currentMetadata
-                state.replaceLogBody(bs.currentLog)
-            }
-            is BatchState.Done -> {
-                if (!state.singleJob && inputMode != InputMode.None) return@LaunchedEffect
-                val r = bs.results.singleOrNull() ?: return@LaunchedEffect
-                requestedFormat = bs.requestedFormat
-                isRunning = false
-                lastResult = r.result
-                metadata = r.metadata
-                state.replaceLogBody(r.log)
-                status = when (val result = r.result) {
-                    is DecryptResult.Success -> {
-                        // The input was already decrypted and this
-                        // run only converted it (the service logged
-                        // the same line per item): mirror it as the
-                        // status, with the format actually written --
-                        // from the result metadata for a 3DS title,
-                        // the requested NDS format otherwise.
-                        val converted = when {
-                            !r.metadata.alreadyDecrypted -> null
-                            r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
-                            r.metadata.actualFormat == ActualFormat.Cia -> "cia"
-                            else -> bs.requestedFormat.extension
-                        }
-                        if (converted != null) {
-                            ctx.getString(R.string.already_decrypted_converted, converted)
-                        } else {
-                            ctx.getString(
-                                if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
-                                    r.metadata.ndsFamily != null
-                                ) {
-                                    R.string.single_done_trimmed
-                                } else {
-                                    R.string.single_done
-                                }
-                            )
-                        }
-                    }
-                    is DecryptResult.AlreadyDecrypted ->
-                        ctx.getString(R.string.error_already_decrypted)
-                    is DecryptResult.Cancelled ->
-                        ctx.getString(R.string.single_cancelled)
-                    is DecryptResult.Failure ->
-                        ctx.getString(R.string.error_generic, result.message)
-                }
-            }
-            is BatchState.Cancelled -> {
-                // A batch cancel is the batch view's, never a
-                // single result. A single cancel gets the same
-                // None adoption as Done above.
-                if (bs.total > 1) return@LaunchedEffect
-                if (!state.singleJob && inputMode != InputMode.None) return@LaunchedEffect
-                isRunning = false
-                lastResult = DecryptResult.Cancelled
-                status = ctx.getString(R.string.single_cancelled)
-                val cancelledLine = ctx.getString(R.string.log_cancelled_by_user)
-                if (logLines.lastOrNull() != cancelledLine) {
-                    logLines += cancelledLine
-                    state.mirroredLog = state.mirroredLog + cancelledLine
-                }
-            }
-            BatchState.Idle -> {}
-        }
-    }
 
     var singleFileError by state::singleFileError
 
@@ -1398,7 +1394,7 @@ fun DecryptScreen(state: DecryptUiState) {
             !singleUnsettled &&
             !preparingBatch &&
             service != null &&
-            (batchState?.value !is BatchState.Running) &&
+            !jobRunning &&
             !zipScanning &&
             !multiPickScanning &&
             !batchNoSettled &&
@@ -1434,7 +1430,14 @@ fun DecryptScreen(state: DecryptUiState) {
         }
 
         val controlsContent: @Composable () -> Unit = {
-            val clearInput = { resetForNewInput(); inputMode = InputMode.None }
+            // Remembered so the tile below keeps the same lambda
+            // (and ClearAction equality) across recompositions.
+            val clearInput = remember {
+                {
+                    resetForNewInput()
+                    state.inputMode = InputMode.None
+                }
+            }
             if (inputMode == InputMode.None) {
                 Button(
                     enabled = !inputSwitchDisabled,
@@ -1539,15 +1542,9 @@ fun DecryptScreen(state: DecryptUiState) {
                     it.verdict == NdsVerdict.Unknown
                 }
                 threeDsEntries.forEach { entry ->
-                    GamePreviewCard(
-                        preview = state.multiPickPreviews[entry.uri],
-                        loading = state.multiPickPreviewLoading[entry.uri] == true,
-                        fileName = entry.name,
-                        clear = ClearAction(
-                            onClick = { state.removeMultiPickEntry(entry) },
-                            enabled = tileClearEnabled,
-                        ),
-                    )
+                    key(entry.uri) {
+                        MultiPickGameTile(state, entry, tileClearEnabled)
+                    }
                 }
                 if (threeDsEntries.isNotEmpty()) {
                     ThreeDsFormatRow(
@@ -1565,17 +1562,22 @@ fun DecryptScreen(state: DecryptUiState) {
                     }
                 }
                 ndsEntries.forEach { entry ->
-                    val entryClear = ClearAction(
-                        onClick = { state.removeMultiPickEntry(entry) },
-                        enabled = tileClearEnabled,
-                    )
-                    // A multi-pick NDS verdict always carries its
-                    // info (the scan builds it from the sniff
-                    // result), so every such tile is the banner
-                    // card -- there is no info-less fallback.
-                    val entryInfo = (entry.verdict as NdsVerdict.Nds).info
-                    if (entryInfo != null) {
-                        NdsPreviewCard(entryInfo, entryClear)
+                    key(entry.uri) {
+                        val onClear = remember(entry.uri) {
+                            { state.removeMultiPickEntry(entry) }
+                        }
+                        val entryClear = ClearAction(
+                            onClick = onClear,
+                            enabled = tileClearEnabled,
+                        )
+                        // A multi-pick NDS verdict always carries its
+                        // info (the scan builds it from the sniff
+                        // result), so every such tile is the banner
+                        // card -- there is no info-less fallback.
+                        val entryInfo = (entry.verdict as NdsVerdict.Nds).info
+                        if (entryInfo != null) {
+                            NdsPreviewCard(entryInfo, entryClear)
+                        }
                     }
                 }
                 if (ndsEntries.isNotEmpty()) {
@@ -1587,33 +1589,43 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
                 unknownEntries.forEach { entry ->
-                    PreviewCard(
-                        title = entry.name,
-                        subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
-                        icon = null,
-                        clear = ClearAction(
-                            onClick = { state.removeMultiPickEntry(entry) },
-                            enabled = tileClearEnabled,
-                        ),
-                    )
+                    key(entry.uri) {
+                        val onClear = remember(entry.uri) {
+                            { state.removeMultiPickEntry(entry) }
+                        }
+                        PreviewCard(
+                            title = entry.name,
+                            subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
+                            icon = null,
+                            clear = ClearAction(
+                                onClick = onClear,
+                                enabled = tileClearEnabled,
+                            ),
+                        )
+                    }
                 }
                 multiPickSkipped.forEach { skipped ->
-                    PreviewCard(
-                        title = skipped.name,
-                        subtitle = stringResource(
-                            if (skipped.isZip) {
-                                R.string.multi_pick_skipped_zip_reason
-                            } else {
-                                R.string.multi_pick_skipped_unsupported_reason
-                            }
-                        ),
-                        icon = null,
-                        reserveIconSlot = false,
-                        clear = ClearAction(
-                            onClick = { state.removeMultiPickSkipped(skipped) },
-                            enabled = tileClearEnabled,
-                        ),
-                    )
+                    key(skipped.name) {
+                        val onClear = remember(skipped) {
+                            { state.removeMultiPickSkipped(skipped) }
+                        }
+                        PreviewCard(
+                            title = skipped.name,
+                            subtitle = stringResource(
+                                if (skipped.isZip) {
+                                    R.string.multi_pick_skipped_zip_reason
+                                } else {
+                                    R.string.multi_pick_skipped_unsupported_reason
+                                }
+                            ),
+                            icon = null,
+                            reserveIconSlot = false,
+                            clear = ClearAction(
+                                onClick = onClear,
+                                enabled = tileClearEnabled,
+                            ),
+                        )
+                    }
                 }
                 MetadataLine(metadata)
             } else {
@@ -1740,154 +1752,6 @@ fun DecryptScreen(state: DecryptUiState) {
 
             Box(modifier = Modifier.fillMaxWidth())
         }
-        val statusLogContent: @Composable ColumnScope.() -> Unit = {
-            // A multi-item service job renders the batch view even
-            // when this state has no zip loaded (relaunched while a
-            // batch runs or after it ended).
-            val bs = batchState?.value
-            // The batch view is this state's own batch job: one it
-            // launched or adopted (state.batchJob, set by the
-            // mirror effect above), or one still Running (which
-            // blocks any new input, so it cannot be stale). A held
-            // Done/Cancelled from a previous input falls through
-            // to the single view (the new input's own log) instead
-            // of showing the old batch's log under it.
-            val batchJobView = state.batchJob ||
-                (bs is BatchState.Running && bs.total > 1)
-            if (batchJobView) {
-                if (batchState?.value !is BatchState.Running && status.isNotEmpty()) {
-                    Text(
-                        text = status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                // The whole batch log from the service (header,
-                // one section per item, the summary at the end),
-                // kept across recomposition and recreation by the
-                // state flow; the session-header logLines only
-                // stand in before a job publishes anything.
-                val batchLog = when (bs) {
-                    is BatchState.Running -> bs.batchLog
-                    is BatchState.Done -> bs.batchLog
-                    is BatchState.Cancelled -> bs.batchLog
-                    else -> emptyList()
-                }
-                LogPanel(
-                    lines = batchLog.ifEmpty { logLines },
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                // The single-mode status line, as in the batch
-                // branch above: while running the pill carries it,
-                // and once finished it is the only place the outcome
-                // wording (incl. launch failures no log line covers)
-                // reaches the screen.
-                if (!isRunning && status.isNotEmpty()) {
-                    Text(
-                        text = status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = when (lastResult) {
-                            is DecryptResult.Failure -> MaterialTheme.colorScheme.error
-                            is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-                LogPanel(
-                    lines = logLines,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        // The bar along the bottom is the start button and the
-        // progress in one: tap it to start, it fills while the job
-        // runs and says how the job ended. Tapping it while a job
-        // runs (or while a batch is being prepared) asks first.
-        val actionBar: @Composable () -> Unit = {
-            val bs = batchState?.value
-            val scheme = MaterialTheme.colorScheme
-            val stopLabel = stringResource(R.string.stop_decrypting)
-            val tapToStop = stringResource(R.string.tap_to_stop)
-            val pill: ProgressPillState = when {
-                bs is BatchState.Running -> ProgressPillState(
-                    fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
-                    fillColor = scheme.primary,
-                    label = stringResource(
-                        R.string.batch_running,
-                        bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
-                    ),
-                    trailingHint = tapToStop,
-                    onClick = { showStopDialog = true },
-                    onClickLabel = stopLabel,
-                )
-                preparingBatch -> ProgressPillState(
-                    fill = 0f,
-                    fillColor = scheme.primary,
-                    label = stringResource(R.string.batch_preparing),
-                    trailingHint = tapToStop,
-                    onClick = { showStopDialog = true },
-                    onClickLabel = stopLabel,
-                )
-                isRunning -> ProgressPillState(
-                    fill = percent.coerceIn(0, 100) / 100f,
-                    fillColor = scheme.primary,
-                    label = (if (status.isNotEmpty()) {
-                        stringResource(R.string.progress_percent_status, percent, status)
-                    } else {
-                        stringResource(R.string.progress_percent, percent)
-                    }),
-                    trailingHint = tapToStop,
-                    onClick = { showStopDialog = true },
-                    onClickLabel = stopLabel,
-                )
-                // A held Done/Cancelled is this state's batch
-                // result only when it launched or adopted it
-                // (state.batchJob): after a new input is loaded
-                // (resetForNewInput cleared batchJob) a previous
-                // batch's Done must fall through to the start pill
-                // below, not deadlock it with a dead summary.
-                state.batchJob && bs is BatchState.Done -> {
-                    val ok = bs.results.count { it.result is DecryptResult.Success }
-                    val skipped = bs.results.count { it.result is DecryptResult.AlreadyDecrypted }
-                    val failed = bs.results.count { it.result is DecryptResult.Failure }
-                    ProgressPillState(
-                        fill = 1f,
-                        fillColor = if (failed > 0) scheme.error else scheme.primary,
-                        label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
-                    )
-                }
-                state.batchJob && bs is BatchState.Cancelled ->
-                    ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
-                !isBatch && lastResult is DecryptResult.Success ->
-                    ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
-                !isBatch && lastResult is DecryptResult.AlreadyDecrypted ->
-                    ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted))
-                !isBatch && lastResult is DecryptResult.Cancelled ->
-                    ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
-                !isBatch && lastResult is DecryptResult.Failure ->
-                    ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed))
-                inputMode == InputMode.None -> ProgressPillState(
-                    fill = 0f,
-                    fillColor = scheme.primary,
-                    label = stringResource(R.string.progress_pick_file),
-                    onClick = launchPicker.takeIf { !inputSwitchDisabled },
-                    isButton = true,
-                )
-                else -> ProgressPillState(
-                    fill = 0f,
-                    fillColor = scheme.primary,
-                    label = when {
-                        singleDetecting -> stringResource(R.string.nds_format_detecting)
-                        singleUnsettled -> stringResource(R.string.nds_format_unsettled)
-                        else -> actionLabel
-                    },
-                    onClick = startAction.takeIf { canStart },
-                    isButton = true,
-                )
-            }
-            ProgressPill(pill, modifier = Modifier.fillMaxWidth())
-        }
         val controlsCard: @Composable (Modifier) -> Unit = { modifier ->
             Card(
                 modifier = modifier,
@@ -1932,7 +1796,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    statusLogContent()
+                    StatusLogPanel(state, Modifier.weight(1f))
                 }
             }
         } else {
@@ -1953,11 +1817,22 @@ fun DecryptScreen(state: DecryptUiState) {
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    statusLogContent()
+                    StatusLogPanel(state, Modifier.weight(1f))
                 }
             }
         }
-        actionBar()
+        JobActionBar(
+            state = state,
+            isBatch = isBatch,
+            actionLabel = actionLabel,
+            singleDetecting = singleDetecting,
+            singleUnsettled = singleUnsettled,
+            canStart = canStart,
+            inputSwitchDisabled = inputSwitchDisabled,
+            launchPicker = launchPicker,
+            startAction = startAction,
+            onStopTap = { showStopDialog = true },
+        )
         }
     }
 
@@ -2051,6 +1926,336 @@ fun DecryptScreen(state: DecryptUiState) {
     }
 }
 
+// Mirror a service job into DecryptUiState: the single-file
+// fields, the batch log lines (pulled from the service's
+// append-only BatchLog by cursor whenever its conflated version
+// flow moves -- however many lines that spans, and catching up
+// lines emitted while this screen was in Settings/About), the
+// running-batch snapshot the action bar reads, and a finished
+// batch's results/cancel, so all of it survives leaving this
+// composition and the finished service's destruction alike.
+// Keyed on the service state (a StateFlow, so a fresh bind
+// replays its current value and re-attaches here).
+//
+// Ownership: a Running job is always adopted (inputSwitchDisabled
+// blocks any new input while it runs, so it cannot be stale), and
+// loads its log. A held Done/Cancelled is mirrored only for a job
+// this state launched or adopted while running (singleJob /
+// batchJob); after resetForNewInput clears those flags a held
+// terminal state must not resurrect onto the new input. There is
+// deliberately no adoption for a finished job when no input is
+// loaded: a finished job stopSelf'd its service, so a fresh bind
+// reads the new instance's Idle, never that Done -- such a
+// branch could never run. Its display, when this state launched
+// it, is already in the mirrors above.
+@Composable
+private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
+    val ctx = LocalContext.current
+    val bs = service?.state?.collectAsState()?.value
+    val jobLog = service?.batchLog?.collectAsState()?.value
+    val logVersion = jobLog?.version?.collectAsState()?.value ?: 0
+    LaunchedEffect(bs, jobLog, logVersion) {
+        state.jobRunning = bs is BatchState.Running
+        state.runningBatch = bs as? BatchState.Running
+        val bs = bs ?: return@LaunchedEffect
+        val isBatchJob = when (bs) {
+            is BatchState.Running -> bs.total > 1
+            is BatchState.Done -> bs.results.size > 1
+            is BatchState.Cancelled -> bs.total > 1
+            BatchState.Idle -> false
+        }
+        if (bs is BatchState.Running && isBatchJob) state.batchJob = true
+        val ownsJob = when (bs) {
+            is BatchState.Running -> true
+            is BatchState.Done -> if (isBatchJob) state.batchJob else state.singleJob
+            is BatchState.Cancelled -> if (bs.total > 1) state.batchJob else state.singleJob
+            BatchState.Idle -> false
+        }
+        // Catch the log mirrors up first (cursor reads, a no-op
+        // when already current), so terminal branches below see
+        // every line -- including ones emitted between the last
+        // Running pass and this Done/Cancelled.
+        if (ownsJob && jobLog != null) {
+            if (isBatchJob) {
+                state.catchUpBatchLog(jobLog)
+            } else {
+                state.catchUpSingleLog(jobLog)
+            }
+        }
+        when (bs) {
+            is BatchState.Running -> {
+                if (isBatchJob || bs.total != 1) return@LaunchedEffect
+                state.singleJob = true
+                state.isRunning = true
+                // Adopt the launched format too: a job adopted
+                // after relaunch never went through a launch
+                // here, so without this the fallback warning
+                // below would read the Cia default until Done.
+                state.requestedFormat = bs.requestedFormat
+                state.percent = bs.currentPercent
+                if (bs.statusMessage.isNotEmpty()) state.status = bs.statusMessage
+                state.metadata = bs.currentMetadata
+            }
+            is BatchState.Done -> {
+                if (isBatchJob) {
+                    if (!state.batchJob) return@LaunchedEffect
+                    state.finishedBatchResults = bs.results
+                    state.batchCancelled = false
+                    state.isRunning = false
+                    return@LaunchedEffect
+                }
+                if (!state.singleJob) return@LaunchedEffect
+                val r = bs.results.singleOrNull() ?: return@LaunchedEffect
+                state.requestedFormat = bs.requestedFormat
+                state.isRunning = false
+                state.lastResult = r.result
+                state.metadata = r.metadata
+                // The item's one log copy lives in the BatchLog
+                // section; the catch-up above already mirrored it
+                // incrementally, this makes the finished body exact.
+                if (jobLog != null && jobLog.sectionCount > 0) {
+                    state.replaceLogBody(jobLog.itemBodyLines(0))
+                    state.mirroredSingleLog = jobLog
+                    state.singleLogSeen = jobLog.bodySize(0)
+                    state.singleLogSeenEvictions = jobLog.evictions
+                }
+                state.status = when (val result = r.result) {
+                    is DecryptResult.Success -> {
+                        // The input was already decrypted and this
+                        // run only converted it (the service logged
+                        // the same line per item): mirror it as the
+                        // status, with the format actually written --
+                        // from the result metadata for a 3DS title,
+                        // the requested NDS format otherwise.
+                        val converted = when {
+                            !r.metadata.alreadyDecrypted -> null
+                            r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
+                            r.metadata.actualFormat == ActualFormat.Cia -> "cia"
+                            else -> bs.requestedFormat.extension
+                        }
+                        if (converted != null) {
+                            ctx.getString(R.string.already_decrypted_converted, converted)
+                        } else {
+                            ctx.getString(
+                                if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
+                                    r.metadata.ndsFamily != null
+                                ) {
+                                    R.string.single_done_trimmed
+                                } else {
+                                    R.string.single_done
+                                }
+                            )
+                        }
+                    }
+                    is DecryptResult.AlreadyDecrypted ->
+                        ctx.getString(R.string.error_already_decrypted)
+                    is DecryptResult.Cancelled ->
+                        ctx.getString(R.string.single_cancelled)
+                    is DecryptResult.Failure ->
+                        ctx.getString(R.string.error_generic, result.message)
+                }
+            }
+            is BatchState.Cancelled -> {
+                if (bs.total > 1) {
+                    if (!state.batchJob) return@LaunchedEffect
+                    state.batchCancelled = true
+                    state.finishedBatchResults = null
+                    state.isRunning = false
+                    return@LaunchedEffect
+                }
+                if (!state.singleJob) return@LaunchedEffect
+                state.isRunning = false
+                state.lastResult = DecryptResult.Cancelled
+                state.status = ctx.getString(R.string.single_cancelled)
+                // The catch-up above already mirrored the log up
+                // to the cancel (BatchState.Cancelled carries no
+                // log copy); only the cancelled line is added here.
+                val cancelledLine = ctx.getString(R.string.log_cancelled_by_user)
+                if (state.logLines.lastOrNull() != cancelledLine) {
+                    state.logLines += cancelledLine
+                    state.mirroredLogSize += 1
+                }
+            }
+            BatchState.Idle -> {}
+        }
+    }
+}
+
+// The status line over the log panel, reading only DecryptUiState
+// mirrors: a leaf, so log ticks recompose it without touching the
+// controls (tiles included) beside it. A multi-item job renders
+// the batch view even when this state has no batch input loaded
+// (relaunched while a batch runs or after it ended, while this
+// state launched it); a finished batch renders from the mirrors
+// above, so it is still here after a Settings/About round-trip
+// destroyed the service that produced it.
+@Composable
+private fun StatusLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
+    val batchJobView = state.batchJob ||
+        ((state.runningBatch?.total ?: 0) > 1)
+    if (batchJobView) {
+        if (state.runningBatch == null && state.status.isNotEmpty()) {
+            Text(
+                text = state.status,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        // The mirrored whole-batch log (header, one section per
+        // item, the summary at the end); the session-header
+        // logLines only stand in before the first catch-up lands.
+        val batchLines = state.batchLogLines.ifEmpty { state.logLines }
+        LogPanel(
+            lines = batchLines,
+            listState = state.logListState,
+            previousSize = state.logPreviousSize,
+            modifier = modifier,
+        )
+    } else {
+        // The single-mode status line, as in the batch branch
+        // above: while running the pill carries it, and once
+        // finished it is the only place the outcome wording
+        // (incl. launch failures no log line covers) reaches
+        // the screen.
+        if (!state.isRunning && state.status.isNotEmpty()) {
+            Text(
+                text = state.status,
+                style = MaterialTheme.typography.bodySmall,
+                color = when (state.lastResult) {
+                    is DecryptResult.Failure -> MaterialTheme.colorScheme.error
+                    is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
+        }
+        LogPanel(
+            lines = state.logLines,
+            listState = state.logListState,
+            previousSize = state.logPreviousSize,
+            modifier = modifier,
+        )
+    }
+}
+
+// The bar along the bottom: the start button and the progress in
+// one. Tap it to start, it fills while the job runs and says how
+// the job ended; tapping it while a job runs (or while a batch is
+// being prepared) asks first (onStopTap). A leaf reading only
+// DecryptUiState mirrors, so a progress tick recomposes this bar
+// alone. A finished batch (finishedBatchResults) shows its
+// summary bar instead of re-arming the start button for the same
+// input; resetForNewInput clearing the mirror is what re-arms it.
+@Composable
+private fun JobActionBar(
+    state: DecryptUiState,
+    isBatch: Boolean,
+    actionLabel: String,
+    singleDetecting: Boolean,
+    singleUnsettled: Boolean,
+    canStart: Boolean,
+    inputSwitchDisabled: Boolean,
+    launchPicker: () -> Unit,
+    startAction: () -> Unit,
+    onStopTap: () -> Unit,
+) {
+    val bs = state.runningBatch
+    val scheme = MaterialTheme.colorScheme
+    val stopLabel = stringResource(R.string.stop_decrypting)
+    val tapToStop = stringResource(R.string.tap_to_stop)
+    val pill: ProgressPillState = when {
+        bs != null -> ProgressPillState(
+            fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
+            fillColor = scheme.primary,
+            label = stringResource(
+                R.string.batch_running,
+                bs.index + 1, bs.total, bs.currentPercent, bs.currentName,
+            ),
+            trailingHint = tapToStop,
+            onClick = onStopTap,
+            onClickLabel = stopLabel,
+        )
+        state.preparingBatch -> ProgressPillState(
+            fill = 0f,
+            fillColor = scheme.primary,
+            label = stringResource(R.string.batch_preparing),
+            trailingHint = tapToStop,
+            onClick = onStopTap,
+            onClickLabel = stopLabel,
+        )
+        state.isRunning -> ProgressPillState(
+            fill = state.percent.coerceIn(0, 100) / 100f,
+            fillColor = scheme.primary,
+            label = (if (state.status.isNotEmpty()) {
+                stringResource(R.string.progress_percent_status, state.percent, state.status)
+            } else {
+                stringResource(R.string.progress_percent, state.percent)
+            }),
+            trailingHint = tapToStop,
+            onClick = onStopTap,
+            onClickLabel = stopLabel,
+        )
+        state.finishedBatchResults != null -> {
+            val results = state.finishedBatchResults!!
+            val ok = results.count { it.result is DecryptResult.Success }
+            val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
+            val failed = results.count { it.result is DecryptResult.Failure }
+            ProgressPillState(
+                fill = 1f,
+                fillColor = if (failed > 0) scheme.error else scheme.primary,
+                label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
+            )
+        }
+        state.batchCancelled ->
+            ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
+        !isBatch && state.lastResult is DecryptResult.Success ->
+            ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
+        !isBatch && state.lastResult is DecryptResult.AlreadyDecrypted ->
+            ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted))
+        !isBatch && state.lastResult is DecryptResult.Cancelled ->
+            ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
+        !isBatch && state.lastResult is DecryptResult.Failure ->
+            ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed))
+        state.inputMode == InputMode.None -> ProgressPillState(
+            fill = 0f,
+            fillColor = scheme.primary,
+            label = stringResource(R.string.progress_pick_file),
+            onClick = launchPicker.takeIf { !inputSwitchDisabled },
+            isButton = true,
+        )
+        else -> ProgressPillState(
+            fill = 0f,
+            fillColor = scheme.primary,
+            label = when {
+                singleDetecting -> stringResource(R.string.nds_format_detecting)
+                singleUnsettled -> stringResource(R.string.nds_format_unsettled)
+                else -> actionLabel
+            },
+            onClick = startAction.takeIf { canStart },
+            isButton = true,
+        )
+    }
+    ProgressPill(pill, modifier = Modifier.fillMaxWidth())
+}
+
+// One multi-pick 3DS tile: reads its own preview from the state's
+// maps, so one file's preview landing recomposes only its tile,
+// and a service tick recomposes none of them (the maps are not
+// touched by job state, and the clear callback is remembered).
+@Composable
+private fun MultiPickGameTile(
+    state: DecryptUiState,
+    entry: MultiPickEntryInfo,
+    clearEnabled: Boolean,
+) {
+    val onClear = remember(entry.uri) { { state.removeMultiPickEntry(entry) } }
+    GamePreviewCard(
+        preview = state.multiPickPreviews[entry.uri],
+        loading = state.multiPickPreviewLoading[entry.uri] == true,
+        fileName = entry.name,
+        clear = ClearAction(onClick = onClear, enabled = clearEnabled),
+    )
+}
+
 @Composable
 private fun MetadataLine(metadata: DecryptMetadata) {
     val subtitle = metadata.subtitleText(stringResource(R.string.already_decrypted))
@@ -2073,6 +2278,9 @@ private fun PreviewCard(
     filterQuality: FilterQuality = FilterQuality.Low,
     clear: ClearAction? = null,
 ) {
+    // Wrapped once per distinct bitmap: asImageBitmap() per
+    // recomposition would re-wrap every tile icon on each tick.
+    val imageBitmap = remember(icon) { icon?.asImageBitmap() }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -2093,12 +2301,12 @@ private fun PreviewCard(
                         .clip(RoundedCornerShape(8.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (icon != null) {
+                    if (imageBitmap != null) {
                         // Low is the bitmap Image default (the 3DS
                         // card); the NDS card passes None for sharp
                         // 32x32 banner pixels.
                         Image(
-                            bitmap = icon.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             filterQuality = filterQuality,
@@ -2198,7 +2406,10 @@ private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
 }
 
 // The X on a loaded input's tile.
-private class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
+// A data class so a tile's params compare equal across
+// recompositions (with a remembered onClick): without equality
+// every service tick would recompose and re-wrap every tile.
+private data class ClearAction(val onClick: () -> Unit, val enabled: Boolean)
 
 @Composable
 private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMetadata) {

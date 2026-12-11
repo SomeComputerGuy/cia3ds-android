@@ -7,13 +7,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,13 +27,27 @@ import androidx.compose.ui.unit.dp
 // The log box itself, with no heading row above it: its top edge lines
 // up with the controls card beside it. Save and Copy live in the top
 // bar's log menu (MainActivity LogMenu).
+//
+// listState and previousSize are held by the caller (DecryptUiState),
+// not remembered here: this panel leaves composition on every trip
+// to Settings/About and on every side-by-side/stacked layout switch,
+// and a composition-local holder would reset the reading position
+// (and, via a zeroed previousSize, jump to the bottom) on each
+// return. Held above the screen switch, the same list state and
+// last-seen size survive both, so a mid-log reader stays mid-log.
 @Composable
 fun LogPanel(
     lines: List<String>,
+    listState: LazyListState,
+    previousSize: MutableState<Int>,
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
-    var previousSize by remember { mutableStateOf(0) }
+    var sizeBefore by previousSize
+    // Whether this composition has already judged its first size:
+    // the first pass after a return/recreation restores the held
+    // position instantly (scrollToItem) instead of animating a
+    // replay to the bottom.
+    var restored by remember { mutableStateOf(false) }
 
     // Pin to the bottom only when the reader already is there:
     // judged against the size before this append (the new last
@@ -42,14 +57,24 @@ fun LogPanel(
     // a replaced (shorter) log go to the bottom as before.
     LaunchedEffect(lines.size) {
         if (lines.isEmpty()) {
-            previousSize = 0
+            sizeBefore = 0
+            restored = true
             return@LaunchedEffect
         }
-        val wasAtBottom = lines.size < previousSize ||
-            previousSize == 0 ||
+        // Restored pass with nothing appended while away: the held
+        // list state already sits at the reading position, so just
+        // settle it there instantly.
+        if (!restored && sizeBefore == lines.size) {
+            restored = true
+            listState.scrollToItem(listState.firstVisibleItemIndex.coerceAtMost(lines.size - 1))
+            return@LaunchedEffect
+        }
+        restored = true
+        val wasAtBottom = lines.size < sizeBefore ||
+            sizeBefore == 0 ||
             listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-                ?.let { it >= previousSize - 1 } ?: true
-        previousSize = lines.size
+                ?.let { it >= sizeBefore - 1 } ?: true
+        sizeBefore = lines.size
         if (wasAtBottom) {
             listState.animateScrollToItem(lines.size - 1)
         }

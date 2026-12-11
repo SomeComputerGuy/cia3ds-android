@@ -338,13 +338,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
     }
 
     // The unlimited buffer matters: native emits log and META lines
-    // in bursts while both collectors do full-state work per update
-    // (the service republishes its whole log, the UI recomposes), so
-    // callbackFlow's default 64-slot channel could fill and the bare
-    // trySend below would silently drop lines -- including a Metadata
-    // the finished result is read back from. Fused into the callback
-    // channel, UNLIMITED means trySend only fails once collection is
-    // already gone, where dropping is the right thing.
+    // in bursts, so callbackFlow's default 64-slot channel could
+    // fill and the bare trySend below would silently drop lines --
+    // including a Metadata the finished result is read back from.
+    // Fused into the callback channel, UNLIMITED means trySend only
+    // fails once collection is already gone, where dropping is the
+    // right thing. (The service collector now appends each line to
+    // its BatchLog in O(1) with no publish, and the UI mirror pulls
+    // new lines by cursor on a conflated version flow, so a burst
+    // is one catch-up read rather than one full-state pass per line.)
     private fun engineFlow(
         call: suspend (progressEmit: (Int, String) -> Unit, logEmit: (String) -> Unit) -> DecryptResult,
     ): Flow<DecryptUpdate> = callbackFlow {
