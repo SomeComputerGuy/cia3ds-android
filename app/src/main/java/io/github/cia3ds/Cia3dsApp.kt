@@ -17,7 +17,7 @@ class Cia3dsApp : Application() {
             previous?.uncaughtException(t, e)
         }
         SessionInfo.init(this)
-        LogStream.startSession(this)
+        LogStream.rotateAtProcessStart(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
             val channel = NotificationChannel(

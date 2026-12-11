@@ -9,15 +9,36 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// The lines every log starts with: when the app was started, which
-// build is running and on what device. Settled once at process start
-// (Cia3dsApp.onCreate) so the panel, a saved log and a bug report all
-// carry the same header.
+// The lines every log starts with: which build is running and on
+// what device, settled once at process start (Cia3dsApp.onCreate).
+// When the log starts and how much RAM and App storage were free
+// then are volatile, so header() recomputes them on every call
+// instead of stamping the launch-time numbers into every job log.
 object SessionInfo {
-    @Volatile var header: List<String> = emptyList()
-        private set
+    @Volatile private var appCtx: Context? = null
+    @Volatile private var versionLine = ""
+    @Volatile private var deviceLine = ""
+    @Volatile private var androidLine = ""
+    @Volatile private var abisLine = ""
 
     fun init(ctx: Context) {
+        appCtx = ctx.applicationContext
+        versionLine = "== CIA/NDS Decryptor ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) =="
+        // Many models already start with the maker ("AYN Thor"):
+        // don't print it twice.
+        deviceLine = "Device: " + (
+            if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) {
+                Build.MODEL
+            } else {
+                "${Build.MANUFACTURER} ${Build.MODEL}"
+            }
+        ) + " (${Build.DEVICE})"
+        androidLine = "Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), build ${Build.DISPLAY}"
+        abisLine = "ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}"
+    }
+
+    fun header(): List<String> {
+        val ctx = appCtx ?: return emptyList()
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss zzz", Locale.US).format(Date())
         val mem = runCatching {
             val info = ActivityManager.MemoryInfo()
@@ -28,20 +49,12 @@ object SessionInfo {
             val st = StatFs(ctx.cacheDir.path)
             "${formatBytes(st.availableBytes)} free of ${formatBytes(st.totalBytes)}"
         }.getOrDefault("unknown")
-        header = listOf(
-            "== CIA/NDS Decryptor ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) ==",
+        return listOf(
+            versionLine,
             "Started: $now",
-            // Many models already start with the maker ("AYN Thor"):
-            // don't print it twice.
-            "Device: " + (
-                if (Build.MODEL.startsWith(Build.MANUFACTURER, ignoreCase = true)) {
-                    Build.MODEL
-                } else {
-                    "${Build.MANUFACTURER} ${Build.MODEL}"
-                }
-            ) + " (${Build.DEVICE})",
-            "Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}), build ${Build.DISPLAY}",
-            "ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}",
+            deviceLine,
+            androidLine,
+            abisLine,
             "RAM: $mem",
             "App storage: $storage",
         )
