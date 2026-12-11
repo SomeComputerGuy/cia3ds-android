@@ -101,10 +101,18 @@ inline bool write_all(int fd, const char *buf, size_t size, CopyOutcome &out) {
 /* Regular destination fds get an fdatasync so delayed errors surface
  * here. Pipes and other non-regular fds have nothing to flush. A
  * provider that cannot fdatasync a regular file has nothing to
- * flush either; real delayed errors (ENOSPC, EFBIG, EIO) still fail. */
+ * flush either; real delayed errors (ENOSPC, EFBIG, EIO) still fail.
+ * A destination whose fstat fails is an error, not a skip: the copy
+ * itself succeeded through this fd, so a failed stat means the fd
+ * is broken in a way the caller must hear about here. */
 inline bool flush_dest(int fd, CopyOutcome &out) {
     struct stat st;
-    if (fstat(fd, &st) != 0) return true;
+    while (fstat(fd, &st) != 0) {
+        if (errno == EINTR) continue;
+        out.error = errno;
+        out.phase = CopyPhase::Flush;
+        return false;
+    }
     if (!S_ISREG(st.st_mode)) return true;
     while (fdatasync(fd) != 0) {
         if (errno == EINTR) continue;

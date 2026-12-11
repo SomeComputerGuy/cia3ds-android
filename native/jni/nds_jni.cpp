@@ -44,54 +44,63 @@ bool fd_is_regular(int fd) {
     return fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-/* emit_copy_error needs a sink with emit/emitf; this adapts the
- * plain log callback extract_twl_srl was handed. A null/empty log
- * (the info sniff passes none) makes it a no-op. */
-struct FnSink {
-    const std::function<void(const std::string &)> *log;
-    void emit(const std::string &line) const {
-        if (log && *log) (*log)(line);
-    }
-    void emitf(const char *fmt, ...) const {
-        char buf[1024];
-        va_list ap;
-        va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
-        va_end(ap);
-        emit(buf);
-    }
+/* Sink for the paths that log nowhere (the browse-time info sniff
+ * has no log callback): emit_copy_error and twl_cia_extract_srl both
+ * talk to a sink with emit/emitf, and this one drops every line. */
+struct NullSink {
+    void emit(const std::string &) const {}
+    void emitf(const char *, ...) const {}
 };
 
-/* Stages a DSiWare (TWL) CIA fd under work (which must exist) and
- * extracts its SRL content there, verifying it against the TMD hash
- * in meta. On success srl_path holds work/content.srl. Return codes
- * match twl_cia_extract_srl (0, 13, 22, 24). */
-int extract_twl_srl(int fd, const std::string &seeddb_path,
-                    const std::string &work, const SniffedMetadata &meta,
-                    const std::function<void(const std::string &)> &log,
+/* Stages fd to dest (which must be writable), reporting the copy's
+ * raw 0..100 percentage to progress when the total is known and
+ * polling cancelled between chunks. Returns 0 on success, 13 when
+ * cancelled and 22 on IO error (already logged through sink). */
+template <typename Sink>
+int stage_fd_to_path(int fd, const std::string &dest, const Sink &sink,
+                     const std::function<void(int)> &progress,
+                     const std::function<bool()> &cancelled) {
+    CopyOptions opts;
+    opts.progress = progress;
+    opts.cancelled = cancelled;
+    CopyOutcome out;
+    if (!copy_fd_to_path(fd, dest, out, opts)) {
+        if (!out.cancelled) {
+            emit_copy_error(sink, "staging input to the working file",
+                            out, false);
+        }
+        return out.cancelled ? 13 : 22;
+    }
+    return 0;
+}
+
+/* Extracts the SRL of a DSiWare (TWL) CIA under work (which must
+ * exist), verifying it against the TMD hash in meta; on success
+ * srl_path holds work/content.srl. When cia_path is empty, fd is
+ * staged to work/input.cia first; otherwise cia_path is the
+ * already-staged CIA and fd is ignored. progress receives the raw
+ * 0..100 staging-copy percentage only: ctrtool extraction has no
+ * progress source, so it reports nothing and the caller's bar holds
+ * at its end-of-staging mark for that leg. Mapping the raw
+ * percentage into the caller's range is the caller's job, done in
+ * exactly one place per entry point. Return codes match
+ * twl_cia_extract_srl (0, 13, 22, 24). */
+template <typename Sink>
+int extract_twl_srl(int fd, const std::string &cia_path,
+                    const std::string &seeddb_path, const std::string &work,
+                    const SniffedMetadata &meta, const Sink &sink,
                     const std::function<void(int)> &progress,
                     const std::function<bool()> &cancelled,
                     std::string &srl_path) {
-    auto stage_progress = [&](int pct) {
-        if (progress) progress(pct * 40 / 100);
-    };
-    CopyOutcome stage_out;
-    CopyOptions stage_opts;
-    stage_opts.progress = stage_progress;
-    stage_opts.cancelled = cancelled;
-    if (!copy_fd_to_path(fd, work + "/input.cia", stage_out, stage_opts)) {
-        if (!stage_out.cancelled) {
-            emit_copy_error(FnSink{&log}, "staging input to the working file",
-                            stage_out, false);
-        }
-        return stage_out.cancelled ? 13 : 22;
+    std::string staged_cia = cia_path;
+    if (staged_cia.empty()) {
+        staged_cia = work + "/input.cia";
+        int rc = stage_fd_to_path(fd, staged_cia, sink, progress, cancelled);
+        if (rc != 0) return rc;
     }
-    if (progress) progress(40);
-    int rc = twl_cia_extract_srl(work + "/input.cia", seeddb_path, work,
-                                 meta.content0_sha256, log, cancelled,
-                                 srl_path);
-    if (progress) progress(60);
-    return rc;
+    return twl_cia_extract_srl(staged_cia, seeddb_path, work,
+                               meta.content0_sha256, sink, cancelled,
+                               srl_path);
 }
 
 /* Builds the Kotlin-side NdsInfoResult (text, icon, failed)
@@ -139,6 +148,46 @@ jobject make_failed_nds_info_result(JNIEnv *env) {
     return make_nds_info_result(env, "", nullptr, false, true);
 }
 
+/* The plain-ROM info tail, shared by the lock-free regular-fd path
+ * and the staged pipe path in nativeNdsInfo. rc 20 is the settled
+ * not-a-ROM verdict and gets null; a truncated ROM with a valid
+ * header still reports what was found (sniff filled the family) and
+ * returns info even though its rc is 22; an empty family with any
+ * other rc is a sniff that could not settle (unreadable input) and
+ * reports failed instead of a confident not-NDS. */
+jobject make_info_result_from_fd(JNIEnv *env, int fd) {
+    NdsInfo info;
+    int sniff_rc = nds_sniff_fd(fd, info);
+    if (sniff_rc == 20) {
+        return nullptr;
+    }
+    if (info.family.empty()) {
+        return make_failed_nds_info_result(env);
+    }
+    uint32_t pixels[32 * 32];
+    bool has_icon = nds_banner_icon_fd(fd, pixels);
+    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
+}
+
+/* The TWL info tail, shared by both nativeNdsInfo TWL branches: the
+ * metadata sniff already settled this as a TWL CIA, so an SRL that
+ * does not sniff as a ROM is a failed sniff, not a not-NDS verdict
+ * for the 3DS engine to pick up. The banner icon is decoded here,
+ * while the extracted SRL is at hand, so no second icon call or
+ * cache is needed. */
+jobject make_info_result_from_twl_srl(JNIEnv *env,
+                                      const std::string &srl_path) {
+    NdsInfo info;
+    int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
+    if (sniff_rc == 20 || info.family.empty()) {
+        return make_failed_nds_info_result(env);
+    }
+    uint32_t pixels[32 * 32];
+    bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
+    std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
+    return make_nds_info_result(env, text, pixels, has_icon, false);
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jobject JNICALL
@@ -148,13 +197,52 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
      * a cart dump of the same title would: stage the CIA, extract the
      * title (ctrtool --contents) and sniff the SRL. The seeddb/tmp
-     * params are only touched on this branch. */
+     * params are only touched on the slow (staging/extraction) paths.
+     * Both slow paths run under g_process_mutex (they share g_cancel,
+     * ctrtool's stdout redirection and the fixed staging dir with the
+     * job entry points), clear g_cancel at start like every job so a
+     * stale flag cannot fail the sniff, and poll it through the
+     * staging copy and the extraction checks so the cancel button
+     * works during the sniff too. The pure pread sniff of a regular
+     * non-TWL fd touches none of that state and stays lock-free. */
+    auto cancelled = []() -> bool {
+        return g_cancel.load(std::memory_order_relaxed);
+    };
+    if (fd_is_regular((int)inFd)) {
+        SniffedMetadata meta;
+        if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid
+                && meta.is_twl_cia) {
+            std::lock_guard<std::mutex> lock(g_process_mutex);
+            g_cancel.store(false, std::memory_order_relaxed);
+            std::string seeddb_path;
+            std::string tmp_dir;
+            if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
+                !jstring_to_string(env, jTmpDir, tmp_dir)) {
+                return make_failed_nds_info_result(env);
+            }
+            std::string work = tmp_dir + "/nds-info-work";
+            rmtree(work);
+            WorkGuard work_guard{work};
+            if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
+                return make_failed_nds_info_result(env);
+            }
+            std::string srl_path;
+            int rc = extract_twl_srl((int)inFd, "", seeddb_path, work, meta,
+                                     NullSink{}, std::function<void(int)>(),
+                                     cancelled, srl_path);
+            if (rc != 0) return make_failed_nds_info_result(env);
+            return make_info_result_from_twl_srl(env, srl_path);
+        }
+        return make_info_result_from_fd(env, (int)inFd);
+    }
+
     /* A pipe-backed (non-regular) fd cannot be pread-sniffed: stage
      * it to a regular file first (copy_file.h reads it sequentially,
      * like the 3DS path's staging copy), then run the same tests on
-     * the staged file. */
-    if (!fd_is_regular((int)inFd)) {
+     * the staged file through the shared tails above. */
+    {
         std::lock_guard<std::mutex> lock(g_process_mutex);
+        g_cancel.store(false, std::memory_order_relaxed);
         std::string seeddb_path;
         std::string tmp_dir;
         if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
@@ -167,106 +255,26 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
         if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
             return make_failed_nds_info_result(env);
         }
-        CopyOutcome stage_out;
-        if (!copy_fd_to_path((int)inFd, work + "/input.bin", stage_out)) {
-            return make_failed_nds_info_result(env);
-        }
+        std::string staged_path = work + "/input.bin";
+        int src = stage_fd_to_path((int)inFd, staged_path, NullSink{},
+                                   std::function<void(int)>(), cancelled);
+        if (src != 0) return make_failed_nds_info_result(env);
         FdGuard staged_fd;
-        staged_fd.fd = open((work + "/input.bin").c_str(), O_RDONLY);
+        staged_fd.fd = open(staged_path.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) return make_failed_nds_info_result(env);
-        SniffedMetadata staged_meta;
-        bool staged_twl = sniff_metadata_from_fd(staged_fd.fd, staged_meta)
-                       && staged_meta.valid && staged_meta.is_twl_cia;
-        if (staged_twl) {
+        SniffedMetadata meta;
+        if (sniff_metadata_from_fd(staged_fd.fd, meta) && meta.valid
+                && meta.is_twl_cia) {
             std::string srl_path;
-            /* Already staged above: extract straight from the staged
-             * CIA instead of copying the input a second time. */
-            int rc = twl_cia_extract_srl(work + "/input.bin", seeddb_path,
-                                         work, staged_meta.content0_sha256,
-                                         std::function<void(const std::string &)>(),
-                                         std::function<bool()>(), srl_path);
+            int rc = extract_twl_srl(staged_fd.fd, staged_path, seeddb_path,
+                                     work, meta, NullSink{},
+                                     std::function<void(int)>(), cancelled,
+                                     srl_path);
             if (rc != 0) return make_failed_nds_info_result(env);
-            NdsInfo info;
-            int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
-            if (sniff_rc == 20 || info.family.empty()) {
-                return make_failed_nds_info_result(env);
-            }
-            uint32_t pixels[32 * 32];
-            bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
-            std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-            return make_nds_info_result(env, text, pixels, has_icon, false);
+            return make_info_result_from_twl_srl(env, srl_path);
         }
-        NdsInfo info;
-        int sniff_rc = nds_sniff_fd(staged_fd.fd, info);
-        if (sniff_rc == 20) {
-            return nullptr;
-        }
-        if (info.family.empty()) {
-            return make_failed_nds_info_result(env);
-        }
-        uint32_t pixels[32 * 32];
-        bool has_icon = nds_banner_icon_fd(staged_fd.fd, pixels);
-        return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
+        return make_info_result_from_fd(env, staged_fd.fd);
     }
-    SniffedMetadata meta;
-    if (sniff_metadata_from_fd((int)inFd, meta) && meta.valid && meta.is_twl_cia) {
-        std::lock_guard<std::mutex> lock(g_process_mutex);
-        std::string seeddb_path;
-        std::string tmp_dir;
-        if (!jstring_to_string(env, jSeedDb, seeddb_path) ||
-            !jstring_to_string(env, jTmpDir, tmp_dir)) {
-            return make_failed_nds_info_result(env);
-        }
-        std::string work = tmp_dir + "/nds-info-work";
-        rmtree(work);
-        WorkGuard work_guard{work};
-        if (!make_dir_p(tmp_dir) || !make_dir_p(work)) {
-            return make_failed_nds_info_result(env);
-        }
-        /* The info sniff is not a cancellable job: pass no cancel
-         * callback. Jobs clear g_cancel at start, so a stale flag
-         * left by an earlier cancel cannot fail the sniff either. */
-        std::string srl_path;
-        int rc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
-                                 std::function<void(const std::string &)>(),
-                                 std::function<void(int)>(),
-                                 std::function<bool()>(), srl_path);
-        if (rc != 0) return make_failed_nds_info_result(env);
-        NdsInfo info;
-        int sniff_rc = nds_sniff_path(srl_path.c_str(), info);
-        /* The metadata sniff already settled this as a TWL CIA, so
-         * an SRL that does not sniff as a ROM is a failed sniff,
-         * not a not-NDS verdict for the 3DS engine to pick up. A
-         * truncated ROM with a valid header still reports its
-         * family above and returns info below. */
-        if (sniff_rc == 20 || info.family.empty()) {
-            return make_failed_nds_info_result(env);
-        }
-        /* Decode the banner icon now, while the extracted SRL is at
-         * hand, and return it with the info: one extraction serves
-         * both, so no second icon call or cache is needed. */
-        uint32_t pixels[32 * 32];
-        bool has_icon = nds_banner_icon_path(srl_path.c_str(), pixels);
-        std::string text = nds_format_info(info) + "\ncontainer=twl-cia";
-        return make_nds_info_result(env, text, pixels, has_icon, false);
-    }
-    NdsInfo info;
-    int sniff_rc = nds_sniff_fd((int)inFd, info);
-    /* rc 20 is the settled not-a-ROM verdict and gets null. A
-     * truncated ROM with a valid header still reports what was found
-     * (sniff filled the family) and returns info below even though
-     * its rc is 22; an empty family with any other rc is a sniff
-     * that could not settle (unreadable/non-regular input) and
-     * reports failed instead of a confident not-NDS. */
-    if (sniff_rc == 20) {
-        return nullptr;
-    }
-    if (info.family.empty()) {
-        return make_failed_nds_info_result(env);
-    }
-    uint32_t pixels[32 * 32];
-    bool has_icon = nds_banner_icon_fd((int)inFd, pixels);
-    return make_nds_info_result(env, nds_format_info(info), pixels, has_icon, false);
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -336,6 +344,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         return g_cancel.load(std::memory_order_relaxed);
     };
 
+    /* The one 5..40 leg shared by the staging copies and the DSiWare
+     * extraction staging: helpers report a raw 0..100 percentage and
+     * this lambda factory is the only place that maps it into the
+     * leg's range (the label differs per leg). */
+    auto leg_progress = [&](const char *label) {
+        return [&, label](int pct) {
+            progress.post(5 + pct * 35 / 100, label);
+        };
+    };
+
     progress.post(2, "Reading metadata");
     /* A DSiWare (TWL) CIA is handled like the cart dump of the title
      * inside it: the SRL is extracted first (below), then the usual
@@ -387,22 +405,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     if (!regular) {
         staged_input = work + "/input.bin";
         progress.post(5, "Staging input");
-        auto staging_progress = [&](int pct) {
-            progress.post(5 + pct * 35 / 100, "Staging input");
-        };
-        CopyOutcome stage_out;
-        CopyOptions stage_opts;
-        stage_opts.progress = staging_progress;
-        stage_opts.cancelled = cancelled;
-        if (!copy_fd_to_path((int)inFd, staged_input, stage_out, stage_opts)) {
-            if (stage_out.cancelled) {
-                sink.emit("Cancelled by user.");
-                return 13;
-            }
-            emit_copy_error(sink, "staging input to the working file",
-                            stage_out, false);
-            return 22;
+        int src = stage_fd_to_path((int)inFd, staged_input, sink,
+                                   leg_progress("Staging input"), cancelled);
+        if (src == 13) {
+            sink.emit("Cancelled by user.");
+            return 13;
         }
+        if (src != 0) return 22;
         FdGuard staged_fd;
         staged_fd.fd = open(staged_input.c_str(), O_RDONLY);
         if (staged_fd.fd < 0) {
@@ -430,27 +439,17 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     std::string staged;
     if (is_twl) {
         /* Pipe-backed input was already staged above (progress up to
-         * 40): start extraction at that ceiling instead of jumping
-         * back to 5. The regular-fd path has no staging leg yet. */
+         * 40): extraction starts at that ceiling instead of jumping
+         * back to 5. The regular-fd path stages inside
+         * extract_twl_srl, reporting raw percentages through the
+         * same 5..40 leg. ctrtool extraction itself reports no
+         * progress, so the bar holds during it. */
         progress.post(staged_input.empty() ? 5 : 40,
                       "Extracting DSiWare title");
-        int erc;
-        if (!staged_input.empty()) {
-            /* Already staged above: extract straight from the staged
-             * CIA instead of copying the input a second time. */
-            erc = twl_cia_extract_srl(staged_input, seeddb_path, work,
-                                      meta.content0_sha256,
-                                      [&](const std::string &line) { sink.emit(line); },
-                                      cancelled, staged);
-            progress.post(40, "Extracting DSiWare title");
-        } else {
-            auto extract_progress = [&](int pct) {
-                progress.post(5 + pct * 35 / 100, "Extracting DSiWare title");
-            };
-            erc = extract_twl_srl((int)inFd, seeddb_path, work, meta,
-                                  [&](const std::string &line) { sink.emit(line); },
-                                  extract_progress, cancelled, staged);
-        }
+        int erc = extract_twl_srl((int)inFd, staged_input, seeddb_path,
+                                  work, meta, sink,
+                                  leg_progress("Extracting DSiWare title"),
+                                  cancelled, staged);
         if (erc == 13) {
             sink.emit("Cancelled by user.");
             return 13;
@@ -472,22 +471,13 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     } else {
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
-        auto staging_progress = [&](int pct) {
-            progress.post(5 + pct * 35 / 100, "Staging input");
-        };
-        CopyOutcome stage_out;
-        CopyOptions stage_opts;
-        stage_opts.progress = staging_progress;
-        stage_opts.cancelled = cancelled;
-        if (!copy_fd_to_path((int)inFd, staged, stage_out, stage_opts)) {
-            if (stage_out.cancelled) {
-                sink.emit("Cancelled by user.");
-                return 13;
-            }
-            emit_copy_error(sink, "staging input to the working file",
-                            stage_out, false);
-            return 22;
+        int src = stage_fd_to_path((int)inFd, staged, sink,
+                                   leg_progress("Staging input"), cancelled);
+        if (src == 13) {
+            sink.emit("Cancelled by user.");
+            return 13;
         }
+        if (src != 0) return 22;
     }
 
     sink.emitf("nds: family=%s title=%s gamecode=%s secure=%s modcrypt=%s "
