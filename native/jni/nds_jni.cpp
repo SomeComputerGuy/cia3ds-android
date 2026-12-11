@@ -326,6 +326,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     }
 
     sink.emitf("META: family=%s", info.family.c_str());
+    if (((int)ops & NDS_OP_TRIM) && !info.trim_available) {
+        sink.emit("META: trim_actual=untrimmed");
+    }
 
     progress.post(85, "Saving output");
     auto saving_progress = [&](int pct) {

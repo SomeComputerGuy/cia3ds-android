@@ -1507,14 +1507,22 @@ private fun NdsPreviewCard(info: NdsInfo) {
 
 @Composable
 private fun FormatFallbackWarning(requested: OutputFormat, metadata: DecryptMetadata) {
-    val actual = metadata.actualFormat ?: return
-    val mismatch = requested.useNcsdRebuild && actual == ActualFormat.Cia
-    if (!mismatch) return
-    Text(
-        text = stringResource(R.string.single_format_fallback, requested.extension),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.tertiary,
-    )
+    val actual = metadata.actualFormat
+    val mismatch = actual != null && requested.useNcsdRebuild && actual == ActualFormat.Cia
+    if (mismatch) {
+        Text(
+            text = stringResource(R.string.single_format_fallback, requested.extension),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.tertiary,
+        )
+    }
+    if (metadata.trimFallback) {
+        Text(
+            text = stringResource(R.string.single_trim_fallback),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.tertiary,
+        )
+    }
 }
 
 @Composable
@@ -1596,6 +1604,13 @@ private fun BatchStateBlock(state: BatchState?, onCancel: () -> Unit) {
                             R.string.single_format_fallback,
                             state.requestedFormat.extension,
                         ),
+                        color = MaterialTheme.colorScheme.tertiary,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (meta.trimFallback && r.result is DecryptResult.Success) {
+                    Text(
+                        "    " + stringResource(R.string.single_trim_fallback),
                         color = MaterialTheme.colorScheme.tertiary,
                         style = MaterialTheme.typography.bodySmall,
                     )

@@ -25,7 +25,8 @@ share no mutable state and need no lock.
   Blowfish decryption (with the built-in `encr_data` card hash table)
   and `DecryptSecureArea`.
 - `source/crc.cpp`, `source/crc.h` - the CRC-16 table and `CalcCrc16`.
-- `source/header.h` - the packed 0x4000-byte cartridge header struct.
+- `source/header.h` - the packed 0x1000-byte cartridge header struct
+  (the first part of the 0x4000-byte header area).
 - `source/ndstool.h`, `source/types.h`, `source/little.h` - declarations
   the above include.
 

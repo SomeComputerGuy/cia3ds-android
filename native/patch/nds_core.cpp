@@ -375,6 +375,7 @@ std::string nds_format_info(const NdsInfo &info) {
     snprintf(sizebuf, sizeof(sizebuf), "\nfile_size=%llu",
              (unsigned long long)info.file_size);
     out += sizebuf;
+    out += info.trim_available ? "\ntrim_available=1" : "\ntrim_available=0";
     return out;
 }
 
@@ -433,6 +434,16 @@ int nds_process_staged(const char *path, int ops,
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) && !info.modcrypt_present) {
         emit("ERR: this ROM has no modcrypt areas");
+        return 21;
+    }
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) && info.modcrypt == "unknown") {
+        /* The header digests match neither the stored nor the decrypted
+         * ARM9i/ARM7i bytes (e.g. homebrew with zeroed digests), so
+         * toggling the areas could as easily encrypt plain binaries as
+         * decrypt encrypted ones. Refuse rather than guess. */
+        emit("ERR: modcrypt state cannot be verified for this ROM "
+             "(header digests match neither form); refusing to "
+             "decrypt the modcrypt areas");
         return 21;
     }
     /* An unusable trim size (trim_available false without the file
@@ -534,20 +545,14 @@ int nds_process_staged(const char *path, int ops,
 
     /* Modcrypt: AES-CTR, so the transform is its own inverse. The
      * state detected from the header digests (see nds_sniff_fd) makes
-     * an already-decrypted request a logged no-op; when the digests
-     * match neither form (unknown, e.g. homebrew with zeroed digests)
-     * the transform is applied anyway, with a warning. The header
-     * fields it reads (0x300, 0x314, 0x350) sit in the preserved DSi
-     * extension. */
+     * an already-decrypted request a logged no-op; an unverifiable
+     * (unknown) state was refused above, before anything mutated.
+     * The header fields it reads (0x300, 0x314, 0x350) sit in the
+     * preserved DSi extension. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
         if (info.modcrypt == "decrypted") {
             emit("modcrypt areas already decrypted; nothing to do");
         } else {
-            if (info.modcrypt == "unknown") {
-                emit("WARNING: modcrypt state unknown (header digests do "
-                     "not verify); the decrypt transform will toggle "
-                     "the modcrypt areas");
-            }
             emit("decrypting modcrypt areas");
             FILE *f = fopen(path, "r+b");
             if (!f) {
@@ -564,9 +569,7 @@ int nds_process_staged(const char *path, int ops,
                 return 22;
             }
             emit("modcrypt areas done");
-            if (outcome && info.modcrypt != "unknown") {
-                outcome->modcrypt = "decrypted";
-            }
+            if (outcome) outcome->modcrypt = "decrypted";
         }
     }
 

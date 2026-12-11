@@ -384,6 +384,7 @@ data class DecryptMetadata(
     val version: String? = null,
     val actualFormat: ActualFormat? = null,
     val ndsFamily: NdsFamily? = null,
+    val trimFallback: Boolean = false,
 ) {
     fun mergedWith(line: String): DecryptMetadata {
         val m = META_RE.matchEntire(line.trim()) ?: return this
@@ -394,6 +395,7 @@ data class DecryptMetadata(
             "kind" -> copy(kind = TitleKind.fromNative(value))
             "version" -> copy(version = value.takeIf { it.isNotEmpty() })
             "format_actual" -> copy(actualFormat = ActualFormat.fromNative(value))
+            "trim_actual" -> copy(trimFallback = value == "untrimmed")
             "family" -> copy(ndsFamily = NdsFamily.fromNative(value))
             else -> this
         }
@@ -499,8 +501,9 @@ enum class NdsAreaState(val token: String) {
     companion object {
         fun fromNative(s: String): NdsAreaState = when (s) {
             "encrypted" -> Encrypted
-            // DSi digests match neither form: areas toggle either way.
-            // opsFor treats Unknown like Encrypted (not None/Decrypted).
+            // DSi digests match neither form, so the modcrypt state
+            // cannot be verified: opsFor never requests the modcrypt
+            // op for it, and the engine refuses it (21) if asked.
             "unknown" -> Unknown
             "decrypted" -> Decrypted
             "none" -> None
@@ -517,6 +520,9 @@ data class NdsInfo(
     val bannerTitle: String = "",
     val secure: NdsAreaState = NdsAreaState.Unknown,
     val modcrypt: NdsAreaState = NdsAreaState.Unknown,
+    val usedSize: Long = 0,
+    val fileSize: Long = 0,
+    val trimAvailable: Boolean = false,
     val icon: Bitmap? = null,
 ) {
     companion object {
@@ -529,14 +535,25 @@ data class NdsInfo(
                 kv[line.substring(0, cut).trim()] = line.substring(cut + 1).trim()
             }
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
+            val fileSize = kv["file_size"]?.toLongOrNull() ?: 0L
+            // A ROM shorter than the 0x4000 header: native fills the
+            // header fields but leaves secure/modcrypt at their
+            // provisional "none". Those are not findings, so report
+            // them unknown instead of a real "no secure area".
+            val truncated = fileSize in 1 until 0x4000
             return NdsInfo(
                 family = family,
                 title = kv["title"] ?: "",
                 gamecode = kv["gamecode"] ?: "",
                 maker = kv["maker"] ?: "",
                 bannerTitle = kv["banner_title"] ?: "",
-                secure = NdsAreaState.fromNative(kv["secure"] ?: ""),
-                modcrypt = NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
+                secure = if (truncated) NdsAreaState.Unknown
+                    else NdsAreaState.fromNative(kv["secure"] ?: ""),
+                modcrypt = if (truncated) NdsAreaState.Unknown
+                    else NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
+                usedSize = kv["used_size"]?.toLongOrNull() ?: 0L,
+                fileSize = fileSize,
+                trimAvailable = kv["trim_available"] == "1",
             )
         }
     }
@@ -561,9 +578,9 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         if (info.secure != NdsAreaState.None && info.secure != NdsAreaState.Decrypted) {
             ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
-        if (info.family.isDsi && info.modcrypt != NdsAreaState.None &&
-            info.modcrypt != NdsAreaState.Decrypted
-        ) {
+        // Encrypted only: an unknown state cannot be verified from
+        // the header digests, so its areas must not be toggled.
+        if (info.family.isDsi && info.modcrypt == NdsAreaState.Encrypted) {
             ops = ops or Cia3ds.NDS_OP_MODCRYPT_DECRYPT
         }
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM

@@ -36,6 +36,7 @@
     <string name="single_cancel">Cancel</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
+    <string name="single_trim_fallback">Saved untrimmed (the used size in the ROM header is not usable).</string>
 
     <string name="format_label">Output format</string>
     <string name="format_label_3ds">3DS output</string>

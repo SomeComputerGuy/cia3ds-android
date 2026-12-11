@@ -20,7 +20,7 @@
 #include <unistd.h>
 
 #include "mbedtls/aes.h"
-#include "mbedtls/sha1.h"
+#include "mbedtls/md.h"
 
 #define MODCRYPT_FLAG_OFFSET 0x1Cu
 #define MODCRYPT_FLAG_ENABLED 0x02u
@@ -197,7 +197,7 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
                 break;
             }
             size_t want = remaining < MODCRYPT_CHUNK ? remaining : MODCRYPT_CHUNK;
-            if (fseek(f, (long)pos, SEEK_SET) != 0 ||
+            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
                 fread(buf, 1, want, f) != want) {
                 rc = EIO;
                 break;
@@ -211,7 +211,7 @@ int nds_modcrypt_apply(FILE *f, const uint8_t *header, uint64_t file_size,
                 }
                 increment_be128(ctr);
             }
-            if (fseek(f, (long)pos, SEEK_SET) != 0 ||
+            if (fseeko(f, (off_t)pos, SEEK_SET) != 0 ||
                 fwrite(buf, 1, want, f) != want || fflush(f) != 0) {
                 rc = EIO;
                 break;
@@ -276,42 +276,8 @@ static int pread_full(int fd, void *buf, size_t n, uint64_t off) {
     return 0;
 }
 
-/* Streaming HMAC-SHA1 over the 64-byte key above (key == block size,
- * so the pads are the key XORed with 0x36 / 0x5C, as in ndstool). */
-struct HmacSha1 {
-    mbedtls_sha1_context inner;
-    uint8_t opad[64];
-};
-
-static int hmac_sha1_begin(struct HmacSha1 *h) {
-    uint8_t pad[64];
-    for (int i = 0; i < 64; i++) {
-        pad[i] = (uint8_t)(kHmacSha1Key[i] ^ 0x36);
-        h->opad[i] = (uint8_t)(kHmacSha1Key[i] ^ 0x5C);
-    }
-    mbedtls_sha1_init(&h->inner);
-    if (mbedtls_sha1_starts_ret(&h->inner) != 0 ||
-        mbedtls_sha1_update_ret(&h->inner, pad, 64) != 0) {
-        mbedtls_sha1_free(&h->inner);
-        return -1;
-    }
-    return 0;
-}
-
-static int hmac_sha1_finish(struct HmacSha1 *h, uint8_t out[20]) {
-    uint8_t inner_digest[20];
-    mbedtls_sha1_context outer;
-    int rc = mbedtls_sha1_finish_ret(&h->inner, inner_digest);
-    mbedtls_sha1_free(&h->inner);
-    if (rc != 0) return -1;
-    mbedtls_sha1_init(&outer);
-    rc = mbedtls_sha1_starts_ret(&outer);
-    if (rc == 0) rc = mbedtls_sha1_update_ret(&outer, h->opad, 64);
-    if (rc == 0) rc = mbedtls_sha1_update_ret(&outer, inner_digest, 20);
-    if (rc == 0) rc = mbedtls_sha1_finish_ret(&outer, out);
-    mbedtls_sha1_free(&outer);
-    return rc != 0 ? -1 : 0;
-}
+/* The HMAC-SHA1 runs through mbedtls_md_hmac_* (the 64-byte key above
+ * is exactly the SHA1 block size); only the key itself is ndstool's. */
 
 /* Add a small block count to a byte-reversed (big-endian) counter. */
 static void add_be128_u64(uint8_t ctr[16], uint64_t v) {
@@ -338,8 +304,8 @@ static int binary_digest_matches(int fd, const uint8_t *header,
                                  uint32_t digest_off,
                                  mbedtls_aes_context *aes,
                                  int *stored_match, int *decrypted_match) {
-    struct HmacSha1 stored;
-    struct HmacSha1 decrypted;
+    mbedtls_md_context_t stored;
+    mbedtls_md_context_t decrypted;
     uint8_t buf[HMAC_CHUNK];
     uint8_t dec[HMAC_CHUNK];
     uint8_t out[20];
@@ -347,9 +313,19 @@ static int binary_digest_matches(int fd, const uint8_t *header,
 
     *stored_match = 0;
     *decrypted_match = 0;
-    if (hmac_sha1_begin(&stored) != 0) return -1;
-    if (hmac_sha1_begin(&decrypted) != 0) {
-        mbedtls_sha1_free(&stored.inner);
+    mbedtls_md_init(&stored);
+    mbedtls_md_init(&decrypted);
+    const mbedtls_md_info_t *md_info =
+        mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    if (md_info == NULL ||
+        mbedtls_md_setup(&stored, md_info, 1) != 0 ||
+        mbedtls_md_setup(&decrypted, md_info, 1) != 0 ||
+        mbedtls_md_hmac_starts(&stored, kHmacSha1Key,
+                                sizeof(kHmacSha1Key)) != 0 ||
+        mbedtls_md_hmac_starts(&decrypted, kHmacSha1Key,
+                                sizeof(kHmacSha1Key)) != 0) {
+        mbedtls_md_free(&stored);
+        mbedtls_md_free(&decrypted);
         return -1;
     }
 
@@ -391,8 +367,8 @@ static int binary_digest_matches(int fd, const uint8_t *header,
                 }
             }
         }
-        if (mbedtls_sha1_update_ret(&stored.inner, buf, want) != 0 ||
-            mbedtls_sha1_update_ret(&decrypted.inner, dec, want) != 0) {
+        if (mbedtls_md_hmac_update(&stored, buf, want) != 0 ||
+            mbedtls_md_hmac_update(&decrypted, dec, want) != 0) {
             rc = -1;
             break;
         }
@@ -400,15 +376,23 @@ static int binary_digest_matches(int fd, const uint8_t *header,
         remaining -= (uint32_t)want;
     }
     if (rc != 0) {
-        mbedtls_sha1_free(&stored.inner);
-        mbedtls_sha1_free(&decrypted.inner);
+        mbedtls_md_free(&stored);
+        mbedtls_md_free(&decrypted);
         return -1;
     }
-    if (hmac_sha1_finish(&stored, out) != 0) return -1;
-    if (memcmp(out, header + digest_off, 20) == 0) *stored_match = 1;
-    if (hmac_sha1_finish(&decrypted, out) != 0) return -1;
-    if (memcmp(out, header + digest_off, 20) == 0) *decrypted_match = 1;
-    return 0;
+    /* Both digests are finished (and both contexts freed) even when
+     * the first finish fails. */
+    int stored_ok = mbedtls_md_hmac_finish(&stored, out) == 0;
+    mbedtls_md_free(&stored);
+    if (stored_ok && memcmp(out, header + digest_off, 20) == 0) {
+        *stored_match = 1;
+    }
+    int decrypted_ok = mbedtls_md_hmac_finish(&decrypted, out) == 0;
+    mbedtls_md_free(&decrypted);
+    if (decrypted_ok && memcmp(out, header + digest_off, 20) == 0) {
+        *decrypted_match = 1;
+    }
+    return (stored_ok && decrypted_ok) ? 0 : -1;
 }
 
 int nds_modcrypt_detect_state(int fd, const uint8_t *header,
