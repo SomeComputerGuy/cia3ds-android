@@ -26,9 +26,10 @@ import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SpaceCheckResult
-import io.github.cia3ds.util.checkFreeSpace
+import io.github.cia3ds.util.SpaceVolumes
 import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.inputExtensionOf
+import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import kotlinx.coroutines.CancellationException
@@ -48,7 +49,7 @@ import kotlinx.coroutines.launch
 class DecryptionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var batchJob: Job? = null
+    @Volatile private var batchJob: Job? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
@@ -246,6 +247,22 @@ class DecryptionService : Service() {
                         )
                     }
 
+                    // The one volume resolution for this item,
+                    // taken lazily at its first space check and
+                    // reused by the pre-extract, pre-sniff and
+                    // post-sniff checks alike: resolving the cache
+                    // and the output's volumes (StatFs, provider
+                    // queries, an fd open) is the expensive part
+                    // and cannot change between phases -- only the
+                    // charge drawn on them does.
+                    var spaceVolumes: SpaceVolumes? = null
+                    fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
+                        val volumes = spaceVolumes
+                            ?: resolveSpaceVolumes(this@DecryptionService, item.output)
+                                .also { spaceVolumes = it }
+                        return volumes.checkFreeSpace(cacheNeededBytes, destNeededBytes)
+                    }
+
                     var tempFile: java.io.File? = null
                     val r = try {
                         val inputUri: Uri = when (val src = item.source) {
@@ -264,11 +281,9 @@ class DecryptionService : Service() {
                                 // failure.
                                 val (preExtractCacheBytes, preExtractDestBytes) =
                                     spaceCharge(item.verdict, fromZip = true)
-                                val preExtractLow = checkFreeSpace(
-                                    this@DecryptionService,
+                                val preExtractLow = checkSpace(
                                     preExtractCacheBytes,
                                     preExtractDestBytes,
-                                    item.output,
                                 ) as? SpaceCheckResult.Low
                                 if (preExtractLow != null) {
                                     results += BatchResult(
@@ -319,18 +334,14 @@ class DecryptionService : Service() {
                         // hint (an unsettled .cia as DSiWare, its worst
                         // case). The exact check on the sniffed info
                         // below still gates the engine itself.
-                        val preSniffLow = if (item.verdict != NdsVerdict.NotNds) {
-                            val (preSniffCacheBytes, preSniffDestBytes) =
-                                spaceCharge(item.verdict, fromZip = false)
-                            checkFreeSpace(
-                                this@DecryptionService,
-                                preSniffCacheBytes,
-                                preSniffDestBytes,
-                                item.output,
-                            ) as? SpaceCheckResult.Low
-                        } else {
-                            null
+                        var preSniffCharge: Pair<Long, Long>? = null
+                        var preSniffResult: SpaceCheckResult? = null
+                        if (item.verdict != NdsVerdict.NotNds) {
+                            val charge = spaceCharge(item.verdict, fromZip = false)
+                            preSniffCharge = charge
+                            preSniffResult = checkSpace(charge.first, charge.second)
                         }
+                        val preSniffLow = preSniffResult as? SpaceCheckResult.Low
                         val sniffResult: NdsSniffResult? =
                             if (preSniffLow != null) {
                                 null
@@ -468,12 +479,18 @@ class DecryptionService : Service() {
                                 )?.delete()
                             }
                             DecryptResult.AlreadyDecrypted
-                        } else when (val space = checkFreeSpace(
-                            this@DecryptionService,
-                            cacheBytes,
-                            destBytes,
-                            item.output,
-                        )) {
+                        } else when (val space =
+                            // Reuse the pre-sniff verdict when the
+                            // sniffed charge is the pair already
+                            // checked (the common case: the sniff
+                            // confirmed the prep verdict): the same
+                            // volumes against the same charge can
+                            // only repeat it. A changed charge --
+                            // the sniff reclassified the item --
+                            // still gets its own check.
+                            preSniffResult?.takeIf {
+                                preSniffCharge == (cacheBytes to destBytes)
+                            } ?: checkSpace(cacheBytes, destBytes)) {
                             is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
                             is SpaceCheckResult.Ok -> {
                                 val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
@@ -520,9 +537,13 @@ class DecryptionService : Service() {
                 // finishing on the producer thread, and a new loop
                 // must not start beside it over the same work
                 // directory, log and global native cancel flag.
+                // Cleared last, after stopSelf: clearing first
+                // would let a new batch take the field in the
+                // window before this stopSelf lands, and be
+                // killed by it.
                 if (batchJob === thisJob) {
-                    batchJob = null
                     stopSelf()
+                    batchJob = null
                 }
             }
         }
@@ -532,10 +553,27 @@ class DecryptionService : Service() {
             // already have taken the field.
             runCatching { if (lock.isHeld) lock.release() }
             if (wakeLock === lock) wakeLock = null
-            // Backstop for completion paths that return before the
-            // job's finally clears batchJob (engine load failure):
-            // clear only if this job still owns the field.
-            if (batchJob === job) batchJob = null
+            // Backstop terminal cleanup for the paths that never
+            // reach the job body's finally: a LAZY job cancelled
+            // before the dispatcher ran its body (the body, and
+            // its finally with it, never executes), and the engine
+            // load failure that returns before the try. The body
+            // settles Done/Cancelled and the foreground itself on
+            // every path it runs, so a state still Running is this
+            // job's alone to settle; Done needs only the field
+            // cleared. batchJob is cleared last, after the cleanup
+            // above: until then startBatch still refuses (the
+            // field is non-null), so no new batch can take the
+            // field, the state or the foreground that this handler
+            // is still settling.
+            if (batchJob === job) {
+                if (_state.value is BatchState.Running) {
+                    _state.value = BatchState.Cancelled
+                    stopForegroundCompat()
+                    stopSelf()
+                }
+                batchJob = null
+            }
         }
         // LAZY above: the field and handler are in place before the
         // body can run or complete.

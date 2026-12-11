@@ -83,7 +83,7 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
     (inputSizeBytes * headroomMultiplier).toLong()
 
 // The one per-volume charge, beside the total it splits: returns
-// the (cacheBytes, destinationBytes) pair checkFreeSpace gates on.
+// the (cacheBytes, destinationBytes) pair SpaceVolumes gates on.
 // The destination side is one input-sized output file -- a trimmed
 // NDS output is smaller, a rebuilt NCSD streamed to the destination
 // is the input's own size, a rebuilt CIA is about the input CIA
@@ -116,53 +116,78 @@ fun spaceChargeBytes(
 
 // One volume's free bytes and filesystem id (statvfs f_fsid, null
 // when that call failed): paths on one filesystem share an fsid,
-// which is how checkFreeSpace tells a shared pool from two volumes.
-private data class SpaceVolume(val availableBytes: Long, val fsid: Long?)
+// which is how SpaceVolumes tells a shared pool from two volumes.
+internal data class SpaceVolume(val availableBytes: Long, val fsid: Long?)
 
 private fun fsidOf(path: String): Long? =
     runCatching { Os.statvfs(path).f_fsid }.getOrNull()
 
-fun checkFreeSpace(
-    ctx: Context,
-    cacheNeededBytes: Long,
-    destNeededBytes: Long,
-    destinationUri: Uri?,
-): SpaceCheckResult {
-    val totalNeededBytes = cacheNeededBytes + destNeededBytes
-    if (totalNeededBytes <= 0L) return SpaceCheckResult.Unknown
+// The (cache, destination) volumes resolved once, so every space
+// check for one item -- the service checks pre-extract, pre-sniff
+// and post-sniff -- reuses the same StatFs / DocumentsProvider /
+// fd resolution instead of paying it per check. Resolving is the
+// expensive part (see resolveSpaceVolumes); checking is then just
+// arithmetic on the snapshot.
+class SpaceVolumes internal constructor(
+    private val cacheVolume: SpaceVolume?,
+    private val destVolume: SpaceVolume?,
+) {
+    fun checkFreeSpace(
+        cacheNeededBytes: Long,
+        destNeededBytes: Long,
+    ): SpaceCheckResult {
+        val totalNeededBytes = cacheNeededBytes + destNeededBytes
+        if (totalNeededBytes <= 0L) return SpaceCheckResult.Unknown
 
+        val cache = cacheVolume
+        val dest = destVolume
+
+        // The two sides on different volumes (both fsids known and
+        // unequal) are gated against their own pools: the staging
+        // peak against cache, the output against the destination.
+        // A Low reports the failing side's own available/needed.
+        // Anything else -- same volume, or an fsid that could not
+        // be read on either side -- charges the summed total
+        // against the smaller reported pool, as the single-pool
+        // gate always has.
+        if (cache != null && dest != null &&
+            cache.fsid != null && dest.fsid != null &&
+            cache.fsid != dest.fsid
+        ) {
+            if (cache.availableBytes < cacheNeededBytes) {
+                return SpaceCheckResult.Low(cache.availableBytes, cacheNeededBytes)
+            }
+            if (dest.availableBytes < destNeededBytes) {
+                return SpaceCheckResult.Low(dest.availableBytes, destNeededBytes)
+            }
+            // Report headroom, not either pool alone: available is
+            // the total need plus the tighter side's slack, so
+            // available >= needed exactly when the check passes --
+            // the same reading the same-volume branch below gives
+            // its single pool.
+            val availableBytes = totalNeededBytes + minOf(
+                cache.availableBytes - cacheNeededBytes,
+                dest.availableBytes - destNeededBytes,
+            )
+            return SpaceCheckResult.Ok(availableBytes, totalNeededBytes)
+        }
+
+        val limiting = listOfNotNull(cache?.availableBytes, dest?.availableBytes).minOrNull()
+            ?: return SpaceCheckResult.Unknown
+
+        return if (limiting < totalNeededBytes) SpaceCheckResult.Low(limiting, totalNeededBytes)
+        else SpaceCheckResult.Ok(limiting, totalNeededBytes)
+    }
+}
+
+fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     val cacheVolume = runCatching { StatFs(ctx.cacheDir.path).availableBytes }
         .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
         .getOrNull()?.let { SpaceVolume(it, fsidOf(ctx.cacheDir.path)) }
 
     val destVolume = destinationUri?.let { volumeForUri(ctx, it) }
 
-    // The two sides on different volumes (both fsids known and
-    // unequal) are gated against their own pools: the staging peak
-    // against cache, the output against the destination. A Low
-    // reports the failing side's own available/needed. Anything
-    // else -- same volume, or an fsid that could not be read on
-    // either side -- charges the summed total against the smaller
-    // reported pool, as the single-pool gate always has.
-    if (cacheVolume != null && destVolume != null &&
-        cacheVolume.fsid != null && destVolume.fsid != null &&
-        cacheVolume.fsid != destVolume.fsid
-    ) {
-        if (cacheVolume.availableBytes < cacheNeededBytes) {
-            return SpaceCheckResult.Low(cacheVolume.availableBytes, cacheNeededBytes)
-        }
-        if (destVolume.availableBytes < destNeededBytes) {
-            return SpaceCheckResult.Low(destVolume.availableBytes, destNeededBytes)
-        }
-        val limiting = minOf(cacheVolume.availableBytes, destVolume.availableBytes)
-        return SpaceCheckResult.Ok(limiting, totalNeededBytes)
-    }
-
-    val limiting = listOfNotNull(cacheVolume?.availableBytes, destVolume?.availableBytes).minOrNull()
-        ?: return SpaceCheckResult.Unknown
-
-    return if (limiting < totalNeededBytes) SpaceCheckResult.Low(limiting, totalNeededBytes)
-    else SpaceCheckResult.Ok(limiting, totalNeededBytes)
+    return SpaceVolumes(cacheVolume, destVolume)
 }
 
 private fun volumeForUri(ctx: Context, uri: Uri): SpaceVolume? {

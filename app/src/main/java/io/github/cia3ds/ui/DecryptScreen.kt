@@ -101,13 +101,13 @@ import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
-import io.github.cia3ds.util.checkFreeSpace
 import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.multiPickSplit
+import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanSettledZip
 import io.github.cia3ds.util.settleZipEntryVerdict
 import io.github.cia3ds.util.spaceFlagsForVerdict
@@ -890,7 +890,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 threeDsRomName = spaceName.isThreeDsRomName(),
                 useNcsdRebuild = format.useNcsdRebuild,
             )
-            val check = checkFreeSpace(ctx, spaceCacheBytes, spaceDestBytes, uri)
+            val check = resolveSpaceVolumes(ctx, uri).checkFreeSpace(spaceCacheBytes, spaceDestBytes)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
@@ -949,7 +949,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
                 peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
             }
-            val check = checkFreeSpace(ctx, peakCacheBytes, peakDestBytes, uri)
+            val check = resolveSpaceVolumes(ctx, uri).checkFreeSpace(peakCacheBytes, peakDestBytes)
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
                 pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
