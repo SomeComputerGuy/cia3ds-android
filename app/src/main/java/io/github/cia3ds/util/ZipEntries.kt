@@ -215,13 +215,17 @@ private suspend fun InputStream.discardCancellable() {
     }
 }
 
-// The entry index over a SAF-readable zip uri. Returns an empty list when
-// the uri cannot be opened. A seekable descriptor is read through its
-// central directory (sizes included, only the retained prefixes are
-// inflated); anything else falls back to the streaming scan. Suspends
-// so both paths stay cancellable (per entry on the seekable path, per
-// chunk on the streaming fallback); CancellationException propagates
-// instead of reading as an empty/corrupt archive.
+// The entry index over a SAF-readable zip uri. Throws IOException
+// when the uri cannot be opened at all -- an unreadable zip is a
+// failed scan, not an empty one, and the caller reports it as such
+// instead of telling the user the archive holds nothing. A seekable
+// descriptor is read through its central directory (sizes included,
+// only the retained prefixes are inflated); anything else falls
+// back to the streaming scan, whose partial result on a corrupt
+// entry still stands. Suspends so both paths stay cancellable (per
+// entry on the seekable path, per chunk on the streaming fallback);
+// CancellationException propagates instead of reading as an
+// empty/corrupt archive.
 suspend fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
     openSeekableZip(ctx, uri)?.let { seekable ->
         val scanned = try {
@@ -251,13 +255,9 @@ suspend fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
         }
         if (scanned != null) return scanned
     }
-    return try {
-        ctx.contentResolver.openInputStream(uri)?.use { scanZipEntries(it) } ?: emptyList()
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        emptyList()
-    }
+    val input = ctx.contentResolver.openInputStream(uri)
+        ?: throw IOException("could not open zip: $uri")
+    return input.use { scanZipEntries(it) }
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot

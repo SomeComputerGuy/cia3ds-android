@@ -91,7 +91,10 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // cache side takes the rest of the multiplier total: the staged
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts, plus the zip temp when fromZip (a cache
-// copy, already inside that rest).
+// copy, already inside that rest). A negative input size is the
+// unknown sentinel (the provider reported no size): it charges
+// nothing, so the check reads Unknown and proceeds -- never a
+// fabricated 0-byte input the gate would pass as measured.
 fun spaceChargeBytes(
     inputSizeBytes: Long,
     isNds: Boolean,
@@ -100,6 +103,7 @@ fun spaceChargeBytes(
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
 ): Pair<Long, Long> {
+    if (inputSizeBytes < 0L) return 0L to 0L
     val totalNeededBytes = spaceNeededBytes(
         inputSizeBytes,
         spaceHeadroomMultiplier(

@@ -52,6 +52,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.cia3ds.R
 import io.github.cia3ds.prefs.rememberOutputTemplateState
@@ -166,32 +167,40 @@ private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 // The top bar's log icon: a menu to save or copy the latest job
 // log. Opening the menu resolves LogStream's readable file once
 // (the current job's log when it exists and is non-empty, else the
-// previous process's log); Save and Copy then read that same file,
-// so the file saved is the file that enabled the item. The items
-// are disabled while there is no log yet, and a failed save or
-// copy is reported instead of failing silently.
+// previous process's log) to enable the items; Save and Copy then
+// re-resolve that same file when they run, so recreation while a
+// picker is up (process death, font/locale change) cannot turn a
+// good save into a false failure. The items are disabled while
+// there is no log yet, and a failed save or copy is reported with
+// its own string instead of failing silently; a failed save also
+// takes back the destination the picker created for it, so no
+// empty .txt is left behind looking like a saved log.
 @Composable
 private fun LogMenu() {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
-    fun showLogError(detail: String) {
-        Toast.makeText(ctx, ctx.getString(R.string.error_generic, detail), Toast.LENGTH_LONG).show()
+    fun showLogError(resId: Int) {
+        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
     }
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                val src = logFile
+                val src = LogStream.readableFile(ctx)
+                    .takeIf { it.exists() && it.length() > 0 }
                 val saved = src != null && runCatching {
                     val os = ctx.contentResolver.openOutputStream(uri, "wt")
                         ?: error("no output stream")
                     os.use { out -> src.inputStream().use { it.copyTo(out) } }
                 }.isSuccess
                 if (!saved) {
-                    withContext(Dispatchers.Main) { showLogError("could not save log") }
+                    runCatching {
+                        DocumentFile.fromSingleUri(ctx, uri)?.delete()
+                    }
+                    withContext(Dispatchers.Main) { showLogError(R.string.log_save_failed) }
                 }
             }
         }
@@ -226,12 +235,13 @@ private fun LogMenu() {
                 enabled = logFile != null,
                 onClick = {
                     expanded = false
-                    val src = logFile
                     scope.launch {
-                        val text = src?.let { f ->
-                            withContext(Dispatchers.IO) {
+                        val text = withContext(Dispatchers.IO) {
+                            val f = LogStream.readableFile(ctx)
+                                .takeIf { it.exists() && it.length() > 0 }
+                            f?.let {
                                 runCatching {
-                                    java.io.RandomAccessFile(f, "r").use { raf ->
+                                    java.io.RandomAccessFile(it, "r").use { raf ->
                                         val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
                                         raf.seek(start)
                                         val buf = ByteArray((raf.length() - start).toInt())
@@ -245,7 +255,7 @@ private fun LogMenu() {
                         val copied = text != null && clipboard != null && runCatching {
                             clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
                         }.isSuccess
-                        if (!copied) showLogError("could not copy log")
+                        if (!copied) showLogError(R.string.log_copy_failed)
                     }
                 },
             )
