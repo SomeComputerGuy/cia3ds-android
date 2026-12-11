@@ -688,14 +688,16 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * container the input already is (CIA -> CIA, NCSD -> CCI/3DS --
      * .cci and .3ds are the same NCSD image) there is nothing to
      * write, so return 10 without touching the output fd. A
-     * container change is a real conversion: the pipeline below
-     * runs on the decrypted partitions (ctrtool passes NoCrypto
-     * NCCH regions through plain -- the OtherFlag_NoEncryption
-     * branch in NcchProcess.cpp -- and makerom re-marks them), and
-     * already_decrypted=1 reports it so the UI can say the input
-     * was already decrypted. The exit is asked at both sniff
-     * points (the fd sniff here and the ctrtool-info fallback
-     * below); the guard keeps the conversion note to one line. */
+     * container change is a real conversion: the partitions carved
+     * or extracted below are already final (ctrtool passes
+     * NoCrypto NCCH regions through plain -- the
+     * OtherFlag_NoEncryption branch in NcchProcess.cpp -- so the
+     * region pass is skipped for them, see converted_already_decrypted
+     * at the loop), and already_decrypted=1 reports it so the UI
+     * can say the input was already decrypted. The exit is asked
+     * at both sniff points (the fd sniff here and the ctrtool-info
+     * fallback below); the guard keeps the conversion note to one
+     * line. */
     bool converted_already_decrypted = false;
     auto already_decrypted_exit = [&]() -> bool {
         if (!info.already_decrypted || converted_already_decrypted) {
@@ -890,8 +892,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
     };
 
     if (bail_if_cancelled()) return 13;
-    progress.post(50, "Decrypting NCCH regions");
+    /* Already-decrypted conversion: every NCCH is NoCrypto and no
+     * content is encrypted (the sniff verdict), and ctrtool passes
+     * NoCrypto regions through plain, so the partitions extracted
+     * above are already final. Running the region pass would copy
+     * every region out with ctrtool and splice the same bytes
+     * back for nothing; go straight to the rebuild. The flag
+     * marking below still runs (one byte per partition). */
+    if (converted_already_decrypted) {
+        sink.emit("already decrypted: skipping NCCH region pass");
+    } else {
+        progress.post(50, "Decrypting NCCH regions");
+    }
     for (auto &p : partitions) {
+        if (converted_already_decrypted) continue;
         if (bail_if_cancelled()) return 13;
         NcchRegions reg;
         if (!read_ncch_regions(p.path, reg)) {
@@ -1011,6 +1025,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
                 return 9;
             }
         }
+
+        /* The spliced region files are dead once spliced (makerom
+         * and the NCSD rebuild read only the partition file):
+         * free them now instead of holding a partition-size of
+         * cache per slot in the work dir until the job ends. */
+        rmtree(region_dir);
     }
 
     progress.post(60, "Marking partitions decrypted");
@@ -1112,6 +1132,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
             sink.emitf("rebuilt %s: %lld bytes",
                        build_ncsd ? "NCSD" : "CIA", (long long)st.st_size);
         }
+    }
+
+    /* makerom has written output.bin: the extracted partitions are
+     * dead (the copy-out below reads only output_path), so free
+     * them before it instead of holding partitions + output
+     * together in cache through the copy. */
+    for (auto &p : partitions) {
+        unlink(p.path.c_str());
     }
 
     std::string final_input = output_path;
