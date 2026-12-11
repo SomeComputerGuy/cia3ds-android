@@ -47,10 +47,13 @@ bool fd_is_regular(int fd) {
 /* The one input classification, shared by every entry point: a
  * metadata sniff settles the DSiWare (TWL) case, the ROM sniff the
  * rest. Truncated is a ROM with a valid header whose sniff stopped
- * early (family filled, rc 22): the info tails still report it,
- * process refuses it as truncated (23). The two helpers below map a
- * kind to its info outcome / process return code exactly once --
- * every edge calls them instead of switching on the kind itself. */
+ * at that header (info.truncated): the info tails still report it,
+ * process refuses it as truncated (23). A failed sniff without the
+ * flag is an IO error -- the core stops early after filling the
+ * info fields too, so family alone cannot tell the two apart. The
+ * two helpers below map a kind to its info outcome / process return
+ * code exactly once -- every edge calls them instead of switching
+ * on the kind itself. */
 enum class InputKind { Rom, Twl, NotRom, IoError, Truncated };
 
 struct SniffedInput {
@@ -63,7 +66,7 @@ InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
     if (is_twl) return InputKind::Twl;
     if (sniff_rc == 20) return InputKind::NotRom;
     if (sniff_rc != 0) {
-        return info.family.empty() ? InputKind::IoError : InputKind::Truncated;
+        return info.truncated ? InputKind::Truncated : InputKind::IoError;
     }
     return InputKind::Rom;
 }
@@ -163,25 +166,34 @@ int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
 /* Extracts the SRL of a DSiWare (TWL) CIA under work (which must
  * exist), verifying it against the TMD hash in meta; on success
  * srl_path holds work/content.srl. When cia_path is empty, fd is
- * staged to work/input.cia first; otherwise cia_path is the
- * already-staged CIA and fd is ignored. progress receives the raw
- * 0..100 staging-copy percentage only: ctrtool extraction has no
- * progress source, so it reports nothing and the caller's bar holds
- * at its end-of-staging mark for that leg. Mapping the raw
- * percentage into the caller's range is the caller's job, done in
- * exactly one place per entry point. Return codes match
- * twl_cia_extract_srl (0, 13, 22, 24). */
+ * handed to ctrtool through its /proc/self/fd path when it is a
+ * regular file (try_fd_path, jni_util.h), and staged to
+ * work/input.cia only when it is not (a pipe-backed fd); otherwise
+ * cia_path is the already-staged CIA and fd is ignored. progress
+ * receives the raw 0..100 staging-copy percentage only: ctrtool
+ * extraction has no progress source, so it reports nothing and the
+ * caller's bar holds at its end-of-staging mark for that leg.
+ * Mapping the raw percentage into the caller's range is the
+ * caller's job, done in exactly one place per entry point. Return
+ * codes match twl_cia_extract_srl (0, 13, 22, 24). */
 int extract_twl_srl(int fd, const std::string &cia_path,
                     const std::string &work,
                     const SniffedMetadata &meta, const Log &sink,
                     const std::function<void(int)> &progress,
                     const std::function<bool()> &cancelled,
                     std::string &srl_path) {
+    FdGuard fd_guard;
     std::string staged_cia = cia_path;
     if (staged_cia.empty()) {
-        staged_cia = work + "/input.cia";
-        int rc = stage_fd_to_path(fd, staged_cia, sink, progress, cancelled);
-        if (rc != 0) return rc;
+        int dup_fd = -1;
+        staged_cia = try_fd_path(fd, dup_fd);
+        fd_guard.fd = dup_fd;
+        if (staged_cia.empty()) {
+            staged_cia = work + "/input.cia";
+            int rc = stage_fd_to_path(fd, staged_cia, sink, progress,
+                                      cancelled);
+            if (rc != 0) return rc;
+        }
     }
     return twl_cia_extract_srl(staged_cia, work,
                                meta.content0_sha256, sink, cancelled,
@@ -276,9 +288,9 @@ extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
     JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir) {
     /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
-     * a cart dump of the same title would: stage the CIA, extract the
-     * title (ctrtool --contents) and sniff the SRL. The tmp param is
-     * only touched on the slow (staging/extraction) paths.
+     * a cart dump of the same title would: extract the title
+     * (ctrtool --contents) and sniff the SRL. The tmp param is
+     * only touched on the slow (extraction/staging) paths.
      * Both slow paths run under g_process_mutex (they share g_cancel,
      * ctrtool's stdout redirection and the fixed staging dir with the
      * job entry points), clear g_cancel at start like every job so a
@@ -485,13 +497,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     }
 
     std::string staged;
+    bool direct_copy = false;
     if (is_twl) {
         /* Pipe-backed input was already staged above (progress up to
          * 40): extraction starts at that ceiling instead of jumping
-         * back to 5. The regular-fd path stages inside
-         * extract_twl_srl, reporting raw percentages through the
-         * same 5..40 leg. ctrtool extraction itself reports no
-         * progress, so the bar holds during it. */
+         * back to 5. A regular fd reaches ctrtool through its fd
+         * path with no staging copy, so extraction starts at 5. The
+         * staged-copy fallback inside extract_twl_srl reports
+         * through the same 5..40 leg. ctrtool extraction itself
+         * reports no progress, so the bar holds during it. */
         progress.post(staged_input.empty() ? 5 : 40,
                       "Extracting DSiWare title");
         int erc = extract_twl_srl((int)inFd, staged_input,
@@ -516,6 +530,18 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                    meta.title_version.empty() ? "0" : meta.title_version.c_str());
     } else if (!staged_input.empty()) {
         staged = staged_input;
+    } else if ((int)ops == 0) {
+        /* No transform requested, so no writable mutation target is
+         * needed: every write in the core is ops-gated (secure and
+         * modcrypt decrypt, trim, the header-CRC fix), and at ops 0
+         * the staged copy would only be copied again to the output.
+         * Copy the input fd straight to the output fd below instead,
+         * after the one ops-agnostic core check (a file shorter than
+         * the used size its header claims, 22) applied from the
+         * sniff info already in hand. The sniffs above are pread
+         * only, so the fd offset is where the staging copy would
+         * have started reading too. */
+        direct_copy = true;
     } else {
         staged = work + "/input.nds";
         progress.post(5, "Staging input");
@@ -536,18 +562,32 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                (unsigned long long)info.used_size,
                (unsigned long long)info.file_size);
 
-    auto core_log = [&](const std::string &line) { sink.emit(line); };
-    auto core_progress = [&](int pct) {
-        progress.post(40 + pct * 45 / 100, "Processing");
-    };
-    int rc = nds_process_staged(staged.c_str(), (int)ops,
-                                core_log, core_progress, cancelled);
-    if (rc == 13) {
-        sink.emit("Cancelled by user.");
-        return 13;
-    }
-    if (rc != 0) {
-        return rc;
+    if (direct_copy) {
+        /* The core's ops-agnostic truncated-dump check, from the
+         * sniff info in hand (same message and rc as the core). */
+        if (info.trim_size > info.file_size) {
+            sink.emit("ERR: file is shorter than the used size in its "
+                      "header (truncated dump?)");
+            return 22;
+        }
+        if (cancelled()) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
+    } else {
+        auto core_log = [&](const std::string &line) { sink.emit(line); };
+        auto core_progress = [&](int pct) {
+            progress.post(40 + pct * 45 / 100, "Processing");
+        };
+        int rc = nds_process_staged(staged.c_str(), (int)ops,
+                                    core_log, core_progress, cancelled);
+        if (rc == 13) {
+            sink.emit("Cancelled by user.");
+            return 13;
+        }
+        if (rc != 0) {
+            return rc;
+        }
     }
 
     sink.emitf("META: family=%s", info.family.c_str());
@@ -564,7 +604,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     save_opts.flush = true;
     save_opts.progress = saving_progress;
     save_opts.cancelled = cancelled;
-    if (!copy_path_to_fd(staged, (int)outFd, save_out, save_opts)) {
+    /* The direct ops-0 copy streams the input fd itself; every
+     * other path copies the processed staged file. */
+    bool saved = direct_copy
+                     ? copy_fd_to_fd((int)inFd, (int)outFd, save_out,
+                                     save_opts)
+                     : copy_path_to_fd(staged, (int)outFd, save_out,
+                                       save_opts);
+    if (!saved) {
         if (save_out.cancelled) {
             sink.emit("Cancelled by user.");
             return 13;
