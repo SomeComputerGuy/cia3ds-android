@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
@@ -91,27 +92,27 @@ import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
+import io.github.cia3ds.service.buildBatchItemsForZip
+import io.github.cia3ds.service.deleteBatchOutputs
 import io.github.cia3ds.util.LogStream
-import io.github.cia3ds.util.NDS_HEADER_PREFIX_BYTES
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.checkFreeSpace
-import io.github.cia3ds.util.extractZipEntryToTemp
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isSupportedInputName
 import io.github.cia3ds.util.isThreeDsRomName
-import io.github.cia3ds.util.scanZip
+import io.github.cia3ds.util.scanSettledZip
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceHeadroomMultiplier
 import io.github.cia3ds.util.spaceNeededBytes
 import java.io.File
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -303,9 +304,34 @@ class DecryptUiState : ViewModel() {
         boundService.startBatch(listOf(item), format, ndsFormat)
     }
 
+    // The pick-time zip settle scan. Runs in viewModelScope, so it
+    // survives activity recreation with the rest of this state; the
+    // finally always clears zipScanning for its own generation, so a
+    // cancelled scan cannot leave the spinner (and canStart's gate)
+    // stuck on.
+    fun startZipScan(ctx: Context, uri: Uri) {
+        val scanGeneration = inputGeneration
+        zipScanning = true
+        viewModelScope.launch {
+            try {
+                val entries = withContext(Dispatchers.IO) { scanSettledZip(ctx, uri) }
+                if (inputGeneration == scanGeneration) {
+                    zipEntries = entries
+                }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (t: Throwable) {
+                Log.e(TAG, "zip scan failed", t)
+            } finally {
+                if (inputGeneration == scanGeneration) {
+                    zipScanning = false
+                }
+            }
+        }
+    }
+
     fun startBatch(
         ctx: Context,
-        appScope: CoroutineScope,
         service: DecryptionService?,
         template: String,
         treeUri: Uri,
@@ -334,7 +360,7 @@ class DecryptUiState : ViewModel() {
         val prepareGeneration = inputGeneration
         preparingBatch = true
         status = ""
-        runningJob = appScope.launch {
+        runningJob = viewModelScope.launch {
             try {
                 val items = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(ctx, treeUri) ?: return@withContext null
@@ -350,7 +376,20 @@ class DecryptUiState : ViewModel() {
                         template = template,
                     )
                 } ?: emptyList()
-                if (inputGeneration != prepareGeneration) return@launch
+                // Prep created the (empty) outputs; if it returns into
+                // an already-cancelled job, or the input has since
+                // changed, nothing will dispatch these items, so take
+                // the files back instead of leaving them in the folder.
+                try {
+                    currentCoroutineContext().ensureActive()
+                    if (inputGeneration != prepareGeneration) {
+                        withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(ctx, items) }
+                        return@launch
+                    }
+                } catch (t: CancellationException) {
+                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(ctx, items) }
+                    throw t
+                }
                 if (items.isEmpty()) {
                     val err = "ERR: no files could be prepared for batch output"
                     Log.e(TAG, err)
@@ -364,6 +403,7 @@ class DecryptUiState : ViewModel() {
                     return@launch
                 }
                 if (!DecryptionService.launch(ctx)) {
+                    withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(ctx, items) }
                     status = ctx.getString(
                         R.string.error_generic,
                         ctx.getString(R.string.error_fg_limit),
@@ -396,7 +436,7 @@ class DecryptUiState : ViewModel() {
 }
 
 @Composable
-fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
+fun DecryptScreen(state: DecryptUiState) {
     val ctx = LocalContext.current
     val service = rememberBoundService(ctx)
     val outputTemplateState = LocalOutputTemplate.current
@@ -547,14 +587,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         inputMode = InputMode.Zip
         pickedZipUri = uri
         pickedZipName = name
-        zipScanning = true
-        val scanGeneration = state.inputGeneration
-        appScope.launch {
-            val entries = withContext(Dispatchers.IO) { scanZipIndex(ctx, uri) }
-            if (state.inputGeneration != scanGeneration) return@launch
-            zipEntries = entries
-            zipScanning = false
-        }
+        state.startZipScan(ctx, uri)
     }
 
     val pickFile = rememberLauncherForActivityResult(
@@ -637,7 +670,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
 
     fun startBatchAfterTreePicked(uri: Uri) {
         requestNotificationsIfNeeded()
-        state.startBatch(ctx, appScope, service, outputTemplateState.value, uri)
+        state.startBatch(ctx, service, outputTemplateState.value, uri)
     }
 
     val pickOutputTree = rememberLauncherForActivityResult(
@@ -1485,184 +1518,6 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
         Result.failure(t)
     }
 
-// Pick-time zip index: one scan of the archive, kept in UI state so
-// batch prep never re-scans the zip per entry. Only supported inputs
-// are indexed, matching what the pickers accept. Each surviving
-// entry's verdict is settled here, once, on the IO thread the pick
-// runs on, and stored on the entry: a name/prefix classification
-// first, and for the entries that leaves Unknown one full sniff of
-// the extracted entry. Composition, the format rows, naming and
-// batch prep then all read the stored verdict instead of paying
-// another classification per use. The retained prefix bytes are
-// dropped once the verdict settles; only an entry whose settling
-// sniff failed (verdict still Unknown) keeps them, for the settling
-// sniff's .cia re-check at batch prep.
-private suspend fun scanZipIndex(ctx: Context, uri: Uri): List<ZipEntryInfo> {
-    val out = mutableListOf<ZipEntryInfo>()
-    for (entry in scanZip(ctx, uri).filter { it.name.isSupportedInputName() }) {
-        var verdict = zipEntryNdsVerdict(ctx, entry)
-        if (verdict == NdsVerdict.Unknown) {
-            verdict = when (val sniff = sniffNdsEntry(ctx, uri, entry)) {
-                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-                NdsSniffResult.NotNds -> NdsVerdict.NotNds
-                is NdsSniffResult.Failed -> NdsVerdict.Unknown
-            }
-        }
-        out += ZipEntryInfo(
-            entry.name,
-            entry.size,
-            entry.index,
-            prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
-            verdict = verdict,
-        )
-    }
-    return out
-}
-
-private suspend fun sniffNdsEntry(
-    ctx: Context,
-    zipUri: Uri,
-    entry: ZipEntryInfo,
-): NdsSniffResult {
-    // A .cia entry's DSiWare-ness is decided by its leading bytes alone
-    // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
-    // temp copy just to be sniffed. The prefix comes from the pick-time
-    // zip index; only a TWL entry — or one the prefix does not settle —
-    // is extracted in full below, by entry index. Used for the
-    // scan-time settling above and batch prep's retry of any entry
-    // still Unknown; the service still sniffs its own extracted
-    // temp per item authoritatively.
-    if (entry.name.isCiaName()) {
-        val twl = entry.prefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
-        if (twl == 0) return NdsSniffResult.NotNds
-    }
-    val tmp = extractZipEntryToTemp(ctx, zipUri, entry.index, entry.name)
-        ?: return NdsSniffResult.Failed("could not extract entry from zip")
-    return try {
-        runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }
-            .getOrElse { NdsSniffResult.Failed(it.message ?: "NDS sniff failed") }
-    } finally {
-        runCatching { tmp.delete() }
-    }
-}
-
-// The name/prefix classification for one zip entry, computed once
-// at pick time by scanZipIndex and stored on the entry: a plain-ROM
-// entry whose retained header bytes pass the ROM-header test is Nds
-// (with no info -- a prefix test produces none), one whose full
-// 0x160 header fails it is NotNds (the full sniff starts with the
-// same test, so the verdicts agree), and a plain-ROM entry shorter
-// than the header is Unknown; a .cia is decided by the TWL prefix
-// test, Unknown when the prefix settles nothing; anything else is
-// NotNds. Unknown entries are settled by scanZipIndex's full sniff
-// of the extracted entry, in the same pick-time pass.
-private fun zipEntryNdsVerdict(ctx: Context, entry: ZipEntryInfo): NdsVerdict = when {
-    entry.name.isNdsRomName() -> {
-        val prefix = entry.prefix
-        if (prefix == null || prefix.size < NDS_HEADER_PREFIX_BYTES) {
-            NdsVerdict.Unknown
-        } else when (runCatching { Cia3ds.get(ctx).isNdsRomPrefix(prefix) }.getOrNull()) {
-            true -> NdsVerdict.Nds()
-            false -> NdsVerdict.NotNds
-            null -> NdsVerdict.Unknown
-        }
-    }
-    entry.name.isCiaName() -> when (
-        entry.prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
-    ) {
-        1 -> NdsVerdict.Nds()
-        0 -> NdsVerdict.NotNds
-        else -> NdsVerdict.Unknown
-    }
-    else -> NdsVerdict.NotNds
-}
-
-private suspend fun buildBatchItemsForZip(
-    ctx: Context,
-    zipUri: Uri,
-    zipName: String,
-    entries: List<ZipEntryInfo>,
-    outDir: DocumentFile,
-    format: OutputFormat,
-    ndsFormat: NdsOutputFormat,
-    zipGrouped: Boolean,
-    template: String,
-): List<BatchItem> {
-    val zipBaseName = zipName.substringBeforeLast('.').ifBlank { "archive" }
-    val targetDir: DocumentFile = if (zipGrouped) {
-        outDir.findFile(zipBaseName)?.takeIf { it.isDirectory }
-            ?: outDir.createDirectory(zipBaseName)
-            ?: return emptyList()
-    } else {
-        outDir
-    }
-    val out = mutableListOf<BatchItem>()
-    // Names assigned in this batch (lowercased): a later entry must not
-    // reuse one, or findFile below would delete the earlier output file.
-    val usedOutNames = mutableSetOf<String>()
-    for (entry in entries) {
-        currentCoroutineContext().ensureActive()
-        val entryName = entry.name
-        val entryFileName = entryName.substringAfterLast('/')
-        val baseName = entryFileName.substringBeforeLast('.')
-        // Prep names the output from the settled verdict only. A
-        // settled entry is never extracted at prep (the service
-        // extracts it once and sniffs its own temp before
-        // dispatching, so a batch of large ROMs pays one extraction,
-        // not two); an entry still Unknown after the scan-time
-        // settle is retried here by sniffing its extracted entry
-        // first, so the created file's extension always matches the
-        // family the service will dispatch. An entry whose settling
-        // sniff fails is skipped: no output is created under a
-        // guessed name.
-        var verdict = entry.verdict
-        if (verdict == NdsVerdict.Unknown) {
-            verdict = when (val sniff = sniffNdsEntry(ctx, zipUri, entry)) {
-                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-                NdsSniffResult.NotNds -> NdsVerdict.NotNds
-                is NdsSniffResult.Failed -> {
-                    Log.e(TAG, "batch prep: could not settle ${entry.name}, skipping it")
-                    continue
-                }
-            }
-        }
-        var outName = if (verdict is NdsVerdict.Nds) {
-            applyTemplate(template, baseName, ndsFormat)
-        } else {
-            applyTemplate(template, baseName, format)
-        }
-        if (outName.lowercase(java.util.Locale.ROOT) in usedOutNames) {
-            val stem = outName.substringBeforeLast('.', outName)
-            val ext = outName.substringAfterLast('.', "")
-            var n = 2
-            while (true) {
-                val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
-                if (candidate.lowercase(java.util.Locale.ROOT) !in usedOutNames) {
-                    outName = candidate
-                    break
-                }
-                n += 1
-            }
-        }
-        usedOutNames.add(outName.lowercase(java.util.Locale.ROOT))
-        val outFile = targetDir.findFile(outName)?.also { it.delete() }
-            .let { targetDir.createFile("application/octet-stream", outName) }
-            ?: continue
-        out.add(
-            BatchItem(
-                source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
-                output = outFile.uri,
-                displayName = "$zipName / $entryFileName",
-                inputSizeBytes = entry.size,
-                ndsFormat = if (verdict is NdsVerdict.Nds) ndsFormat else null,
-                verdict = verdict,
-                isCia = entryName.isCiaName(),
-                isThreeDsRom = entryName.isThreeDsRomName(),
-            )
-        )
-    }
-    return out
-}
 
 sealed interface PendingSpaceWarning {
     val available: Long

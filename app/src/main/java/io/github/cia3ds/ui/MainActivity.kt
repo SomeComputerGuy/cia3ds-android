@@ -111,7 +111,6 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
     ) {
         Cia3dsTheme(pref = themePref.value) {
             var screen by rememberSaveable { mutableStateOf(Screen.Decrypt) }
-            val appScope = rememberCoroutineScope()
             val decryptState = viewModel<DecryptUiState>()
             BackHandler(enabled = screen != Screen.Decrypt) {
                 screen = Screen.Decrypt
@@ -142,7 +141,7 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                         .navigationBarsPadding(),
                 ) {
                     when (screen) {
-                        Screen.Decrypt -> DecryptScreen(decryptState, appScope)
+                        Screen.Decrypt -> DecryptScreen(decryptState)
                         Screen.Settings -> SettingsScreen()
                         Screen.About -> AboutScreen()
                     }
