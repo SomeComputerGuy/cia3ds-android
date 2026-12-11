@@ -88,7 +88,7 @@ class DecryptionService : Service() {
                             currentLog += "extracting ${src.entryName} from zip…"
                             LogStream.append("extracting ${src.entryName} from zip…")
                             publish()
-                            val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryName, tmpRoot)
+                            val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
                             if (tmp == null) {
                                 results += BatchResult(
                                     item.displayName,
@@ -103,14 +103,14 @@ class DecryptionService : Service() {
                             Uri.fromFile(tmp)
                         }
                     }
-                    // The service sniffs its own extracted temp: the
-                    // batch prep step never extracts an entry just to
-                    // sniff it (it hands over a name/prefix hint --
-                    // BatchItem.ndsHint -- for naming and for gating
-                    // this sniff), so there is exactly one extraction
-                    // and the sniff reads a file already on disk. A
-                    // failed sniff fails this item below instead of
-                    // silently routing an NDS item to the 3DS engine.
+                    // The service sniffs its own extracted temp
+                    // authoritatively, whatever the prep-time hint
+                    // (BatchItem.ndsHint, settled at prep before the
+                    // output was named) said: the sniff reads a file
+                    // already on disk and supplies the info the NDS
+                    // dispatch needs. A failed sniff fails this item
+                    // below instead of silently routing an NDS item
+                    // to the 3DS engine.
                     // Space before the sniff: for a DSiWare CIA the
                     // sniff itself stages the CIA and extracts its
                     // SRL (native/jni/nds_jni.cpp extract_twl_srl),
@@ -352,8 +352,11 @@ class DecryptionService : Service() {
 }
 
 // Where a batch item stands before the service sniffs it: settled
-// by name/prefix at prep time (Nds / NotNds), or Unknown when the
-// prefix settled nothing and the service must sniff to tell.
+// by name/prefix at pick time (Nds / NotNds), or Unknown when the
+// prefix settles nothing. Batch prep rewrites Unknown by sniffing
+// the extracted entry before it creates and names the output file,
+// so a BatchItem never carries Unknown; the service still re-sniffs
+// authoritatively when it runs the item.
 enum class BatchNdsHint { Nds, NotNds, Unknown }
 
 data class BatchItem(
@@ -362,18 +365,19 @@ data class BatchItem(
     val displayName: String,
     val inputSizeBytes: Long = 0L,
     val ndsFormat: NdsOutputFormat? = null,
-    // The prep-time name/prefix hint for this item. The service
-    // sniffs its own extracted temp for every item that is not
-    // settled NotNds here (a plain-ROM name, a TWL-prefix .cia, or
-    // a .cia the prefix settled nothing about) and dispatches on
-    // that tri-state result; a failed sniff fails the item instead
-    // of being carried here as a null that reads as "3DS engine".
+    // The prep-settled name/prefix verdict for this item (never
+    // Unknown; prep settles unsettled entries by sniffing them
+    // before naming the output). The service sniffs its own
+    // extracted temp for every item that is not settled NotNds
+    // here and dispatches on that tri-state result; a failed sniff
+    // fails the item instead of being carried here as a null that
+    // reads as "3DS engine".
     val ndsHint: BatchNdsHint = BatchNdsHint.Unknown,
 )
 
 sealed interface BatchSource {
     data class Direct(val uri: Uri) : BatchSource
-    data class ZipEntry(val zipUri: Uri, val entryName: String) : BatchSource
+    data class ZipEntry(val zipUri: Uri, val entryName: String, val entryIndex: Int) : BatchSource
 }
 
 data class BatchResult(

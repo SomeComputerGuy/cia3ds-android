@@ -217,9 +217,7 @@ class DecryptUiState {
         settledNds()?.let { return it }
         return when (inputMode) {
             InputMode.SingleFile -> singleFileName?.isNdsRomName() == true
-            InputMode.Zip -> zipEntries.singleOrNull()?.let {
-                zipEntryNdsHint(ctx, it) == BatchNdsHint.Nds
-            } == true
+            InputMode.Zip -> zipEntries.singleOrNull()?.ndsHint == BatchNdsHint.Nds
             InputMode.None -> false
         }
     }
@@ -436,7 +434,7 @@ class DecryptUiState {
                 val extractGeneration = inputGeneration
                 runningJob = appScope.launch {
                     val extracted = withContext(Dispatchers.IO) {
-                        extractZipEntryToTemp(ctx, zipUri, firstEntry.name)
+                        extractZipEntryToTemp(ctx, zipUri, firstEntry.index, firstEntry.name)
                     }
                     if (inputGeneration != extractGeneration) {
                         extracted?.let { runCatching { it.delete() } }
@@ -521,21 +519,14 @@ class DecryptUiState {
                 }
             }
             InputMode.Zip -> {
+                // The pick-time scan already classified this entry
+                // from its retained prefix; only an Unknown verdict
+                // falls through to the full sniff below.
                 val firstEntry = zipEntries.firstOrNull() ?: return false
-                when {
-                    firstEntry.name.isNdsRomName() -> firstEntry.prefix?.let {
-                        runCatchingCancellable { Cia3ds.get(ctx).isNdsRomPrefix(it) }.getOrNull()
-                    }
-                    firstEntry.name.substringAfterLast('/').lowercase().endsWith(".cia") -> {
-                        when (firstEntry.prefix?.let {
-                            runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull()
-                        }) {
-                            1 -> true
-                            0 -> false
-                            else -> null
-                        }
-                    }
-                    else -> false
+                when (firstEntry.ndsHint) {
+                    BatchNdsHint.Nds -> true
+                    BatchNdsHint.NotNds -> false
+                    BatchNdsHint.Unknown -> null
                 }
             }
             else -> false
@@ -550,7 +541,7 @@ class DecryptUiState {
             InputMode.Zip -> {
                 val zipUri = pickedZipUri ?: return false
                 val firstEntry = zipEntries.firstOrNull() ?: return false
-                withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry.name, firstEntry.prefix) }
+                withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, firstEntry) }
             }
             else -> NdsSniffResult.NotNds
         }
@@ -820,7 +811,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             // an unsettled .cia is charged as DSiWare, its worst
             // case), not a multiplier of the summed sizes.
             val peakNeededBytes = zipEntries.maxOfOrNull { entry ->
-                val hint = zipEntryNdsHint(ctx, entry)
+                val hint = entry.ndsHint
                 spaceNeededBytes(entry.size, spaceHeadroomMultiplier(
                     isNds = hint == BatchNdsHint.Nds,
                     isTwlCia = hint != BatchNdsHint.NotNds && entry.name.isCiaName(),
@@ -967,14 +958,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 // isNdsHint (settled sniff, else name/prefix hint):
                 // a DSiWare .cia shows the NDS row though its name
                 // looks 3DS, a sniffed-not-NDS file the 3DS row. A
-                // batch zip follows its entries' name/prefix hints:
-                // a TWL-prefix .cia entry counts as NDS, a settled
-                // non-TWL .cia (or .3ds/.cci) entry as 3DS -- the
-                // same hints batch prep names from and the service
-                // sniffs authoritatively per item.
-                val entryHints = zipEntries.map { zipEntryNdsHint(ctx, it) }
-                val zipHasNds = entryHints.any { it == BatchNdsHint.Nds }
-                val zipHas3ds = entryHints.any { it != BatchNdsHint.Nds }
+                // batch zip follows its entries' pick-time hints
+                // (stored on the entries at scan time): a settled
+                // NDS entry counts toward the NDS row, a settled
+                // non-NDS entry toward the 3DS row, and an Unknown
+                // entry toward both -- it may settle either way, and
+                // batch prep settles it before naming its output.
+                val entryHints = zipEntries.map { it.ndsHint }
+                val zipHasNds = entryHints.any {
+                    it == BatchNdsHint.Nds || it == BatchNdsHint.Unknown
+                }
+                val zipHas3ds = entryHints.any {
+                    it == BatchNdsHint.NotNds || it == BatchNdsHint.Unknown
+                }
                 val showNdsRow = if (isBatch) zipHasNds else state.isNdsHint(ctx)
                 val showThreeDsRow = if (isBatch) zipHas3ds else !showNdsRow
                 val bothRows = showThreeDsRow && showNdsRow
@@ -1370,7 +1366,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
         if (!entry.name.substringAfterLast('/').lowercase().endsWith(".cia")) return@LaunchedEffect
         val zipUri = pickedZipUri ?: return@LaunchedEffect
         val effectGeneration = state.inputGeneration
-        val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry.name, entry.prefix) }
+        val sniff = withContext(Dispatchers.IO) { sniffNdsEntry(ctx, zipUri, entry) }
         if (state.inputGeneration == effectGeneration) {
             state.storeNdsSniff(effectGeneration, sniff)
         }
@@ -1735,28 +1731,43 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
 
 // Pick-time zip index: one scan of the archive, kept in UI state so
 // batch prep never re-scans the zip per entry. Only supported inputs
-// are indexed, matching what the pickers accept.
+// are indexed, matching what the pickers accept. Each surviving
+// entry's name/prefix hint is classified once here, on the IO
+// thread the pick runs on, and stored on the entry: composition,
+// the format rows and batch prep then read the stored verdict
+// instead of paying a native prefix test per recomposition.
 private fun scanZipIndex(ctx: Context, uri: Uri): List<ZipEntryInfo> =
-    scanZip(ctx, uri).filter { it.name.isSupportedInputName() }
+    scanZip(ctx, uri)
+        .filter { it.name.isSupportedInputName() }
+        .map { entry ->
+            ZipEntryInfo(
+                entry.name,
+                entry.size,
+                entry.index,
+                entry.prefix,
+                ndsHint = zipEntryNdsHint(ctx, entry),
+            )
+        }
 
 private suspend fun sniffNdsEntry(
     ctx: Context,
     zipUri: Uri,
-    entryName: String,
-    ciaPrefix: ByteArray? = null,
+    entry: ZipEntryInfo,
 ): NdsSniffResult {
     // A .cia entry's DSiWare-ness is decided by its leading bytes alone
     // (the TMD title id), so a plain 3DS CIA never pays for a full-entry
     // temp copy just to be sniffed. The prefix comes from the pick-time
     // zip index; only a TWL entry — or one the prefix does not settle —
-    // is extracted in full below. Used for the single-entry zip paths
-    // (preview and naming fallback); batch prep no longer sniffs --
-    // the service sniffs its own extracted temp per item.
-    if (entryName.isCiaName()) {
-        val twl = ciaPrefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
+    // is extracted in full below, by entry index. Used for the
+    // single-entry zip paths (preview and naming fallback) and by
+    // batch prep, which settles Unknown-hint entries through this
+    // sniff before it creates and names their outputs; the service
+    // still sniffs its own extracted temp per item authoritatively.
+    if (entry.name.isCiaName()) {
+        val twl = entry.prefix?.let { runCatchingCancellable { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
         if (twl == 0) return NdsSniffResult.NotNds
     }
-    val tmp = extractZipEntryToTemp(ctx, zipUri, entryName)
+    val tmp = extractZipEntryToTemp(ctx, zipUri, entry.index, entry.name)
         ?: return NdsSniffResult.Failed("could not extract entry from zip")
     return try {
         runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp)) }
@@ -1766,14 +1777,26 @@ private suspend fun sniffNdsEntry(
     }
 }
 
-// The name/prefix hint for one zip entry, shared by the format rows,
-// the batch space check, batch-prep naming and the BatchItem handed
-// to the service: a plain-ROM name or a TWL-prefix .cia is an NDS
-// candidate, a settled non-TWL .cia (or a .3ds/.cci name) is 3DS,
-// and a .cia whose prefix settles nothing is Unknown -- the service
-// sniffs those itself after extracting.
+// The name/prefix hint for one zip entry, computed once at pick
+// time by scanZipIndex and stored on the entry: a plain-ROM entry
+// whose retained header bytes pass the ROM-header test is Nds, one
+// whose full 0x160 header fails it is NotNds (the full sniff starts
+// with the same test, so the verdicts agree), and a plain-ROM entry
+// shorter than the header is Unknown; a .cia is decided by the TWL
+// prefix test, Unknown when the prefix settles nothing; anything
+// else is NotNds. Unknown entries are settled by a full sniff at
+// batch prep, before their output is named.
 private fun zipEntryNdsHint(ctx: Context, entry: ZipEntryInfo): BatchNdsHint = when {
-    entry.name.isNdsRomName() -> BatchNdsHint.Nds
+    entry.name.isNdsRomName() -> {
+        val prefix = entry.prefix
+        if (prefix == null || prefix.size < NDS_HEADER_PREFIX_BYTES) {
+            BatchNdsHint.Unknown
+        } else when (runCatching { Cia3ds.get(ctx).isNdsRomPrefix(prefix) }.getOrNull()) {
+            true -> BatchNdsHint.Nds
+            false -> BatchNdsHint.NotNds
+            null -> BatchNdsHint.Unknown
+        }
+    }
     entry.name.isCiaName() -> when (
         entry.prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
     ) {
@@ -1784,7 +1807,7 @@ private fun zipEntryNdsHint(ctx: Context, entry: ZipEntryInfo): BatchNdsHint = w
     else -> BatchNdsHint.NotNds
 }
 
-private fun buildBatchItemsForZip(
+private suspend fun buildBatchItemsForZip(
     ctx: Context,
     zipUri: Uri,
     zipName: String,
@@ -1811,12 +1834,26 @@ private fun buildBatchItemsForZip(
         val entryName = entry.name
         val entryFileName = entryName.substringAfterLast('/')
         val baseName = entryFileName.substringBeforeLast('.')
-        // Prep decides the output name from the name/prefix hint
-        // only. It never extracts an entry just to sniff it: the
-        // service extracts each entry itself and sniffs its own
-        // temp before dispatching, so a batch of large ROMs pays
-        // one extraction, not two.
-        val hint = zipEntryNdsHint(ctx, entry)
+        // Prep names the output from the settled hint only. A
+        // settled entry is never extracted at prep (the service
+        // extracts it once and sniffs its own temp before
+        // dispatching, so a batch of large ROMs pays one extraction,
+        // not two); an Unknown entry is settled here by sniffing
+        // its extracted entry first, so the created file's extension
+        // always matches the family the service will dispatch. An
+        // entry whose settling sniff fails is skipped: no output is
+        // created under a guessed name.
+        var hint = entry.ndsHint
+        if (hint == BatchNdsHint.Unknown) {
+            hint = when (sniffNdsEntry(ctx, zipUri, entry)) {
+                is NdsSniffResult.Nds -> BatchNdsHint.Nds
+                NdsSniffResult.NotNds -> BatchNdsHint.NotNds
+                is NdsSniffResult.Failed -> {
+                    Log.e(TAG, "batch prep: could not settle ${entry.name}, skipping it")
+                    continue
+                }
+            }
+        }
         var outName = if (hint == BatchNdsHint.Nds) {
             applyTemplate(template, baseName, ndsFormat)
         } else {
@@ -1841,11 +1878,11 @@ private fun buildBatchItemsForZip(
             ?: continue
         out.add(
             BatchItem(
-                source = BatchSource.ZipEntry(zipUri, entryName),
+                source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
                 output = outFile.uri,
                 displayName = "$zipName / $entryFileName",
                 inputSizeBytes = entry.size,
-                ndsFormat = if (hint != BatchNdsHint.NotNds) ndsFormat else null,
+                ndsFormat = if (hint == BatchNdsHint.Nds) ndsFormat else null,
                 ndsHint = hint,
             )
         )

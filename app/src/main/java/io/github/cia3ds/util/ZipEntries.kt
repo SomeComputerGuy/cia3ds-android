@@ -2,6 +2,7 @@ package io.github.cia3ds.util
 
 import android.content.Context
 import android.net.Uri
+import io.github.cia3ds.service.BatchNdsHint
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -25,13 +26,22 @@ const val NDS_HEADER_PREFIX_BYTES = 0x160
 
 // One non-directory zip entry from a pick-time scan: its name, its
 // uncompressed size in bytes (counted while scanning, so entries whose
-// local header carries no size still report their true size), and —
-// for .cia entries CIA_PREFIX_BYTES of leading bytes, for plain-ROM
-// entries NDS_HEADER_PREFIX_BYTES, otherwise null.
+// local header carries no size still report their true size), its
+// index among the archive's non-directory entries in scan order --
+// the identity extraction uses, so entries with duplicate names stay
+// distinct and entries the UI filters out keep the index extraction
+// counts to -- and, for .cia entries CIA_PREFIX_BYTES of leading
+// bytes, for plain-ROM entries NDS_HEADER_PREFIX_BYTES, otherwise
+// null. ndsHint is the name/prefix classification the pick-time scan
+// stamps on the entry (see scanZipIndex in ui/DecryptScreen.kt);
+// the raw scan leaves it Unknown, as does any prefix that settles
+// nothing.
 class ZipEntryInfo(
     val name: String,
     val size: Long,
+    val index: Int,
     val prefix: ByteArray? = null,
+    val ndsHint: BatchNdsHint = BatchNdsHint.Unknown,
 )
 
 // Single pass over a zip stream building the entry index. Every entry is
@@ -71,7 +81,7 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                         if (read <= 0) break
                         size += read
                     }
-                    out.add(ZipEntryInfo(entry.name, size, prefix))
+                    out.add(ZipEntryInfo(entry.name, size, out.size, prefix))
                 }
                 zin.closeEntry()
                 entry = zin.nextEntry
@@ -81,16 +91,23 @@ fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
     return out
 }
 
-// Copies one entry's uncompressed bytes to out. Returns false when the
-// zip has no non-directory entry with that name.
-fun extractZipEntry(input: InputStream, entryName: String, out: OutputStream): Boolean {
+// Copies the uncompressed bytes of the non-directory entry at
+// entryIndex (scan order, counting the same entries scanZipEntries
+// counted) to out. Returns false when the zip has no entry there.
+// Identity is the index, not the name: an archive holding two
+// entries under one name extracts each entry's own bytes.
+fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
     ZipInputStream(input).use { zin ->
+        var index = 0
         var entry = zin.nextEntry
         while (entry != null) {
-            if (!entry.isDirectory && entry.name == entryName) {
-                zin.copyTo(out)
-                zin.closeEntry()
-                return true
+            if (!entry.isDirectory) {
+                if (index == entryIndex) {
+                    zin.copyTo(out)
+                    zin.closeEntry()
+                    return true
+                }
+                index += 1
             }
             zin.closeEntry()
             entry = zin.nextEntry
@@ -105,12 +122,14 @@ fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> = runCatching {
     ctx.contentResolver.openInputStream(uri)?.use { scanZipEntries(it) } ?: emptyList()
 }.getOrDefault(emptyList())
 
-// Extracts one zip entry to a fresh temp file under tmpRoot (the shared
-// cia3ds-zip-tmp cache dir by default). Returns null when the entry is
-// missing or the zip cannot be read; no temp file is left behind then.
+// Extracts the entry at entryIndex to a fresh temp file under tmpRoot
+// (the shared cia3ds-zip-tmp cache dir by default); entryName only
+// names the temp file. Returns null when the entry is missing or the
+// zip cannot be read; no temp file is left behind then.
 fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
+    entryIndex: Int,
     entryName: String,
     tmpRoot: File = File(ctx.cacheDir, "cia3ds-zip-tmp"),
 ): File? {
@@ -119,7 +138,7 @@ fun extractZipEntryToTemp(
     val found = runCatching {
         tmpRoot.mkdirs()
         ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-            tmp.outputStream().use { os -> extractZipEntry(input, entryName, os) }
+            tmp.outputStream().use { os -> extractZipEntry(input, entryIndex, os) }
         } ?: false
     }.getOrElse {
         runCatching { tmp.delete() }
