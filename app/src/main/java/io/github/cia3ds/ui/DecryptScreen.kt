@@ -86,6 +86,7 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
+import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
@@ -321,6 +322,9 @@ class DecryptUiState : ViewModel() {
             val msg = ctx.getString(R.string.error_service_unavailable)
             lastResult = DecryptResult.Failure(msg)
             status = ctx.getString(R.string.error_generic, msg)
+            // The picker already created this (still empty) output;
+            // no job will ever write it now.
+            deleteOutputAsync(ctx, outUri)
             return
         }
         val item = when (inputMode) {
@@ -365,17 +369,52 @@ class DecryptUiState : ViewModel() {
             val msg = ctx.getString(R.string.error_service_start_failed)
             lastResult = DecryptResult.Failure(msg)
             status = ctx.getString(R.string.error_generic, msg)
+            deleteOutputAsync(ctx, outUri)
             return
         }
-        singleJob = true
-        isRunning = true
-        percent = 0
-        status = if (inputMode == InputMode.Zip) ctx.getString(R.string.status_extracting_zip) else ""
-        lastResult = null
-        metadata = DecryptMetadata()
-        resetLog()
-        requestedFormat = format
-        boundService.startBatch(listOf(item), format, ndsFormat)
+        // The service refuses while a previous job (or its
+        // finishing native call) still owns it. Only a Started
+        // result may set the optimistic running mirror: on a
+        // refusal no state publish ever arrives to correct it, so
+        // the pill would sit in a phantom Running with the
+        // pickers disabled and nothing to stop.
+        when (val startResult = boundService.startBatch(listOf(item), format, ndsFormat)) {
+            BatchStart.Started -> {
+                singleJob = true
+                isRunning = true
+                percent = 0
+                status = if (inputMode == InputMode.Zip) ctx.getString(R.string.status_extracting_zip) else ""
+                lastResult = null
+                metadata = DecryptMetadata()
+                resetLog()
+                requestedFormat = format
+            }
+            BatchStart.Busy, BatchStart.StartFailed -> {
+                val msg = ctx.getString(
+                    if (startResult == BatchStart.Busy) {
+                        R.string.error_service_busy
+                    } else {
+                        R.string.error_service_start_failed
+                    }
+                )
+                lastResult = DecryptResult.Failure(msg)
+                status = ctx.getString(R.string.error_generic, msg)
+                deleteOutputAsync(ctx, item.output)
+            }
+        }
+    }
+
+    // Delete a just-created (still empty) single output the service
+    // will never write: a refusal or a missing service above. The
+    // delete is a binder call, so it runs on IO, not in the picker
+    // callback that reached this path.
+    private fun deleteOutputAsync(ctx: Context, uri: Uri) {
+        val appCtx = ctx.applicationContext
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                runCatching { DocumentFile.fromSingleUri(appCtx, uri)?.delete() }
+            }
+        }
     }
 
     // The pick-time zip settle scan. Runs in viewModelScope, so it
@@ -616,7 +655,7 @@ class DecryptUiState : ViewModel() {
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = zipGrouped
-        // Check the service before preparation: prep deletes/creates
+        // Check the service before preparation: prep creates
         // output files, so it must not run when there is no service
         // to hand the work to. The start button is disabled until
         // bound (canStart); this also covers the low-space Continue
@@ -695,8 +734,27 @@ class DecryptUiState : ViewModel() {
                     )
                     return@launch
                 }
-                requestedFormat = capturedFormat
-                boundService.startBatch(items, capturedFormat, capturedNdsFormat)
+                // A startBatch refusal leaves the prep-created
+                // outputs this call just made owned by nobody --
+                // no job will write or clean them. Treat it
+                // exactly like the launch() failure above: take
+                // the outputs back and show the error.
+                when (val startResult = boundService.startBatch(items, capturedFormat, capturedNdsFormat)) {
+                    BatchStart.Started -> requestedFormat = capturedFormat
+                    BatchStart.Busy, BatchStart.StartFailed -> {
+                        withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(ctx, items) }
+                        status = ctx.getString(
+                            R.string.error_generic,
+                            ctx.getString(
+                                if (startResult == BatchStart.Busy) {
+                                    R.string.error_service_busy
+                                } else {
+                                    R.string.error_service_start_failed
+                                }
+                            ),
+                        )
+                    }
+                }
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
                     status = ctx.getString(R.string.single_cancelled)

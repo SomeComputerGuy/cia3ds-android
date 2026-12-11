@@ -103,6 +103,7 @@
     <string name="error_service_unavailable">decrypt service unavailable</string>
     <string name="error_fg_limit">background-service time limit reached for today; try again tomorrow</string>
     <string name="error_service_start_failed">could not start the background decrypt service</string>
+    <string name="error_service_busy">previous decrypt is still finishing; try again in a moment</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
     <string name="already_decrypted">Already decrypted</string>

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
@@ -30,12 +31,60 @@ data class MultiPickEntryInfo(
     val verdict: NdsVerdict = NdsVerdict.Unknown,
 )
 
+// The output name for one item: the templated candidate, uniquified
+// (" (2)", " (3)", ...) until it is neither already assigned in this
+// batch (usedOutNames, lowercased) nor present in the output folder
+// (existingOutNames, lowercased, listed once per prep). The folder
+// check is what refuses an output that would be a picked input
+// sitting in that folder (a multi-picked source, with a template
+// like "{name}") or a previous run's good output: the name is
+// skipped, never deleted. The chosen name is recorded in
+// usedOutNames. Pure, so the clash rules are unit-testable.
+internal fun resolveBatchOutputName(
+    candidate: String,
+    usedOutNames: MutableSet<String>,
+    existingOutNames: Set<String>,
+): String {
+    var outName = candidate
+    if (outName.lowercase(Locale.ROOT) in usedOutNames ||
+        outName.lowercase(Locale.ROOT) in existingOutNames
+    ) {
+        val stem = outName.substringBeforeLast('.', outName)
+        val ext = outName.substringAfterLast('.', "")
+        var n = 2
+        while (true) {
+            val next = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
+            val lowered = next.lowercase(Locale.ROOT)
+            if (lowered !in usedOutNames && lowered !in existingOutNames) {
+                outName = next
+                break
+            }
+            n += 1
+        }
+    }
+    usedOutNames.add(outName.lowercase(Locale.ROOT))
+    return outName
+}
+
+// The names already in the output folder (lowercased), listed once
+// per prep and reused for every item. A listing failure reads as an
+// empty folder; createFile's own uniquifying is the backstop then.
+private fun listedOutNames(targetDir: DocumentFile): Set<String> =
+    targetDir.listFiles()
+        .mapNotNull { it.name?.lowercase(Locale.ROOT) }
+        .toSet()
+
 // The one output-naming step of batch prep, shared by the zip and
 // multi-pick builders: name from the settled verdict's family,
-// de-duplicate within the batch (lowercased) so a later item never
-// reuses -- and deletes -- an earlier item's output, then create
-// the file (replacing a same-named one from an earlier run) and
-// hand it back. Null when the file cannot be created.
+// de-duplicated within the batch and against the folder's existing
+// names (lowercased) so a later item never reuses an earlier item's
+// output and prep never takes a name already in the folder, then
+// create the file and hand it back. Existing files are never
+// deleted at prep: a same-named file may be a picked source (the
+// service still has to read it) or a good output from an earlier
+// run. The provider may still uniquify the created file's name;
+// the returned file's uri is the authoritative output. Null when
+// the file cannot be created.
 private fun createBatchOutputFile(
     targetDir: DocumentFile,
     baseName: String,
@@ -44,28 +93,19 @@ private fun createBatchOutputFile(
     ndsFormat: NdsOutputFormat,
     template: String,
     usedOutNames: MutableSet<String>,
+    existingOutNames: Set<String>,
 ): DocumentFile? {
-    var outName = if (verdictIsNds) {
+    val candidate = if (verdictIsNds) {
         applyTemplate(template, baseName, ndsFormat)
     } else {
         applyTemplate(template, baseName, format)
     }
-    if (outName.lowercase(Locale.ROOT) in usedOutNames) {
-        val stem = outName.substringBeforeLast('.', outName)
-        val ext = outName.substringAfterLast('.', "")
-        var n = 2
-        while (true) {
-            val candidate = if (ext.isEmpty()) "$stem ($n)" else "$stem ($n).$ext"
-            if (candidate.lowercase(Locale.ROOT) !in usedOutNames) {
-                outName = candidate
-                break
-            }
-            n += 1
-        }
-    }
-    usedOutNames.add(outName.lowercase(Locale.ROOT))
-    return targetDir.findFile(outName)?.also { it.delete() }
-        .let { targetDir.createFile("application/octet-stream", outName) }
+    val outName = resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
+    val outFile = targetDir.createFile("application/octet-stream", outName) ?: return null
+    // The provider may have uniquified the name past our candidate;
+    // record the name it actually took so a later item cannot reuse it.
+    outFile.name?.lowercase(Locale.ROOT)?.let { usedOutNames.add(it) }
+    return outFile
 }
 
 // Batch prep for a picked zip or a multi-pick of direct files:
@@ -106,8 +146,10 @@ suspend fun buildBatchItemsForZip(
         }
         val out = mutableListOf<BatchItem>()
         // Names assigned in this batch (lowercased): a later entry must not
-        // reuse one, or findFile below would delete the earlier output file.
+        // reuse one. The folder's existing names are listed once here
+        // and reused for every entry, instead of a listing per item.
         val usedOutNames = mutableSetOf<String>()
+        val existingOutNames = listedOutNames(targetDir)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val entryName = entry.name
@@ -139,6 +181,7 @@ suspend fun buildBatchItemsForZip(
                 ndsFormat = ndsFormat,
                 template = template,
                 usedOutNames = usedOutNames,
+                existingOutNames = existingOutNames,
             ) ?: continue
             createdFiles += outFile
             out.add(
@@ -181,6 +224,10 @@ suspend fun buildBatchItemsForDirect(
     try {
         val out = mutableListOf<BatchItem>()
         val usedOutNames = mutableSetOf<String>()
+        // Listed once for the whole prep: a picked source sitting in
+        // this folder is an existing name here, so its name is
+        // refused as an output (uniquified) instead of deleted.
+        val existingOutNames = listedOutNames(outDir)
         for (entry in entries) {
             currentCoroutineContext().ensureActive()
             val baseName = entry.name.substringBeforeLast('.')
@@ -213,6 +260,7 @@ suspend fun buildBatchItemsForDirect(
                 ndsFormat = ndsFormat,
                 template = template,
                 usedOutNames = usedOutNames,
+                existingOutNames = existingOutNames,
             ) ?: continue
             createdFiles += outFile
             out.add(
@@ -244,3 +292,23 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
         runCatching { DocumentFile.fromSingleUri(ctx, item.output)?.delete() }
     }
 }
+
+// Whether an item's prep-created output must be taken back: every
+// result that is not Success wrote nothing usable into it -- either
+// the empty file prep created, or the partial data an engine
+// Failure ("rwt" open) left behind. AlreadyDecrypted takes its
+// empty output back the same way. Pure, so the policy is
+// unit-testable.
+internal fun shouldDeleteBatchOutput(result: DecryptResult): Boolean =
+    result !is DecryptResult.Success
+
+// The items no completed result owns yet: everything from
+// completedCount on. On a cancel mid-batch that is the current item
+// (its engine may not have written, or wrote only partly) plus
+// every item never reached; an item whose result already landed --
+// including a Success recorded just before the cancel was seen --
+// is past the cut and keeps its output. The count is clamped, so a
+// stale count can widen the take-back to all items but never slice
+// out of bounds. Pure, so the cancel cleanup is unit-testable.
+internal fun <T> unfinishedItems(items: List<T>, completedCount: Int): List<T> =
+    items.drop(completedCount.coerceIn(0, items.size))

@@ -1,0 +1,94 @@
+package io.github.cia3ds.service
+
+import io.github.cia3ds.jni.DecryptResult
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BatchPrepTest {
+
+    // --- output name clashes: prep must never take (let alone
+    // delete) a name already in the folder ---
+
+    @Test
+    fun noClashKeepsCandidateAndRecordsIt() {
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName("Game-decrypted.cia", used, emptySet())
+        assertEquals("Game-decrypted.cia", name)
+        assertEquals(setOf("game-decrypted.cia"), used)
+    }
+
+    @Test
+    fun existingNameInFolderIsRefusedAndUniquified() {
+        // A picked source sitting in the output folder (template
+        // "{name}", same folder): its name must not become the
+        // output; the output takes the next free name instead.
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName("Game.nds", used, setOf("game.nds"))
+        assertEquals("Game (2).nds", name)
+    }
+
+    @Test
+    fun existingNameClashIsCaseInsensitive() {
+        // listedOutNames lowercases the folder listing, so a file
+        // stored as "GAME.CIA" arrives here as "game.cia"; the
+        // candidate's own case must not let it slip past.
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName("GAME.CIA", used, setOf("game.cia"))
+        assertEquals("GAME (2).CIA", name)
+    }
+
+    @Test
+    fun batchDuplicateUniquifiesAgainstAssignedNames() {
+        val used = mutableSetOf<String>()
+        assertEquals("Game.cia", resolveBatchOutputName("Game.cia", used, emptySet()))
+        assertEquals("Game (2).cia", resolveBatchOutputName("Game.cia", used, emptySet()))
+        assertEquals("Game (3).cia", resolveBatchOutputName("Game.cia", used, emptySet()))
+    }
+
+    @Test
+    fun uniquifySkipsNamesTakenInBothSets() {
+        // "Game.cia" and "Game (2).cia" already exist in the folder,
+        // "Game (3).cia" was assigned earlier in this batch.
+        val used = mutableSetOf("game (3).cia")
+        val existing = setOf("game.cia", "game (2).cia")
+        val name = resolveBatchOutputName("Game.cia", used, existing)
+        assertEquals("Game (4).cia", name)
+        assertTrue("game (4).cia" in used)
+    }
+
+    @Test
+    fun nameWithoutExtensionUniquifiesWithoutDot() {
+        val used = mutableSetOf<String>()
+        val name = resolveBatchOutputName("Game", used, setOf("game"))
+        assertEquals("Game (2)", name)
+    }
+
+    // --- cleanup decisions: which prep-created outputs are taken
+    // back, and which items a cancel still owns ---
+
+    @Test
+    fun onlySuccessKeepsItsOutput() {
+        assertFalse(shouldDeleteBatchOutput(DecryptResult.Success))
+        assertTrue(shouldDeleteBatchOutput(DecryptResult.AlreadyDecrypted))
+        assertTrue(shouldDeleteBatchOutput(DecryptResult.Failure("boom")))
+    }
+
+    @Test
+    fun unfinishedItemsFromCompletedCount() {
+        val items = listOf("a", "b", "c", "d")
+        assertEquals(items, unfinishedItems(items, 0))
+        assertEquals(listOf("c", "d"), unfinishedItems(items, 2))
+        assertEquals(emptyList<String>(), unfinishedItems(items, items.size))
+    }
+
+    @Test
+    fun unfinishedItemsClampsOutOfRangeCounts() {
+        val items = listOf("a", "b")
+        // A stale count past the end takes back nothing (and cannot
+        // slice out of bounds); a negative one takes back all.
+        assertEquals(emptyList<String>(), unfinishedItems(items, 99))
+        assertEquals(items, unfinishedItems(items, -1))
+    }
+}

@@ -33,6 +33,7 @@ import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
 import io.github.cia3ds.util.spaceFlagsForVerdict
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -103,7 +104,17 @@ class DecryptionService : Service() {
     // batch is many zip entries, a single decrypt (file or single
     // zip entry) is a one-item list -- so every job runs in this
     // foreground service and keeps running in the background.
-    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds) {
+    // The outcome of a startBatch call, handed back to the binder
+    // caller: Started means the service owns these items from
+    // here; Busy
+    // and StartFailed are refusals -- no job was started for these
+    // items, so the caller still owns their prep-created outputs
+    // and must take them back and tell the user (the service
+    // likewise deletes them on StartFailed, where it publishes
+    // the failed Done itself). Returning Unit here would drop the
+    // request silently: the caller could neither clean up nor say
+    // anything.
+    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds): BatchStart {
         // Refuse while a batch collector has not finished (batchJob
         // is non-null from launch until its finally clears it: a
         // cancelled job is no longer active but still owns the
@@ -115,11 +126,11 @@ class DecryptionService : Service() {
         // busy refusal stops the placeholder foreground
         // onStartCommand just started; no collector owns it then.
         // The running-job refusal must not stop it: the job will.
-        if (batchJob != null) return
+        if (batchJob != null) return BatchStart.Busy
         if (runCatching { Cia3ds.get(this).isNativeBusy }.getOrDefault(false)) {
             stopForegroundCompat()
             stopSelf()
-            return
+            return BatchStart.Busy
         }
         try {
             startForegroundCompat(items.size, 0, 0)
@@ -130,6 +141,10 @@ class DecryptionService : Service() {
             // The cause stays in the log; the Android 15 daily
             // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
+            // No job will run for these items: take back the
+            // empty outputs prep created instead of leaving them
+            // in the folder under finished-sounding names.
+            items.forEach { deleteOutput(it) }
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
@@ -143,7 +158,7 @@ class DecryptionService : Service() {
                 batchLog = batchLog.snapshot,
             )
             stopSelf()
-            return
+            return BatchStart.StartFailed
         }
         // Hold the CPU for the job: a foreground service alone does
         // not stop the device suspending with the screen off, which
@@ -159,6 +174,11 @@ class DecryptionService : Service() {
             requestedFormat = format,
             requestedNdsFormat = ndsFormat,
         )
+        // Items whose result has landed, counted outside the job
+        // body so the completion backstop below can tell (for a
+        // job cancelled before its body ever ran) how many leading
+        // outputs are already settled and take back only the rest.
+        val completedCount = AtomicInteger(0)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
             val engine = try {
@@ -176,6 +196,9 @@ class DecryptionService : Service() {
                 LogStream.append("ERR: failed to load native engine: ${t.message}")
                 summary.forEach { LogStream.append(it) }
                 LogStream.stop()
+                // Nothing ran for any item: take back every
+                // prep-created output.
+                items.forEach { deleteOutput(it) }
                 _state.value = BatchState.Done(failedResults, format, ndsFormat, batchLog = batchLog.snapshot)
                 stopForegroundCompat()
                 postDoneNotification(failedResults)
@@ -321,6 +344,10 @@ class DecryptionService : Service() {
                                         lowSpaceFailure(preExtractLow.needed, preExtractLow.available),
                                         currentLog.toList(),
                                     )
+                                    completedCount.incrementAndGet()
+                                    // Nothing was written: take back
+                                    // the empty prep-created output.
+                                    deleteOutput(item)
                                     failed += 1
                                     return@forEachIndexed
                                 }
@@ -343,6 +370,8 @@ class DecryptionService : Service() {
                                         DecryptResult.Failure(getString(R.string.error_zip_extract_failed)),
                                         currentLog.toList(),
                                     )
+                                    completedCount.incrementAndGet()
+                                    deleteOutput(item)
                                     failed += 1
                                     return@forEachIndexed
                                 }
@@ -455,15 +484,6 @@ class DecryptionService : Service() {
                                 LogStream.append(line)
                                 publish()
                             }
-                            if (result is DecryptResult.AlreadyDecrypted) {
-                                // Nothing was written; take back the
-                                // empty output prep created.
-                                runCatching {
-                                    DocumentFile.fromSingleUri(
-                                        this@DecryptionService, item.output,
-                                    )?.delete()
-                                }
-                            }
                             return result ?: DecryptResult.Failure("engine finished without a result")
                         }
                         // runCatching for the engine call: a
@@ -497,17 +517,14 @@ class DecryptionService : Service() {
                         ) {
                             // Already decrypted and the requested
                             // output is the input's own format
-                            // untrimmed: write nothing (prep already
-                            // created the empty file; take it back).
+                            // untrimmed: write nothing. The empty
+                            // prep-created output is taken back by
+                            // the non-Success cleanup below, like
+                            // every other result that wrote nothing.
                             val line = "Already decrypted, nothing to do."
                             addLog(line)
                             LogStream.append(line)
                             publish()
-                            runCatching {
-                                DocumentFile.fromSingleUri(
-                                    this@DecryptionService, item.output,
-                                )?.delete()
-                            }
                             DecryptResult.AlreadyDecrypted
                         } else when (val space =
                             // Reuse the pre-sniff verdict when the
@@ -542,8 +559,18 @@ class DecryptionService : Service() {
                         // every exit including cancellation.
                         tempFile?.let { runCatching { it.delete() } }
                     }
+                    if (shouldDeleteBatchOutput(r)) {
+                        // Every non-Success result: the empty
+                        // prep-created output, or the partial data
+                        // an engine Failure wrote into it. A
+                        // correctly named 0-byte (or truncated)
+                        // file must not survive looking like a
+                        // real decrypt.
+                        deleteOutput(item)
+                    }
                     if (r is DecryptResult.Failure) failed += 1
                     results += BatchResult(item.displayName, r, currentLog.toList(), currentMetadata)
+                    completedCount.incrementAndGet()
                     LogStream.append("== batch item ${index + 1} result: $r ==")
                     ensureActive()
                 }
@@ -556,12 +583,26 @@ class DecryptionService : Service() {
                 stopForegroundCompat()
                 postDoneNotification(results)
             } catch (e: CancellationException) {
+                // Take back the current item's and every unreached
+                // item's prep-created output: the current item may
+                // hold only the empty prep file (or partial engine
+                // data), the rest hold nothing but the empty file.
+                // Items whose result already landed are past the
+                // cut and keep their (successful) outputs.
+                unfinishedItems(items, results.size).forEach { deleteOutput(it) }
                 batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
                 _state.value = BatchState.Cancelled(batchLog.snapshot)
                 stopForegroundCompat()
                 throw e
+            } catch (t: Throwable) {
+                // An unexpected failure mid-batch is a non-success
+                // for every item it cut off: same take-back as a
+                // cancel, then propagate so the completion backstop
+                // settles the state as before.
+                unfinishedItems(items, results.size).forEach { deleteOutput(it) }
+                throw t
             } finally {
                 // batchJob is cleared only when this collector
                 // finishes, and startBatch also refuses while the
@@ -606,6 +647,13 @@ class DecryptionService : Service() {
                 // keeps it, as the body's own cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
+                    // A job cancelled before its body ran never
+                    // reached the body's own cancel cleanup: take
+                    // back every output no result has settled.
+                    // (When the body did run and cancelled itself,
+                    // it already settled Cancelled above, so this
+                    // branch is not taken a second time.)
+                    unfinishedItems(items, completedCount.get()).forEach { deleteOutput(it) }
                     _state.value = BatchState.Cancelled(running.batchLog)
                     stopForegroundCompat()
                     stopSelf()
@@ -616,6 +664,16 @@ class DecryptionService : Service() {
         // LAZY above: the field and handler are in place before the
         // body can run or complete.
         job.start()
+        return BatchStart.Started
+    }
+
+    // Take back one item's prep-created output (see
+    // shouldDeleteBatchOutput). A delete that fails is only a
+    // leftover empty/partial file; never let it fail the job.
+    private fun deleteOutput(item: BatchItem) {
+        runCatching {
+            DocumentFile.fromSingleUri(this, item.output)?.delete()
+        }.onFailure { android.util.Log.e(TAG, "failed to delete output for ${item.displayName}", it) }
     }
 
     fun cancel() {
@@ -752,6 +810,19 @@ class DecryptionService : Service() {
             false
         }
     }
+}
+
+// The outcome of DecryptionService.startBatch, handed back to the
+// binder caller. Started: the job owns these items from here.
+// Busy: a previous job (or its finishing native call) still owns
+// the service, so nothing was started. StartFailed: the service
+// could not enter the foreground; it publishes the failed Done
+// itself. On either refusal the caller still owns the
+// prep-created outputs and must take them back and say so.
+enum class BatchStart {
+    Started,
+    Busy,
+    StartFailed,
 }
 
 data class BatchItem(
