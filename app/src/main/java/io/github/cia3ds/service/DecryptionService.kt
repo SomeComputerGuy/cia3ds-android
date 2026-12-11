@@ -575,7 +575,7 @@ class DecryptionService : Service() {
     private fun postDoneNotification(results: List<BatchResult>) {
         val ok = results.count { it.result is DecryptResult.Success }
         val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
-        val failed = results.size - ok - skipped
+        val failed = results.count { it.result is DecryptResult.Failure }
         val nm = androidx.core.app.NotificationManagerCompat.from(this)
         if (!nm.areNotificationsEnabled()) return
         val pi = PendingIntent.getActivity(

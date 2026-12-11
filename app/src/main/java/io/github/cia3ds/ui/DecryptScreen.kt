@@ -501,13 +501,15 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                     }
                     is DecryptResult.AlreadyDecrypted ->
                         ctx.getString(R.string.error_already_decrypted)
+                    is DecryptResult.Cancelled ->
+                        ctx.getString(R.string.single_cancelled)
                     is DecryptResult.Failure ->
                         ctx.getString(R.string.error_generic, result.message)
                 }
             }
             BatchState.Cancelled -> {
                 isRunning = false
-                lastResult = DecryptResult.Failure(ctx.getString(R.string.single_cancelled))
+                lastResult = DecryptResult.Cancelled
                 status = ctx.getString(R.string.single_cancelled)
                 val cancelledLine = "Cancelled by user."
                 if (logLines.lastOrNull() != cancelledLine) logLines += cancelledLine
@@ -951,6 +953,22 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 )
                 BatchStateBlock(state = batchState?.value)
             } else {
+                // The single-mode status line, as in the batch
+                // branch above: while running the pill carries it,
+                // and once finished it is the only place the outcome
+                // wording (incl. launch failures no log line covers)
+                // reaches the screen.
+                if (!isRunning && status.isNotEmpty()) {
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when (lastResult) {
+                            is DecryptResult.Failure -> MaterialTheme.colorScheme.error
+                            is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
                 LogPanel(
                     lines = logLines,
                     modifier = Modifier.weight(1f),
@@ -980,20 +998,21 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 isBatch && bs is BatchState.Done -> {
                     val ok = bs.results.count { it.result is DecryptResult.Success }
                     val skipped = bs.results.count { it.result is DecryptResult.AlreadyDecrypted }
-                    val failed = bs.results.size - ok - skipped
+                    val failed = bs.results.count { it.result is DecryptResult.Failure }
                     ProgressPillState(
                         fill = 1f,
                         fillColor = if (failed > 0) scheme.error else scheme.primary,
                         label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
-                        onClick = startAction.takeIf { canStart },
                     )
                 }
                 !isBatch && lastResult is DecryptResult.Success ->
-                    ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done), startAction.takeIf { canStart })
+                    ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
                 !isBatch && lastResult is DecryptResult.AlreadyDecrypted ->
-                    ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted), startAction.takeIf { canStart })
+                    ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted))
+                !isBatch && lastResult is DecryptResult.Cancelled ->
+                    ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
                 !isBatch && lastResult is DecryptResult.Failure ->
-                    ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed), startAction.takeIf { canStart })
+                    ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed))
                 inputMode == InputMode.None -> ProgressPillState(
                     fill = 0f,
                     fillColor = scheme.primary,
@@ -1039,7 +1058,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         Icon(Icons.Filled.Share, contentDescription = stringResource(R.string.single_share))
                     }
                     inputMode == InputMode.None -> IconButton(onClick = {}, enabled = false) {
-                        Icon(Icons.Filled.Pause, contentDescription = null)
+                        Icon(Icons.Filled.Pause, contentDescription = stringResource(R.string.action_pause))
                     }
                     else -> IconButton(onClick = startAction, enabled = canStart) {
                         Icon(Icons.Filled.PlayArrow, contentDescription = actionLabel)
@@ -1386,16 +1405,18 @@ private fun BatchStateBlock(state: BatchState?) {
         is BatchState.Done -> {
             val ok = state.results.count { it.result is DecryptResult.Success }
             val skipped = state.results.count { it.result is DecryptResult.AlreadyDecrypted }
-            val failed = state.results.size - ok - skipped
+            val failed = state.results.count { it.result is DecryptResult.Failure }
             state.results.forEach { r ->
                 val color = when (r.result) {
                     is DecryptResult.Success -> MaterialTheme.colorScheme.onSurface
                     is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
+                    is DecryptResult.Cancelled -> MaterialTheme.colorScheme.onSurfaceVariant
                     is DecryptResult.Failure -> MaterialTheme.colorScheme.error
                 }
                 val tag = when (val rr = r.result) {
                     is DecryptResult.Success -> "ok"
                     is DecryptResult.AlreadyDecrypted -> "already decrypted"
+                    is DecryptResult.Cancelled -> "cancelled"
                     is DecryptResult.Failure -> rr.message
                 }
                 Text(
