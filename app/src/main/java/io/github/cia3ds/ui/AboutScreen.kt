@@ -18,7 +18,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,7 +67,6 @@ fun AboutScreen() {
     val scroll = rememberScrollState()
     val gplScroll = rememberScrollState()
     val mitScroll = rememberScrollState()
-    val themePref = LocalThemePref.current
 
     Column(
         modifier = Modifier
@@ -118,42 +116,6 @@ fun AboutScreen() {
             }
             }
         }
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    stringResource(R.string.about_appearance_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val options = listOf(
-                        ThemePref.System to R.string.about_appearance_system,
-                        ThemePref.Light to R.string.about_appearance_light,
-                        ThemePref.Dark to R.string.about_appearance_dark,
-                    )
-                    options.forEach { (value, labelRes) ->
-                        FilterChip(
-                            selected = themePref.value == value,
-                            onClick = {
-                                themePref.value = value
-                                saveThemePref(ctx, value)
-                            },
-                            label = { Text(stringResource(labelRes)) },
-                        )
-                    }
-                }
-            }
-        }
-
 
         Card(
             modifier = Modifier.fillMaxWidth(),
