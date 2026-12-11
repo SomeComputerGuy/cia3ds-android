@@ -67,8 +67,6 @@
     <string name="batch_format_unsettled_all">Could not settle any file in this zip as 3DS or NDS, so decrypting is not available.</string>
     <string name="batch_format_unsettled_some">Some files could not be settled yet; they will be settled before decrypting, and skipped if that fails.</string>
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
-    <string name="batch_overall_progress">Overall</string>
-    <string name="batch_file_progress">Current file</string>
 
     <string name="about_title">About</string>
     <string name="about_version">Version %1$s</string>
