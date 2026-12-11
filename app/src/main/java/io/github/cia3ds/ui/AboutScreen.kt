@@ -1,5 +1,6 @@
 package io.github.cia3ds.ui
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,6 +18,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -29,19 +31,25 @@ import androidx.compose.ui.unit.dp
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun AboutScreen() {
     val ctx = LocalContext.current
     val engineVersion = remember { runCatching { Cia3ds.get(ctx).version() }.getOrDefault("?") }
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
-    val gplText = remember(fullLicenseShown) {
+    // Both full texts are generated assets (see app/build.gradle.kts),
+    // read off the composition thread only while the section is shown.
+    // A null text after loading means the asset could not be read; the
+    // section then shows a fallback instead of silently omitting it.
+    val licenseTexts = produceState<Pair<String?, String?>?>(null, fullLicenseShown) {
         if (!fullLicenseShown) {
-            ""
-        } else {
-            runCatching {
-                String(ctx.assets.open("COPYING").use { it.readBytes() }, Charsets.UTF_8)
-            }.getOrDefault("")
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            readLicenseAsset(ctx, "COPYING") to readLicenseAsset(ctx, "LICENSE")
         }
     }
     val scroll = rememberScrollState()
@@ -151,18 +159,30 @@ fun AboutScreen() {
                     )
                 }
                 if (fullLicenseShown) {
+                    // Null pair: still loading. Loaded pair with a null
+                    // text: the asset could not be read.
+                    val texts = licenseTexts.value
+                    val loadFailed = stringResource(R.string.about_license_load_failed)
                     Text(
-                        stringResource(R.string.about_license_full),
+                        stringResource(R.string.about_license_gpl),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        texts?.first?.trim() ?: if (texts != null) loadFailed else "",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                     )
-                    if (gplText.isNotEmpty()) {
-                        Text(
-                            gplText.trim(),
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
+                    Text(
+                        stringResource(R.string.about_license_mit),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        texts?.second?.trim() ?: if (texts != null) loadFailed else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
                 }
             }
         }
@@ -216,3 +236,10 @@ fun AboutScreen() {
         }
     }
 }
+
+// Null when the asset cannot be read, so the caller can say so instead
+// of showing nothing. Call off the main thread.
+private fun readLicenseAsset(ctx: Context, name: String): String? =
+    runCatching {
+        ctx.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+    }.getOrNull()

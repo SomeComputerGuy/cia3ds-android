@@ -4,24 +4,25 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// Package the repo-root GPL text as an asset so the About screen can show
-// the full GPL-3.0 next to the MIT text. Releases ship only the APK, so a
-// "see COPYING" pointer in the app would reach nobody.
-abstract class CopyGplLicense : DefaultTask() {
-    @get:InputFile
-    abstract val licenseFile: RegularFileProperty
+// Package the repo-root license texts as assets so the About screen can
+// show both full texts. Releases ship only the APK, so a "see COPYING"
+// pointer in the app would reach nobody. The repo-root files stay the
+// one copy of each text; these generated assets are copies of them.
+abstract class CopyLicenseAssets : DefaultTask() {
+    @get:InputFiles
+    abstract val licenseFiles: ConfigurableFileCollection
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
     @TaskAction
     fun copy() {
-        licenseFile.get().asFile.copyTo(outputDir.get().file("COPYING").asFile, overwrite = true)
+        licenseFiles.forEach { it.copyTo(outputDir.get().file(it.name).asFile, overwrite = true) }
     }
 }
 
-val copyGplLicense by tasks.registering(CopyGplLicense::class) {
-    licenseFile.set(rootProject.layout.projectDirectory.file("COPYING"))
+val copyLicenseAssets by tasks.registering(CopyLicenseAssets::class) {
+    licenseFiles.from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
 }
 
 android {
@@ -122,7 +123,7 @@ android {
 // (merge, lint) depends on the copy.
 androidComponents {
     onVariants { variant ->
-        variant.sources.assets?.addGeneratedSourceDirectory(copyGplLicense, CopyGplLicense::outputDir)
+        variant.sources.assets?.addGeneratedSourceDirectory(copyLicenseAssets, CopyLicenseAssets::outputDir)
     }
 }
 

@@ -15,6 +15,8 @@
     <string name="space_low_title">Low free space</string>
     <string name="space_low_message">About %1$s is available, but decrypt may need around %2$s. Free space or choose another destination before starting.</string>
     <string name="space_low_error">Not enough free space before decrypt: input %1$s, estimated need %2$s, available %3$s.</string>
+    <string name="space_low_continue">Continue</string>
+    <string name="space_low_cancel">Cancel</string>
 
     <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 
@@ -57,6 +59,7 @@
     <string name="batch_pick_zip">Choose a .zip file</string>
     <string name="batch_pick_output_folder">Choose output folder</string>
     <string name="batch_zip_picked">Selected: %1$s</string>
+    <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
     <string name="batch_output_picked">Output folder: %1$s</string>
     <string name="batch_zip_needs_output">Pick an output folder to continue.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
@@ -85,7 +88,9 @@
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0. cia3ds-android\'s own code remains under the MIT License. Both full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
-    <string name="about_license_full">GNU GPL v3\n\nThe combined app is distributed under GPL-3.0: the vendored ndstool code is GPL-3.0. cia3ds-android\'s own code remains under the MIT License below. The full GPL text follows the MIT text.\n\nMIT License\n\nCopyright (c) 2026 cia3ds-android contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</string>
+    <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>
+    <string name="about_license_mit">MIT License</string>
+    <string name="about_license_load_failed">Could not load the full license text.</string>
     <string name="about_app_title">App</string>
     <string name="about_engine_label">Engine</string>
     <string name="about_appearance_title">Appearance</string>

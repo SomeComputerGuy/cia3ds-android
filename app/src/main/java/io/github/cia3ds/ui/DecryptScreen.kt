@@ -786,7 +786,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             ))
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning(check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning.Single(uri, check.available, check.needed)
             } else {
                 startSingleAfterOutputPicked(uri)
             }
@@ -818,7 +818,7 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
             val check = checkFreeSpace(ctx, totalBytes, uri, spaceHeadroomMultiplier(isNds = allNds))
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
-                pendingLowSpace = PendingSpaceWarning(check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning.Batch(uri, check.available, check.needed)
             } else {
                 startBatchAfterTreePicked(uri)
             }
@@ -917,6 +917,13 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 4.dp),
+                    )
+                }
+                if (inputMode == InputMode.Zip && !zipScanning && zipEntries.isEmpty()) {
+                    Text(
+                        stringResource(R.string.batch_zip_no_files),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
                     )
                 }
                 Text(
@@ -1296,8 +1303,19 @@ fun DecryptScreen(state: DecryptUiState, appScope: CoroutineScope) {
                 )
             },
             confirmButton = {
+                TextButton(onClick = {
+                    val w = pendingLowSpace
+                    pendingLowSpace = null
+                    when (w) {
+                        is PendingSpaceWarning.Single -> startSingleAfterOutputPicked(w.output)
+                        is PendingSpaceWarning.Batch -> startBatchAfterTreePicked(w.tree)
+                        null -> {}
+                    }
+                }) { Text(stringResource(R.string.space_low_continue)) }
+            },
+            dismissButton = {
                 TextButton(onClick = { pendingLowSpace = null }) {
-                    Text(stringResource(android.R.string.ok))
+                    Text(stringResource(R.string.space_low_cancel))
                 }
             },
         )
@@ -1821,7 +1839,13 @@ private fun buildBatchItemsForZip(
     return out
 }
 
-data class PendingSpaceWarning(val available: Long, val needed: Long)
+sealed interface PendingSpaceWarning {
+    val available: Long
+    val needed: Long
+
+    data class Single(val output: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
+    data class Batch(val tree: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
+}
 
 private fun singleInputSizeBytes(
     ctx: Context,
