@@ -13,6 +13,10 @@ inline bool is_twl_title_id(uint64_t title_id) {
 
 struct SniffedMetadata {
     std::string title_id;
+    // Decimal TMD title version for a CIA; empty for an NCSD (it has
+    // no TMD -- makerom derives the version from the exheader
+    // remaster version) and for anything the sniff could not settle.
+    // Readers that display a version show an empty one as "0".
     std::string title_version;
     bool already_decrypted = false;
     bool is_3ds = false;

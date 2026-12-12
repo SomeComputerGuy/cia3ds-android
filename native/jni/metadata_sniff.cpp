@@ -272,7 +272,10 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
 
     out.is_3ds = true;
     format_title_id(title_id_le, out.title_id);
-    out.title_version = "0";
+    /* No TMD in an NCSD, so no title version to report: leave it
+     * empty. Callers must not invent one (a fake "0" passed to
+     * makerom's -ver would suppress its remaster-version default);
+     * display readers show the empty value as "0". */
     out.already_decrypted = ncch_decrypted;
     out.valid = true;
     return true;

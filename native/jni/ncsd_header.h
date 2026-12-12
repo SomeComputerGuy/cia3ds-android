@@ -8,8 +8,10 @@
 
 #include "io_util.h"
 
-/* The one NCSD header parse, shared by the partition carve and the
- * stream rebuild in cia3ds_jni.cpp. The header (0x100 bytes at file
+/* The one NCSD header parse, shared by the NCSD sniff
+ * (metadata_sniff.cpp) and the partition carve in cia3ds_jni.cpp
+ * (the carve stores each partition's offset/size, so the stream
+ * rebuild does not parse it again). The header (0x100 bytes at file
  * offset 0x100) carries the "NCSD" magic, the partition table at
  * +0x20 (8 entries of offset/size in media units) and the media-unit
  * exponent at +0x8E; one media unit is 0x200 << exponent bytes.
