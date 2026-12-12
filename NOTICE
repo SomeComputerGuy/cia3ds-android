@@ -33,16 +33,13 @@ This product includes software developed by:
 
 The bundled seeddb.bin is a data file of encryption seeds (title ID / seed
 pairs) generated from console system data with d0k3's SEEDconv
-(https://github.com/d0k3/SEEDconv); copies are circulated by the 3DS
-community. This copy is the union of the previous bundled list with
-ihaveamac's SeedDB list in 3DS-rom-tools, seeddb/seeddb.bin at commit
-ab7a398512e565b94436ea82093f3ed1639bcd08 (2023-03-17):
+(https://github.com/d0k3/SEEDconv). This copy is ihaveamac's SeedDB list,
+seeddb/seeddb.bin in 3DS-rom-tools at commit
+ab7a398512e565b94436ea82093f3ed1639bcd08 (2023-03-17), unchanged:
 https://github.com/ihaveamac/3DS-rom-tools/blob/ab7a398512e565b94436ea82093f3ed1639bcd08/seeddb/seeddb.bin
-(sorted by title ID; where a title ID appeared in both lists with
-different seeds, the previous bundled value was kept). It contains no
-code and carries no license text of its own. The original Windows tool that
-inspired this port is "Batch CIA 3DS Decryptor" by matiffeder, with the
-"Redux" rewrite by xxmichibxx.
+It contains no code and carries no license text of its own. The original
+Windows tool that inspired this port is "Batch CIA 3DS Decryptor" by
+matiffeder, with the "Redux" rewrite by xxmichibxx.
 
 The closed-source decrypt.exe shipped with the original Redux distribution
 has been replaced in this port by an open-source NCCH-flags patcher

@@ -70,7 +70,8 @@ with `adb install` or transfer to the device manually.
 ## Usage
 
 The **Decrypt** screen handles one file or many. **Settings** and **About**
-open from the icons at the top right.
+open from the icons at the top right (on a narrow screen, from the ⋮ menu
+there).
 
 ### Single file
 
@@ -145,7 +146,11 @@ open from the icons at the top right.
 
 Batch jobs run in a foreground service so they survive backgrounding. Archive
 entries are extracted lazily, one at a time, so cache pressure stays low
-even for large archives.
+even for large archives — with one exception: a `.7z` that cannot be read
+as a stream where it is picked (for example one picked from a cloud
+provider) is first copied whole into the cache and kept there for the
+pick, so it needs room for the whole archive on top of the entry being
+extracted, and is refused if it does not fit.
 
 ### Picking from Downloads
 
