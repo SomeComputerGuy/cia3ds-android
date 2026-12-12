@@ -469,15 +469,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // on every Settings/About round-trip and on the portrait/
     // landscape branch switch, both of which uncompose the card.
     val controlsScrollState = ScrollState(0)
-    // The two format rows' help-dialog visibility, held here for
-    // the same reason as the scroll states above: a
-    // composition-local flag dies when the 600dp breakpoint switch
-    // (or a Settings/About round-trip) uncomposes the controls
-    // card, closing a dialog the user is reading. Cleared with
-    // every new input (resetForNewInput), so a dialog left open
-    // over the old input never reappears over the new one's row.
+    // The format rows' and the idle pick row's help-dialog
+    // visibility, held here for the same reason as the scroll
+    // states above: a composition-local flag dies when the 600dp
+    // breakpoint switch (or a Settings/About round-trip)
+    // uncomposes the controls card, closing a dialog the user is
+    // reading. Cleared with every new input (resetForNewInput),
+    // so a dialog left open over the old input never reappears
+    // over the new one.
     var showThreeDsFormatHelp by mutableStateOf(false)
     var showNdsFormatHelp by mutableStateOf(false)
+    var showAcceptedFormatsHelp by mutableStateOf(false)
 
     // Every cleared log starts again from the session header,
     // following the new tail.
@@ -708,10 +710,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         pendingStart = null
         checkingSpace = false
         singleFileError = null
-        // A format help dialog left open over the old input must
-        // not reappear over the new one's format row.
+        // A help dialog left open over the old input must not
+        // reappear over the new one.
         showThreeDsFormatHelp = false
         showNdsFormatHelp = false
+        showAcceptedFormatsHelp = false
         resetRuntime()
     }
 
@@ -2159,6 +2162,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var ndsFormat by state::ndsFormat
     var showThreeDsFormatHelp by state::showThreeDsFormatHelp
     var showNdsFormatHelp by state::showNdsFormatHelp
+    var showAcceptedFormatsHelp by state::showAcceptedFormatsHelp
     var requestedFormat by state::requestedFormat
     var archiveGrouped by state::archiveGrouped
 
@@ -2497,11 +2501,33 @@ fun DecryptScreen(state: DecryptUiState) {
                 ) {
                     Text(stringResource(R.string.single_pick))
                 }
-                Text(
-                    stringResource(R.string.single_pick_help),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stringResource(R.string.single_pick_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    HelpButton(
+                        contentDescription = stringResource(R.string.accepted_formats_help),
+                        onClick = { showAcceptedFormatsHelp = true },
+                    )
+                }
+                if (showAcceptedFormatsHelp) {
+                    HelpDialog(
+                        title = stringResource(R.string.accepted_formats_title),
+                        help = listOf(
+                            stringResource(R.string.accepted_formats_3ds),
+                            stringResource(R.string.accepted_formats_nds),
+                            stringResource(R.string.accepted_formats_archives),
+                            stringResource(R.string.accepted_formats_compressed),
+                        ),
+                        onDismiss = { showAcceptedFormatsHelp = false },
+                    )
+                }
             }
             singleFileError?.let { msg ->
                 Text(
@@ -4040,6 +4066,38 @@ private const val ARCHIVE_SKIPPED_LOG_CAP = 20
 
 private const val TAG = "cia3ds-ui"
 
+// The ? help button every help row shares: the outlined-?
+// icon at 20.dp inside a standard IconButton (its 48.dp touch
+// target), labelled for accessibility by the caller.
+@Composable
+private fun HelpButton(contentDescription: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+// The dialog every ? opens: its title, one paragraph per help
+// line, and the usual OK dismiss.
+@Composable
+private fun HelpDialog(title: String, help: List<String>, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.ok)) }
+        },
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            }
+        },
+    )
+}
+
 // One output-format section: its heading and selector, with the
 // per-format explanations in a help dialog instead of under the
 // chips. When the shortened heading ("3DS Output:"), the selector
@@ -4065,15 +4123,10 @@ private fun FormatSection(
     content: @Composable () -> Unit,
 ) {
     val helpButton: @Composable () -> Unit = {
-        IconButton(
+        HelpButton(
+            contentDescription = stringResource(R.string.format_help),
             onClick = { onShowHelpChange(true) },
-        ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
-                contentDescription = stringResource(R.string.format_help),
-                modifier = Modifier.size(20.dp),
-            )
-        }
+        )
     }
     val textMeasurer = rememberTextMeasurer()
     // Read here, in composition: the measure pass below is not a
@@ -4133,17 +4186,10 @@ private fun FormatSection(
         }
     }
     if (showHelp) {
-        AlertDialog(
-            onDismissRequest = { onShowHelpChange(false) },
-            confirmButton = {
-                TextButton(onClick = { onShowHelpChange(false) }) { Text(stringResource(android.R.string.ok)) }
-            },
-            title = { Text(stackedLabel) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                }
-            },
+        HelpDialog(
+            title = stackedLabel,
+            help = help,
+            onDismiss = { onShowHelpChange(false) },
         )
     }
 }
