@@ -103,7 +103,8 @@
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_scan_failed">Could not read the picked files.</string>
     <string name="multi_pick_skipped_archive_reason">Skipped — pick an archive on its own instead.</string>
-    <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
+    <string name="multi_pick_skipped_unsupported_reason">Not a supported game or archive</string>
+    <string name="unsupported_file">Unsupported file</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
 
