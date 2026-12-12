@@ -3865,11 +3865,6 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
 
 private const val TAG = "cia3ds-ui"
 
-// How many prep-skipped entries the archive tile lists (and the
-// prep log names) before collapsing the rest into one "+N more"
-// line: an archive of up to MAX_ARCHIVE_ENTRIES corrupt entries
-// must not become thousands of lines of tile text.
-
 // One output-format section: its heading and selector, with the
 // per-format explanations in a help dialog instead of under the
 // chips. When the shortened heading ("3DS Output:"), the selector
