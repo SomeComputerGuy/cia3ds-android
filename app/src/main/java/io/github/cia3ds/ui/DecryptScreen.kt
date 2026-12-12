@@ -1984,7 +1984,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             ndsFormat = capturedNdsFormat,
                             archiveGrouped = capturedGrouped,
                             template = template,
-                            session = capturedSession,
+                            session = requireNotNull(capturedSession),
                         )
                     } else {
                         buildBatchItemsForDirect(

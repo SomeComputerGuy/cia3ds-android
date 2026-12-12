@@ -239,23 +239,17 @@ suspend fun buildBatchItemsForArchive(
     ndsFormat: NdsOutputFormat,
     archiveGrouped: Boolean,
     template: String,
-    session: StagedArchiveSession? = null,
+    session: StagedArchiveSession,
 ): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
-    // The pick's one staged copy: the caller's session settles
-    // this prep's retries off the same stage its scan made, and
-    // rides on the created items into the service job. A
-    // caller-supplied session is not closed here: its caller
-    // hands it to the service job at dispatch (dropping its own
-    // reference then) and the job closes it at job end; a local
-    // one serves this prep alone and is closed below -- and is
-    // never stamped on an item, or the service would take that
-    // closed session as the job's (it takes the first item's) and
-    // every stage would refuse; with no caller session the items
-    // carry null and the service stages its own.
-    val ownedSession = session ?: StagedArchiveSession()
+    // The pick's one staged session, handed in by the caller: it
+    // settles this prep's retries off the same stage its scan
+    // made, and rides on the created items into the service job,
+    // which closes it at job end (its caller hands it to the job
+    // at dispatch, dropping its own reference then). Prep never
+    // closes it.
     // The one archive item shape: every archive item carries the
     // job's one staged-copy charge (the stage this prep's settle
     // may have made, or the pick scan made before it): the
@@ -280,7 +274,7 @@ suspend fun buildBatchItemsForArchive(
         verdict = verdict,
         isCia = entry.name.isCiaName(),
         prepFailure = prepFailure,
-        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+        stagedArchiveBytes = session.stagedBytesFor(archiveUri),
     )
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
@@ -379,7 +373,7 @@ suspend fun buildBatchItemsForArchive(
                 val settledRefused = if (entry.settleTried) {
                     entry.settleRefused
                 } else {
-                    val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, ownedSession)
+                    val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, session)
                     verdict = settled.verdict
                     settled.refused
                 }
@@ -457,10 +451,6 @@ suspend fun buildBatchItemsForArchive(
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }
         throw t
-    } finally {
-        if (session == null) {
-            ownedSession.close()
-        }
     }
 }
 
