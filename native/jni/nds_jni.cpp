@@ -64,6 +64,10 @@ struct SniffedInput {
     InputKind kind = InputKind::IoError;
     SniffedMetadata meta;
     NdsInfo info;
+    /* Errno of the failed sniff read behind an IoError kind (0 when
+     * none is available, e.g. a short read at EOF), carried out of
+     * the sniff so reject_input_kind logs the real cause. */
+    int io_errno = 0;
 };
 
 InputKind classify_sniff(bool is_twl, int sniff_rc, const NdsInfo &info) {
@@ -101,9 +105,12 @@ InfoOutcome info_outcome_for_kind(InputKind kind, bool from_twl_srl) {
  * header's rc table above; Kotlin shows different messages for 20,
  * 22 and 23). Truncated is rejected here at every edge: the core
  * sniff already stopped at the header (its truncated flag), and
- * 23 names that case instead of the core's 22. Logs the reason and
+ * 23 names that case instead of the core's 22. An IoError logs the
+ * sniff read's errno when one is available (io_errno), and says
+ * plainly that the read failed when it is not. Logs the reason and
  * returns the rc to return, or 0 with nothing logged. */
-int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
+int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl,
+                      int io_errno) {
     switch (kind) {
         case InputKind::Rom:
         case InputKind::Twl:
@@ -113,12 +120,18 @@ int reject_input_kind(const Log &sink, InputKind kind, bool from_twl_srl) {
                           ? "ERR: the title inside this CIA is not a DS/DSi ROM"
                           : "ERR: not an NDS/DSi ROM");
             return 20;
-        case InputKind::IoError:
-            sink.emit(from_twl_srl
-                          ? "ERR: the title inside this CIA could not be read "
-                            "(short file?)"
-                          : "ERR: cannot read the input (short file?)");
+        case InputKind::IoError: {
+            std::string msg = from_twl_srl
+                                  ? "ERR: the title inside this CIA could not be read"
+                                  : "ERR: cannot read the input";
+            if (io_errno != 0) {
+                msg += ": " + std::string(strerror(io_errno)) + " (errno " +
+                       std::to_string(io_errno) + ")";
+            }
+            msg += ".";
+            sink.emit(msg);
             return 22;
+        }
         case InputKind::Truncated:
             sink.emit(from_twl_srl
                           ? "ERR: the title inside this CIA is a truncated ROM "
@@ -144,6 +157,7 @@ SniffedInput sniff_input_fd(int fd, int wants) {
                   in.meta.is_twl_cia;
     int sniff_rc = is_twl ? 0 : nds_sniff_fd(fd, in.info, wants);
     in.kind = classify_sniff(is_twl, sniff_rc, in.info);
+    in.io_errno = in.info.io_errno;
     return in;
 }
 
@@ -156,6 +170,7 @@ SniffedInput sniff_extracted_srl_fd(int fd, int wants) {
     SniffedInput in;
     int sniff_rc = nds_sniff_fd(fd, in.info, wants);
     in.kind = classify_sniff(false, sniff_rc, in.info);
+    in.io_errno = in.info.io_errno;
     return in;
 }
 
@@ -368,12 +383,12 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
      * ctrtool's stdout redirection and the fixed staging dir with the
      * job entry points) and poll cancelled -- g_cancel, the job flag
      * a service Stop sets, OR this call's own sniff token
-     * (jSniffCancel, set in Kotlin from invokeOnCompletion of a
-     * bare child job of the sniff caller) -- through the staging copy and the
+     * (jSniffCancel: the sniff's own token polls the caller job's
+     * cancellation, never g_cancel) -- through the staging copy and the
      * extraction checks, so cancelling the pick/sniff coroutine
      * (picking another file, dismissing a scan, Stop during batch
      * prep) aborts a sniff already inside native. The sniff token is
-     * per-call and never g_cancel: setting the job flag from the
+     * per-call: setting the job flag from the
      * sniff wrapper would poison a job queued on the lock behind
      * this sniff. Neither flag is cleared here: clearing after
      * taking the lock would steal a stop pressed for a job queued
@@ -562,7 +577,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
-        if (int rc = reject_input_kind(sink, in.kind, false); rc != 0) {
+        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -600,7 +615,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
         meta = in.meta;
         info = in.info;
         is_twl = in.kind == InputKind::Twl;
-        if (int rc = reject_input_kind(sink, in.kind, false); rc != 0) {
+        if (int rc = reject_input_kind(sink, in.kind, false, in.io_errno); rc != 0) {
             return rc;
         }
         if (is_twl) emit_twl_meta(meta);
@@ -633,15 +648,18 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
          * the info tail does: a known SRL gets no CIA/NCSD probe, so
          * it can never classify as Twl and slip past the reject with
          * an empty info. A failed open keeps the default IoError
-         * kind, which reject reports as the IO error it is. */
+         * kind, with the open's errno carried to reject. */
         FdGuard srl_fd;
         srl_fd.fd = open(staged.c_str(), O_RDONLY);
+        int open_errno = srl_fd.fd < 0 ? errno : 0;
         SniffedInput in;
         if (srl_fd.fd >= 0) {
             in = sniff_extracted_srl_fd(srl_fd.fd, sniff_wants);
+        } else {
+            in.io_errno = open_errno;
         }
         info = in.info;
-        if (int rc = reject_input_kind(sink, in.kind, true); rc != 0) {
+        if (int rc = reject_input_kind(sink, in.kind, true, in.io_errno); rc != 0) {
             return rc;
         }
         sink.emitf("META: title_id=%s", meta.title_id.c_str());
@@ -682,11 +700,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
                (unsigned long long)info.used_size,
                (unsigned long long)info.file_size);
 
+    auto core_log = [&](const std::string &line) { sink.emit(line); };
     if (direct_copy) {
         /* The core's ops-agnostic truncated-dump check, from the
          * sniff info in hand. */
-        auto complete_log = [&](const std::string &line) { sink.emit(line); };
-        if (int rc = nds_check_complete(info, complete_log); rc != 0) {
+        if (int rc = nds_check_complete(info, core_log); rc != 0) {
             return rc;
         }
         if (cancelled()) {
@@ -694,7 +712,6 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
             return 13;
         }
     } else {
-        auto core_log = [&](const std::string &line) { sink.emit(line); };
         auto core_progress = [&](int pct) {
             progress.post(40 + pct * 45 / 100, "Processing");
         };

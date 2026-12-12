@@ -40,24 +40,32 @@ struct ProgressReporter {
     }
 };
 
+/* The one callback-method lookup: GetObjectClass, then GetMethodID,
+ * with the same clear-and-log on failure in every factory below. */
+inline jmethodID callback_method(JNIEnv *env, jobject cb, const char *name,
+                                 const char *sig) {
+    jclass cls = env->GetObjectClass(cb);
+    if (!cls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "GetObjectClass for %s failed", name);
+        return nullptr;
+    }
+    jmethodID method = env->GetMethodID(cls, name, sig);
+    if (!method && env->ExceptionCheck()) {
+        env->ExceptionClear();
+        __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                            "GetMethodID %s failed", name);
+    }
+    env->DeleteLocalRef(cls);
+    return method;
+}
+
 inline ProgressReporter progress_reporter(JNIEnv *env, jobject callback) {
     ProgressReporter progress{env, callback, nullptr};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onProgress failed");
-            return progress;
-        }
-        progress.onProgress = env->GetMethodID(cls, "onProgress",
-                                               "(ILjava/lang/String;)V");
-        if (!progress.onProgress && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onProgress failed");
-        }
-        env->DeleteLocalRef(cls);
+        progress.onProgress = callback_method(
+            env, callback, "onProgress", "(ILjava/lang/String;)V");
     }
     return progress;
 }
@@ -87,20 +95,8 @@ inline LogSink log_sink(JNIEnv *env, jobject callback) {
     sink.callback = callback;
     sink.onLine = nullptr;
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onLine failed");
-            return sink;
-        }
-        sink.onLine = env->GetMethodID(cls, "onLine", "(Ljava/lang/String;)V");
-        if (!sink.onLine && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onLine failed");
-        }
-        env->DeleteLocalRef(cls);
+        sink.onLine = callback_method(env, callback, "onLine",
+                                      "(Ljava/lang/String;)V");
     }
     return sink;
 }
@@ -145,13 +141,10 @@ struct SeedFetcher {
     }
 };
 
-/* Per-call sniff cancel token: the Kotlin side owns an atomic flag
- * set from invokeOnCompletion of a bare child job of the sniff
- * caller, and this poller asks it between chunks. Distinct from
- * g_cancel (the job
- * flag in cancel_flag.h): cancelling a sniff must not poison a job
- * queued behind it on g_process_mutex, so the sniff wrapper never
- * sets g_cancel -- the native side polls both. */
+/* Per-call sniff cancel token distinct from g_cancel (cancel_flag.h):
+ * the sniff's own token polls the caller job's cancellation, never
+ * g_cancel, so a cancelled sniff cannot poison a job queued behind
+ * it on g_process_mutex. */
 struct CancelPoller {
     JNIEnv *env;
     jobject callback;
@@ -168,20 +161,8 @@ struct CancelPoller {
 inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
     CancelPoller poller{env, callback, nullptr};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for isCancelled failed");
-            return poller;
-        }
-        poller.isCancelled = env->GetMethodID(cls, "isCancelled", "()Z");
-        if (!poller.isCancelled && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID on isCancelled failed");
-        }
-        env->DeleteLocalRef(cls);
+        poller.isCancelled = callback_method(env, callback, "isCancelled",
+                                             "()Z");
     }
     return poller;
 }
@@ -189,20 +170,8 @@ inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
 inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
     SeedFetcher fetcher{env, callback, nullptr};
     if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        if (!cls) {
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetObjectClass for onFetch failed");
-            return fetcher;
-        }
-        fetcher.onFetch = env->GetMethodID(cls, "onFetch", "(Ljava/lang/String;)[B");
-        if (!fetcher.onFetch && env->ExceptionCheck()) {
-            env->ExceptionClear();
-            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
-                                "GetMethodID onFetch failed");
-        }
-        env->DeleteLocalRef(cls);
+        fetcher.onFetch = callback_method(env, callback, "onFetch",
+                                          "(Ljava/lang/String;)[B");
     }
     return fetcher;
 }
