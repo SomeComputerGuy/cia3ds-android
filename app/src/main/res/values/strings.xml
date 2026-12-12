@@ -93,7 +93,7 @@
     <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. The full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
-    <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>
+    <string name="about_license_gpl">ndstool (devkitPro), libblz — GNU General Public License v3 (GPL-3.0)</string>
     <string name="about_license_mit">MIT License</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
     <string name="about_license_project_ctr">ctrtool, makerom (Project_CTR) — MIT License</string>
@@ -103,7 +103,6 @@
     <string name="about_license_libnintendo_n3ds">libnintendo-n3ds — MIT License</string>
     <string name="about_license_libbroadon_es">libbroadon-es — MIT License</string>
     <string name="about_license_mbedtls">mbedTLS 2.x — Apache License 2.0</string>
-    <string name="about_license_ndstool">ndstool (devkitPro) — GNU General Public License v3 (GPL-3.0)</string>
     <string name="about_engine_label">Engine</string>
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
