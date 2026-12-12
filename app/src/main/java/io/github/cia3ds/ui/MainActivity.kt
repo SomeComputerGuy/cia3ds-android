@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -36,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -170,21 +172,39 @@ private enum class Screen { Decrypt, Settings, About }
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
 // The top bar's log icon: a menu to save or copy the latest job
-// log. Opening the menu resolves LogStream's readable file once
-// (the current job's log when it exists and is non-empty, else the
-// previous process's log) to enable the items; Save and Copy then
-// re-resolve that same file when they run, so recreation while a
-// picker is up (process death, font/locale change) cannot turn a
-// good save into a false failure. The items are disabled while
-// there is no log yet, and a failed save or copy is reported with
-// its own string instead of failing silently; a failed save also
-// takes back the destination the picker created for it, so no
-// empty .txt is left behind looking like a saved log.
+// log. Save/Copy themselves live in LogDropdownMenu below, shared
+// with the overflow menu a narrow top bar shows instead of the
+// separate actions (TopBarOverflowMenu picks Log there and opens
+// the same dropdown).
 @Composable
 private fun LogMenu() {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ReceiptLong,
+                contentDescription = stringResource(R.string.log_menu),
+            )
+        }
+        LogDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false })
+    }
+}
+
+// The log Save/Copy dropdown. Opening it resolves LogStream's
+// readable file once (the current job's log when it exists and is
+// non-empty, else the previous process's log) to enable the
+// items; Save and Copy then re-resolve that same file when they
+// run, so recreation while a picker is up (process death,
+// font/locale change) cannot turn a good save into a false
+// failure. The items are disabled while there is no log yet, and
+// a failed save or copy is reported with its own string instead
+// of failing silently; a failed save also takes back the
+// destination the picker created for it, so no empty .txt is left
+// behind looking like a saved log.
+@Composable
+private fun LogDropdownMenu(expanded: Boolean, onDismissRequest: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var expanded by remember { mutableStateOf(false) }
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
     fun showLogError(resId: Int) {
         Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
@@ -210,80 +230,115 @@ private fun LogMenu() {
             }
         }
     }
-    Box {
-        IconButton(onClick = {
+    LaunchedEffect(expanded) {
+        if (expanded) {
             logFile = null
-            expanded = true
-            scope.launch(Dispatchers.IO) {
-                val f = LogStream.readableFile(ctx)
-                logFile = if (f.exists() && f.length() > 0) f else null
-            }
-        }) {
+            val f = withContext(Dispatchers.IO) { LogStream.readableFile(ctx) }
+            logFile = if (f.exists() && f.length() > 0) f else null
+        }
+    }
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.log_save)) },
+            enabled = logFile != null,
+            onClick = {
+                onDismissRequest()
+                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                saveLauncher.launch("cia3dsnds-log-$ts.txt")
+            },
+        )
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.log_copy)) },
+            enabled = logFile != null,
+            onClick = {
+                onDismissRequest()
+                scope.launch {
+                    val text = withContext(Dispatchers.IO) {
+                        val f = LogStream.readableFile(ctx)
+                            .takeIf { it.exists() && it.length() > 0 }
+                        f?.let {
+                            runCatching {
+                                java.io.RandomAccessFile(it, "r").use { raf ->
+                                    val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
+                                    raf.seek(start)
+                                    val buf = ByteArray((raf.length() - start).toInt())
+                                    raf.readFully(buf)
+                                    // A tail cut lands at an
+                                    // arbitrary byte: start at
+                                    // the next line boundary so
+                                    // the paste never begins
+                                    // mid-line (or mid-UTF-8
+                                    // character), and mark the
+                                    // truncation for whoever
+                                    // reads the pasted log.
+                                    val tailStart = if (start > 0) {
+                                        val nl = buf.indexOf('\n'.code.toByte())
+                                        if (nl >= 0) nl + 1 else buf.size
+                                    } else {
+                                        0
+                                    }
+                                    val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                    if (start > 0) {
+                                        ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                    } else {
+                                        tail
+                                    }
+                                }
+                            }.getOrNull()
+                        }
+                    }
+                    val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
+                    val copied = text != null && clipboard != null && runCatching {
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
+                    }.isSuccess
+                    if (!copied) showLogError(R.string.log_copy_failed)
+                }
+            },
+        )
+    }
+}
+
+// The one overflow button a narrow top bar shows instead of the
+// three separate actions (DecryptTopBar): Settings, Log and About
+// in a dropdown, in the same order as the icons. Picking Log
+// closes this menu and opens the log dropdown in its place,
+// anchored to the same button, so Save and Copy stay behind it.
+@Composable
+private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    var logExpanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { expanded = true }) {
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.ReceiptLong,
-                contentDescription = stringResource(R.string.log_menu),
+                imageVector = Icons.Filled.MoreVert,
+                contentDescription = stringResource(R.string.more_options),
             )
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.log_save)) },
-                enabled = logFile != null,
+                text = { Text(stringResource(R.string.nav_settings)) },
                 onClick = {
                     expanded = false
-                    val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                        .format(java.util.Date())
-                    saveLauncher.launch("cia3dsnds-log-$ts.txt")
+                    onSettings()
                 },
             )
             DropdownMenuItem(
-                text = { Text(stringResource(R.string.log_copy)) },
-                enabled = logFile != null,
+                text = { Text(stringResource(R.string.log_menu)) },
                 onClick = {
                     expanded = false
-                    scope.launch {
-                        val text = withContext(Dispatchers.IO) {
-                            val f = LogStream.readableFile(ctx)
-                                .takeIf { it.exists() && it.length() > 0 }
-                            f?.let {
-                                runCatching {
-                                    java.io.RandomAccessFile(it, "r").use { raf ->
-                                        val start = (raf.length() - MAX_CLIPBOARD_LOG_BYTES).coerceAtLeast(0)
-                                        raf.seek(start)
-                                        val buf = ByteArray((raf.length() - start).toInt())
-                                        raf.readFully(buf)
-                                        // A tail cut lands at an
-                                        // arbitrary byte: start at
-                                        // the next line boundary so
-                                        // the paste never begins
-                                        // mid-line (or mid-UTF-8
-                                        // character), and mark the
-                                        // truncation for whoever
-                                        // reads the pasted log.
-                                        val tailStart = if (start > 0) {
-                                            val nl = buf.indexOf('\n'.code.toByte())
-                                            if (nl >= 0) nl + 1 else buf.size
-                                        } else {
-                                            0
-                                        }
-                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
-                                        if (start > 0) {
-                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
-                                        } else {
-                                            tail
-                                        }
-                                    }
-                                }.getOrNull()
-                            }
-                        }
-                        val clipboard = ctx.getSystemService(android.content.ClipboardManager::class.java)
-                        val copied = text != null && clipboard != null && runCatching {
-                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("cia3dsnds log", text))
-                        }.isSuccess
-                        if (!copied) showLogError(R.string.log_copy_failed)
-                    }
+                    logExpanded = true
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.nav_about)) },
+                onClick = {
+                    expanded = false
+                    onAbout()
                 },
             )
         }
+        LogDropdownMenu(expanded = logExpanded, onDismissRequest = { logExpanded = false })
     }
 }
 
@@ -298,10 +353,15 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
     // fits beside the logo and the three 48dp actions (at 320dp the
     // title slot is ~125dp for ~138dp of titleMedium glyphs, so it
     // ellipsized to "CIA/NDS Decr..."), so there it drops to
-    // titleSmall with a smaller logo instead of wrapping. Keyed on
-    // the bar's own width, not the screen's, so a narrow split-screen
-    // pane counts too. The one-line ellipsis stays as the safety net
-    // for larger font scales.
+    // titleSmall with a smaller logo instead of wrapping, and the
+    // three actions collapse into the one overflow button
+    // (TopBarOverflowMenu), leaving the title the rest of the bar
+    // beside that single button. At 380dp and above — landscape
+    // included, since it is the bar's width that counts — the
+    // title and the separate icons stay exactly as they are.
+    // Keyed on the bar's own width, not the screen's, so a narrow
+    // split-screen pane counts too. The one-line ellipsis stays as
+    // the safety net for larger font scales.
     BoxWithConstraints {
         val compactTitle = maxWidth < 380.dp
         TopAppBar(
@@ -327,18 +387,22 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
             },
             expandedHeight = TOP_BAR_HEIGHT,
             actions = {
-                IconButton(onClick = onSettings) {
-                    Icon(
-                        imageVector = Icons.Filled.Settings,
-                        contentDescription = stringResource(R.string.nav_settings),
-                    )
-                }
-                LogMenu()
-                IconButton(onClick = onAbout) {
-                    Icon(
-                        imageVector = Icons.Filled.Info,
-                        contentDescription = stringResource(R.string.nav_about),
-                    )
+                if (compactTitle) {
+                    TopBarOverflowMenu(onSettings = onSettings, onAbout = onAbout)
+                } else {
+                    IconButton(onClick = onSettings) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = stringResource(R.string.nav_settings),
+                        )
+                    }
+                    LogMenu()
+                    IconButton(onClick = onAbout) {
+                        Icon(
+                            imageVector = Icons.Filled.Info,
+                            contentDescription = stringResource(R.string.nav_about),
+                        )
+                    }
                 }
             },
         )
