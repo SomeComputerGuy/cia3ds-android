@@ -1092,6 +1092,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             // work may sit on the picker callback.
             val picked = withContext(Dispatchers.IO) {
                 uris.map { uri ->
+                    // The gather is blocking provider work with no
+                    // suspension point of its own: without this
+                    // check a cancelled job (resetForNewInput)
+                    // would still query every remaining Uri.
+                    currentCoroutineContext().ensureActive()
                     val (name, size) = queryPickedNameAndSize(appContext, uri)
                     Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                 }
@@ -1575,6 +1580,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // -- unless the gather already queried them
                     // (an append's preGathered triples).
                     val picked = preGathered ?: uris.map { uri ->
+                        // Blocking provider queries, no suspension
+                        // point: bail between Uris once this scan
+                        // is cancelled (superseded or reset).
+                        currentCoroutineContext().ensureActive()
                         val (name, size) = queryPickedNameAndSize(appContext, uri)
                         Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                     }
@@ -1639,8 +1648,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // (resetForNewInput) or the entry's own removal cancels them,
     // so queued fetches never open discarded files or hold the
     // semaphore ahead of the new input's fetches. A fetch landing
-    // after its entry was removed or the input changed is dropped,
-    // never cached (the generation/entry checks stay as backstop).
+    // after its entry was removed, the input changed, or the same
+    // Uri was removed and re-added (a second fetch now registered
+    // for it) is dropped, never cached: it lands and clears its
+    // loading flag only while it is still the registered job for
+    // its Uri (the generation check stays as backstop).
     fun loadMultiPickPreviews() {
         if (inputMode != InputMode.MultiPick) return
         val loadGeneration = inputGeneration
@@ -1660,8 +1672,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             .getOrNull()
                     }
                     if (inputGeneration == loadGeneration &&
-                        entry.uri !in multiPickPreviews &&
-                        multiPickEntries.any { it.uri == entry.uri }
+                        multiPickPreviewJobs[entry.uri] === previewJob &&
+                        entry.uri !in multiPickPreviews
                     ) {
                         multiPickPreviews[entry.uri] = preview
                     }
@@ -1670,7 +1682,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 } catch (t: Throwable) {
                     Log.e(TAG, "multi-pick preview failed", t)
                 } finally {
-                    if (inputGeneration == loadGeneration) {
+                    if (inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob
+                    ) {
                         multiPickPreviewLoading.remove(entry.uri)
                     }
                     if (multiPickPreviewJobs[entry.uri] === previewJob) {
