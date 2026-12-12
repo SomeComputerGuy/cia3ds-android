@@ -7,9 +7,9 @@
  * steps by the job entry points (nativeDecryptCia, nativeProcessNds)
  * and by nativeNdsInfo's slow (staging/extraction) paths, which poll
  * it alongside their own per-call sniff token (jni_util.h
- * CancelPoller: set in Kotlin from invokeOnCompletion of a bare
- * child job of the sniff caller, never via this flag, so a cancelled sniff cannot
- * poison a job queued behind it). Kotlin
+ * CancelPoller: the sniff's own token polls the caller job's
+ * cancellation, never g_cancel, so a cancelled sniff cannot poison
+ * a job queued behind it). Kotlin
  * clears it under nativeJobMutex immediately before the native call
  * -- in runNative for the jobs, and in ndsInfo for the sniff (whose
  * wrapper bypasses runNative) -- so a cancel pressed while no job

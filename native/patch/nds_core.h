@@ -61,6 +61,11 @@ struct NdsInfo {
      * A failed read of a big-enough file leaves this false: that is
      * an IO error, not a truncation. */
     bool truncated = false;
+    /* Errno of the failed read that stopped the sniff with an IO
+     * error (22), so the caller can log the real cause; 0 when no
+     * errno is available (a short read at EOF, or a non-regular fd)
+     * -- the caller then says plainly that the read failed. */
+    int io_errno = 0;
     bool header_crc_ok = true;   // stored header CRC (0x15E) matches the
                                  // computed one; process warns and
                                  // recomputes it in the output when an
@@ -84,7 +89,8 @@ enum NdsSniffWants {
  * the fields readable from the first 0x160 bytes plus the banner
  * fields when the banner was wanted and lies inside the file
  * (secure at its NONE default, modcrypt at UNCHECKED); an IO-error
- * 22 out holds whatever was filled before the failing read. The
+ * 22 out holds whatever was filled before the failing read, with
+ * io_errno set to that read's errno (0 when none is available). The
  * info previews pass both wants; a process entry passes
  * NDS_SNIFF_WANT_MODCRYPT only with the modcrypt ops bit, so a job
  * that will not toggle the areas pays no AES+SHA1 pass (and no
@@ -101,12 +107,15 @@ bool nds_looks_like_rom_header(const uint8_t *hdr, size_t len);
 /* The "key=value" lines nativeNdsInfo returns, '\n'-separated. */
 std::string nds_format_info(const NdsInfo &info);
 
-/* The truncated-dump check both process paths need: the file its
- * header describes is shorter than the used size the header claims.
- * Returns 0 when the sniffed file is complete, else logs the reason
- * (when log is non-null) and returns 23. nds_process_staged runs it
- * on the staged file; the ops-0 direct copy in the JNI layer, which
- * never stages, runs it on the sniff info it already holds. */
+/* The truncated-dump check both process paths need, from the sniff
+ * info alone: a truncated sniff (info.truncated, the file stops
+ * before its 0x4000 header or the secure words its header needs)
+ * or a file shorter than the used size its header claims
+ * (trim_size > file_size). Returns 0 when the sniffed file is
+ * complete, else logs the reason (when log is non-null) and returns
+ * 23. nds_process_staged runs it before opening the staged file;
+ * the ops-0 direct copy in the JNI layer, which never stages, runs
+ * it on the sniff info it already holds. */
 int nds_check_complete(const NdsInfo &info,
                        const std::function<void(const std::string &)> &log);
 

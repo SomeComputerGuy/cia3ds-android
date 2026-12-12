@@ -7,8 +7,10 @@
  *   Key = ROL42((Key_X XOR Key_Y) + FFFEFB4E295902582A680F5F1A4F3E79)
  * with Key_X = "Nintendo" || gamecode || reversed(gamecode) and
  * Key_Y = header[0x350..0x35F]; debug titles (0x1C bit2 set, or 0x1BF
- * bit7 set) use header[0x00..0x0F] directly. No key material is built
- * in here. Area 1's IV is header[0x300..0x30F], area 2's is
+ * bit7 set) use header[0x00..0x0F] directly. The AES key is derived
+ * per title from header fields plus GBATEK's fixed scrambler constant;
+ * the only other fixed key is ndstool's HMAC-SHA1 key used for state
+ * detection, below. Area 1's IV is header[0x300..0x30F], area 2's is
  * header[0x314..0x323]; the DSi AES engine works on byte-reversed
  * keys and counters, incremented big-endian over the reversed bytes
  * (equivalently little-endian over the header bytes).

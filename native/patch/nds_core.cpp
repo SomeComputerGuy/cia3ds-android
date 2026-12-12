@@ -211,7 +211,8 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     out = NdsInfo{};
     if (fd < 0) return 22;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 0) return 22;
+    if (fstat(fd, &st) != 0) { out.io_errno = errno; return 22; }
+    if (st.st_size < 0) return 22;
     /* Only a regular file has a size to sniff by; a pipe/socket
      * reports 0 here and would be mislabelled "not a ROM" (20)
      * instead of the IO error it is. */
@@ -220,7 +221,8 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     if (st.st_size < 0x160) return 20;
 
     uint8_t hdr[0x4000];
-    if (!pread_full(fd, hdr, 0x160, 0)) return 22;
+    errno = 0;
+    if (!pread_full(fd, hdr, 0x160, 0)) { out.io_errno = errno; return 22; }
     if (!nds_looks_like_rom_header(hdr, 0x160)) return 20;
 
     uint32_t unitcode = hdr[0x12];
@@ -255,12 +257,18 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     }
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
-    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) return 22;
+    errno = 0;
+    if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) {
+        out.io_errno = errno; return 22;
+    }
 
     if (out.arm9_rom_offset >= 0x4000) {
         if (st.st_size < 0x4008) { out.truncated = true; return 22; }
         uint8_t words[8];
-        if (!pread_full(fd, words, sizeof(words), 0x4000)) return 22;
+        errno = 0;
+        if (!pread_full(fd, words, sizeof(words), 0x4000)) {
+            out.io_errno = errno; return 22;
+        }
         uint32_t w0 = rd_u32_le(words);
         uint32_t w1 = rd_u32_le(words + 4);
         if (w0 == 0xE7FFDEFF && w1 == 0xE7FFDEFF) {
@@ -284,8 +292,10 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
              * HMAC is an IO error (22), not an unknown verdict: the state
              * could not be checked at all. */
             enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
-            if (nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
-                                          &state) != 0) {
+            int modcrypt_rc = nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
+                                          &state);
+            if (modcrypt_rc != 0) {
+                out.io_errno = modcrypt_rc;
                 return 22;
             }
             out.modcrypt = state;
@@ -304,7 +314,10 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     uint64_t trim_size = used;
     if (used >= 0x4000 && (uint64_t)used + 0x88 <= out.file_size) {
         uint8_t sig[4];
-        if (!pread_full(fd, sig, sizeof(sig), used)) return 22;
+        errno = 0;
+        if (!pread_full(fd, sig, sizeof(sig), used)) {
+            out.io_errno = errno; return 22;
+        }
         if (sig[0] == 0x61 && sig[1] == 0x63 && sig[2] == 0x01 &&
             sig[3] == 0x00) {
             trim_size += 0x88;
@@ -343,6 +356,12 @@ const char *nds_modcrypt_state_name(enum NdsModcryptState state) {
 
 int nds_check_complete(const NdsInfo &info,
                        const std::function<void(const std::string &)> &log) {
+    if (info.truncated) {
+        if (log) {
+            log("ERR: input is a truncated ROM (shorter than its header)");
+        }
+        return 23;
+    }
     if (info.trim_size <= info.file_size) return 0;
     if (log) {
         log("ERR: file is shorter than the used size in its header "
@@ -393,13 +412,20 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
         return 21;
     }
 
+    /* The truncated-dump check reads only info, so it runs before
+     * the staged file is opened: a truncated info, and a file
+     * shorter than the used size its header claims, are refused
+     * (23) for every op set -- including a plain copy (ops 0),
+     * which must not succeed silently on a file its own header says
+     * is incomplete. It is the only truncation refusal here. */
+    if (int rc = nds_check_complete(info, log); rc != 0) return rc;
+
     /* The staged file is opened once, O_RDWR, and every step below
      * works through this fd and the header snapshot taken from it;
      * the only other open is inside the vendored
      * DecryptSecureArea, which keeps its path argument. The caller's
      * info is trusted as its sniff of this same file, but only after
-     * one fstat of the staged fd confirms it: a truncated info is
-     * refused (23, as the caller maps it) and a staged size that
+     * one fstat of the staged fd confirms it: a staged size that
      * differs from info.file_size is an IO error (22), so a source
      * that shrank between sniff and staging copy can never be
      * trusted -- in particular a TRIM ftruncate must not extend a
@@ -426,10 +452,6 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
         return 22;
     }
     uint64_t file_size = (uint64_t)st.st_size;
-    if (info.truncated) {
-        emit("ERR: input is a truncated ROM (shorter than its header)");
-        return 23;
-    }
     if (file_size != info.file_size) {
         emit("ERR: staged file size does not match the sniffed input");
         return 22;
@@ -443,13 +465,6 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
              std::string(strerror(e)) + " (errno " + std::to_string(e) + ").");
         return 22;
     }
-
-    /* A file shorter than the used size its own header claims is a
-     * truncated dump, for every remaining op set -- including a
-     * plain copy (ops 0), which must not succeed silently on a file
-     * its own header says is incomplete. Checked against the staged
-     * file's own size (== info.file_size, verified above). */
-    if (int rc = nds_check_complete(info, log); rc != 0) return rc;
 
     /* Validate the rest before mutating anything. */
     if ((ops & NDS_OP_SECURE_DECRYPT) && info.secure == NDS_SECURE_NONE) {
