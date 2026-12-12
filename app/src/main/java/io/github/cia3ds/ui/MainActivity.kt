@@ -172,12 +172,14 @@ private enum class Screen { Decrypt, Settings, About }
 private const val MAX_CLIPBOARD_LOG_BYTES = 256 * 1024
 
 // The top bar's log icon: a menu to save or copy the latest job
-// log. Save/Copy themselves live in LogDropdownMenu below, shared
-// with the overflow menu a narrow top bar shows instead of the
-// separate actions (TopBarOverflowMenu picks Log there and opens
-// the same dropdown).
+// log. Save runs the picker DecryptTopBar registered once above
+// its width branch (see LogDropdownMenu); Save/Copy themselves
+// live in LogDropdownMenu below, shared with the overflow menu a
+// narrow top bar shows instead of the separate actions
+// (TopBarOverflowMenu picks Log there and opens the same
+// dropdown).
 @Composable
-private fun LogMenu() {
+private fun LogMenu(onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { expanded = true }) {
@@ -186,49 +188,40 @@ private fun LogMenu() {
                 contentDescription = stringResource(R.string.log_menu),
             )
         }
-        LogDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false })
+        LogDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            onSaveLog = onSaveLog,
+        )
     }
 }
 
 // The log Save/Copy dropdown. Opening it resolves LogStream's
 // readable file once (the current job's log when it exists and is
 // non-empty, else the previous process's log) to enable the
-// items; Save and Copy then re-resolve that same file when they
-// run, so recreation while a picker is up (process death,
-// font/locale change) cannot turn a good save into a false
-// failure. The items are disabled while there is no log yet, and
-// a failed save or copy is reported with its own string instead
-// of failing silently; a failed save also takes back the
-// destination the picker created for it, so no empty .txt is left
-// behind looking like a saved log.
+// items; Copy then re-resolves that same file when it runs, so
+// recreation while a picker is up (process death, font/locale
+// change) cannot turn a good copy into a false failure. Save
+// launches the picker registered once in DecryptTopBar, above
+// its width branch (onSaveLog), so a recreation that flips the
+// branch while the picker is open still delivers the result;
+// the save itself re-resolves the log file when the result
+// lands, for the same reason. The items are disabled while
+// there is no log yet, and a failed save or copy is reported
+// with its own string instead of failing silently; a failed
+// save also takes back the destination the picker created for
+// it, so no empty .txt is left behind looking like a saved log.
 @Composable
-private fun LogDropdownMenu(expanded: Boolean, onDismissRequest: () -> Unit) {
+private fun LogDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    onSaveLog: () -> Unit,
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var logFile by remember { mutableStateOf<java.io.File?>(null) }
     fun showLogError(resId: Int) {
         Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
-    }
-    val saveLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain"),
-    ) { uri ->
-        if (uri != null) {
-            scope.launch(Dispatchers.IO) {
-                val src = LogStream.readableFile(ctx)
-                    .takeIf { it.exists() && it.length() > 0 }
-                val saved = src != null && runCatching {
-                    val os = ctx.contentResolver.openOutputStream(uri, "wt")
-                        ?: error("no output stream")
-                    os.use { out -> src.inputStream().use { it.copyTo(out) } }
-                }.isSuccess
-                if (!saved) {
-                    runCatching {
-                        DocumentFile.fromSingleUri(ctx, uri)?.delete()
-                    }
-                    withContext(Dispatchers.Main) { showLogError(R.string.log_save_failed) }
-                }
-            }
-        }
     }
     LaunchedEffect(expanded) {
         if (expanded) {
@@ -243,9 +236,7 @@ private fun LogDropdownMenu(expanded: Boolean, onDismissRequest: () -> Unit) {
             enabled = logFile != null,
             onClick = {
                 onDismissRequest()
-                val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
-                    .format(java.util.Date())
-                saveLauncher.launch("cia3dsnds-log-$ts.txt")
+                onSaveLog()
             },
         )
         DropdownMenuItem(
@@ -305,7 +296,7 @@ private fun LogDropdownMenu(expanded: Boolean, onDismissRequest: () -> Unit) {
 // closes this menu and opens the log dropdown in its place,
 // anchored to the same button, so Save and Copy stay behind it.
 @Composable
-private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit) {
+private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit, onSaveLog: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     var logExpanded by remember { mutableStateOf(false) }
     Box {
@@ -338,7 +329,11 @@ private fun TopBarOverflowMenu(onSettings: () -> Unit, onAbout: () -> Unit) {
                 },
             )
         }
-        LogDropdownMenu(expanded = logExpanded, onDismissRequest = { logExpanded = false })
+        LogDropdownMenu(
+            expanded = logExpanded,
+            onDismissRequest = { logExpanded = false },
+            onSaveLog = onSaveLog,
+        )
     }
 }
 
@@ -349,19 +344,56 @@ private val TOP_BAR_HEIGHT = 48.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
-    // Under 380dp of bar width the app name at titleMedium no longer
-    // fits beside the logo and the three 48dp actions (at 320dp the
-    // title slot is ~125dp for ~138dp of titleMedium glyphs, so it
-    // ellipsized to "CIA/NDS Decr..."), so there it drops to
-    // titleSmall with a smaller logo instead of wrapping, and the
-    // three actions collapse into the one overflow button
-    // (TopBarOverflowMenu), leaving the title the rest of the bar
-    // beside that single button. At 380dp and above — landscape
-    // included, since it is the bar's width that counts — the
-    // title and the separate icons stay exactly as they are.
-    // Keyed on the bar's own width, not the screen's, so a narrow
-    // split-screen pane counts too. The one-line ellipsis stays as
-    // the safety net for larger font scales.
+    // The log Save picker, registered once here, above the width
+    // branch in the bar below: registering it inside either menu
+    // would key the result to that menu's place in the tree, and
+    // a recreation that flips the branch (rotate while the
+    // picker is open) would lose the result and leave the empty
+    // .txt the picker created. Both menus launch through
+    // onSaveLog instead.
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun showLogError(resId: Int) {
+        Toast.makeText(ctx, ctx.getString(resId), Toast.LENGTH_LONG).show()
+    }
+    val saveLogLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain"),
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val src = LogStream.readableFile(ctx)
+                    .takeIf { it.exists() && it.length() > 0 }
+                val saved = src != null && runCatching {
+                    val os = ctx.contentResolver.openOutputStream(uri, "wt")
+                        ?: error("no output stream")
+                    os.use { out -> src.inputStream().use { it.copyTo(out) } }
+                }.isSuccess
+                if (!saved) {
+                    runCatching {
+                        DocumentFile.fromSingleUri(ctx, uri)?.delete()
+                    }
+                    withContext(Dispatchers.Main) { showLogError(R.string.log_save_failed) }
+                }
+            }
+        }
+    }
+    val onSaveLog: () -> Unit = {
+        val ts = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+        saveLogLauncher.launch("cia3dsnds-log-$ts.txt")
+    }
+    // Under 380dp of bar width the three actions collapse into
+    // the one overflow button (TopBarOverflowMenu), leaving the
+    // title the rest of the bar beside that single button: at
+    // 320dp the text slot is 320-16-28-10-48 = 218dp for ~138dp
+    // of titleMedium glyphs at font scale 1.0 (~179dp at 1.3),
+    // so the full title and the 28dp logo stay at every width
+    // instead of shrinking, and the one-line ellipsis stays as
+    // the safety net for larger font scales. At 380dp and above
+    // — landscape included, since it is the bar's width that
+    // counts — the title and the separate icons stay exactly as
+    // they are. Keyed on the bar's own width, not the screen's,
+    // so a narrow split-screen pane counts too.
     BoxWithConstraints {
         val compactTitle = maxWidth < 380.dp
         TopAppBar(
@@ -370,16 +402,12 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
                     Image(
                         painter = painterResource(R.drawable.app_logo),
                         contentDescription = null,
-                        modifier = Modifier.size(if (compactTitle) 20.dp else 28.dp).clip(CircleShape),
+                        modifier = Modifier.size(28.dp).clip(CircleShape),
                     )
-                    Spacer(Modifier.width(if (compactTitle) 4.dp else 10.dp))
+                    Spacer(Modifier.width(10.dp))
                     Text(
                         stringResource(R.string.app_name),
-                        style = if (compactTitle) {
-                            MaterialTheme.typography.titleSmall
-                        } else {
-                            MaterialTheme.typography.titleMedium
-                        },
+                        style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -388,7 +416,11 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
             expandedHeight = TOP_BAR_HEIGHT,
             actions = {
                 if (compactTitle) {
-                    TopBarOverflowMenu(onSettings = onSettings, onAbout = onAbout)
+                    TopBarOverflowMenu(
+                        onSettings = onSettings,
+                        onAbout = onAbout,
+                        onSaveLog = onSaveLog,
+                    )
                 } else {
                     IconButton(onClick = onSettings) {
                         Icon(
@@ -396,7 +428,7 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
                             contentDescription = stringResource(R.string.nav_settings),
                         )
                     }
-                    LogMenu()
+                    LogMenu(onSaveLog = onSaveLog)
                     IconButton(onClick = onAbout) {
                         Icon(
                             imageVector = Icons.Filled.Info,
