@@ -60,7 +60,8 @@ cd cia3dsnds-android
 The first build pulls and compiles `ctrtool`, `makerom`, mbedTLS, libfmt,
 libyaml, libblz, libtoolchain, libnintendo-n3ds, and libbroadon-es from
 vendored sources under `native/third_party/Project_CTR/`, plus ndstool from
-`native/third_party/ndstool/`. Expect 5–10
+`native/third_party/ndstool/` and the archive decoders libarchive, liblzma,
+zstd, and bzip2 from `native/third_party/`. Expect 5–10
 minutes on first build per ABI; subsequent builds are incremental.
 
 The output APK is at `app/build/outputs/apk/debug/app-debug.apk`. Sideload
@@ -73,7 +74,7 @@ open from the icons at the top right.
 
 ### Single file
 
-1. Tap *Choose a file* and pick the file (or a `.zip`, see below).
+1. Tap *Choose a file* and pick the file (or an archive, see below).
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
    latter two only apply to game titles; DLC, updates, and system titles
    fall back to `.cia` automatically with a warning). For NDS/DSi files:
@@ -90,8 +91,8 @@ open from the icons at the top right.
 1. Tap *Choose a file* and pick several
    `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files at once. Picking one
    file uses the single-file flow above.
-   - A `.zip` picked among several is skipped and listed, not
-     expanded; pick a `.zip` on its own to convert the files inside
+   - An archive picked among several is skipped and listed, not
+     expanded; pick an archive on its own to convert the files inside
      it. Files that are not one of the types above are likewise
      listed as skipped.
    - A pick can mix 3DS and NDS/DSi files: each file is handled with
@@ -102,27 +103,32 @@ open from the icons at the top right.
    when NDS/DSi trimming is on) in the bar at the bottom of the
    screen and pick an output folder. Outputs go directly into the
    folder you pick; there is no *No folder*/*Grouped* choice for
-   loose files (that choice is for a zip, below). If two files would
+   loose files (that choice is for an archive, below). If two files would
    get the same output name, later ones get ` (2)`, ` (3)`, ...
 
-#### A zip file
+#### An archive file
 
-1. Tap *Choose a file* and pick a zip containing one or more
-   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files.
-   - If the zip has one entry inside, it acts like a single file (save-as).
+1. Tap *Choose a file* and pick an archive containing one or more
+   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files. Supported archives
+   are `.zip`, `.7z`, `.rar`, a `.tar` (also compressed, like `.tar.gz`
+   or `.tgz`), and a single compressed file (`.gz`, `.bz2`, `.xz`,
+   `.zst`, or `.lzma`, e.g. a compressed ROM). Encrypted
+   (password-protected) and multi-part archives are not supported;
+   extract or join them first.
+   - If the archive has one entry inside, it acts like a single file (save-as).
    - If it has multiple entries, the app switches to batch mode.
-   - A zip can mix 3DS and NDS/DSi entries: each entry is handled with its
+   - An archive can mix 3DS and NDS/DSi entries: each entry is handled with its
      own family's selected output format, and both selectors are shown when
-     a zip holds both.
+     an archive holds both.
 2. Pick the output format and the output structure:
    - *No folder*: outputs go directly into the folder you pick.
-   - *Grouped*: outputs go into a new subfolder named after the zip.
-3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed zip,
+   - *Grouped*: outputs go into a new subfolder named after the archive.
+3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed archive,
    when NDS/DSi trimming is on) in the bar at the bottom of the
    screen and pick an output folder. If two entries would get the
    same output name, later ones get ` (2)`, ` (3)`, ...
 
-Batch jobs run in a foreground service so they survive backgrounding. Zip
+Batch jobs run in a foreground service so they survive backgrounding. Archive
 entries are extracted lazily, one at a time, so cache pressure stays low
 even for large archives.
 

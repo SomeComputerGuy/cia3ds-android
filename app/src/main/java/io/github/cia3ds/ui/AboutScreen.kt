@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,7 +25,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,8 +52,8 @@ fun AboutScreen() {
     // LICENSE-* assets beside them), read off the composition thread
     // only while the section is shown. A null text after loading
     // means the asset could not be read; the section then shows a
-    // fallback instead of silently omitting it. Order: GPL, MIT,
-    // then the four archive licences (labels beside extraLicenses).
+    // fallback instead of silently omitting it. The one licenses
+    // list below drives both this load and the boxes.
     val licenseTexts = produceState<List<String?>?>(null, fullLicenseShown) {
         if (!fullLicenseShown) {
             value = null
@@ -65,16 +63,10 @@ fun AboutScreen() {
             // Trimmed here, once, when the load lands -- never in
             // composition, where every recomposition would re-trim
             // the full COPYING text on the main thread.
-            listOf(
-                "COPYING", "LICENSE",
-                "LICENSE-libarchive", "LICENSE-xz", "LICENSE-zstd", "LICENSE-bzip2",
-            ).map { name -> readLicenseAsset(ctx, name)?.trim() }
+            licenses.map { (name, _) -> readLicenseAsset(ctx, name)?.trim() }
         }
     }
     val scroll = rememberScrollState()
-    val gplScroll = rememberScrollState()
-    val mitScroll = rememberScrollState()
-    val extraLicenseScrolls = remember { List(EXTRA_LICENSE_COUNT) { ScrollState(0) } }
 
     Column(
         modifier = Modifier
@@ -157,68 +149,17 @@ fun AboutScreen() {
                     // entry: that asset could not be read.
                     val texts = licenseTexts.value
                     val loadFailed = stringResource(R.string.about_license_load_failed)
-                    Text(
-                        stringResource(R.string.about_license_gpl),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
                     // Each license gets its own height-capped
-                    // scrolling box: the full texts are tens of KB,
-                    // and in the page's own scroll column they would
-                    // stretch the page by their full height and lose
-                    // the reader's place. Only the capped viewport
-                    // is shown at once.
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .verticalScroll(gplScroll),
-                    ) {
-                        Text(
-                            texts?.getOrNull(0) ?: if (texts != null) loadFailed else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
+                    // scrolling box (see LicenseBox): the full texts
+                    // are tens of KB, and in the page's own scroll
+                    // column they would stretch the page by their
+                    // full height and lose the reader's place. Only
+                    // the capped viewport is shown at once.
+                    licenses.zip(texts ?: List(licenses.size) { null }).forEach { (license, text) ->
+                        LicenseBox(
+                            labelRes = license.second,
+                            text = if (texts == null) "" else text ?: loadFailed,
                         )
-                    }
-                    Text(
-                        stringResource(R.string.about_license_mit),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .verticalScroll(mitScroll),
-                    ) {
-                        Text(
-                            texts?.getOrNull(1) ?: if (texts != null) loadFailed else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    // The archive libraries' texts, each in its own
-                    // capped scrolling box like the two above. An
-                    // asset a build did not bundle reads null (the
-                    // load-failed fallback), never a crash.
-                    extraLicenses.forEachIndexed { index, labelRes ->
-                        Text(
-                            stringResource(labelRes),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(240.dp)
-                                .verticalScroll(extraLicenseScrolls[index]),
-                        ) {
-                            Text(
-                                texts?.getOrNull(2 + index) ?: if (texts != null) loadFailed else "",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
                     }
                 }
             }
@@ -274,17 +215,44 @@ fun AboutScreen() {
     }
 }
 
-// The archive libraries whose full licence texts ride along as
-// LICENSE-* assets (libarchive, liblzma, zstd, bzip2), in load
-// order after COPYING and LICENSE above.
-private val extraLicenses = listOf(
-    R.string.about_license_libarchive,
-    R.string.about_license_liblzma,
-    R.string.about_license_zstd,
-    R.string.about_license_bzip2,
+// Every full licence text the About screen shows, as (asset name,
+// label) pairs in display order: the app's own GPL and MIT texts,
+// then the archive libraries' LICENSE-* assets (libarchive, liblzma,
+// zstd, bzip2). The one list drives both the asset load and the
+// boxes, so adding a license is adding one line here.
+private val licenses = listOf(
+    "COPYING" to R.string.about_license_gpl,
+    "LICENSE" to R.string.about_license_mit,
+    "LICENSE-libarchive" to R.string.about_license_libarchive,
+    "LICENSE-xz" to R.string.about_license_liblzma,
+    "LICENSE-zstd" to R.string.about_license_zstd,
+    "LICENSE-bzip2" to R.string.about_license_bzip2,
 )
 
-private const val EXTRA_LICENSE_COUNT = 4
+// One license's label and its height-capped scrolling box. The
+// scroll state is rememberScrollState(), like the page's own, so
+// each box keeps its place across configuration changes.
+@Composable
+private fun LicenseBox(labelRes: Int, text: String) {
+    val scroll = rememberScrollState()
+    Text(
+        stringResource(labelRes),
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(240.dp)
+            .verticalScroll(scroll),
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
 
 // Null when the asset cannot be read, so the caller can say so instead
 // of showing nothing. Call off the main thread.

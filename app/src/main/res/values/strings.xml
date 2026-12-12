@@ -26,13 +26,13 @@
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or an archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .gz, .bz2, .xz, .zst or .lzma).</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file).</string>
 
     <string name="single_pick">Choose a file</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or an archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .gz, .bz2, .xz, .zst or .lzma) containing them.</string>
-    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file or an archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst, .gz, .bz2, .xz, .zst or .lzma).</string>
+    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file) containing them.</string>
+    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file).</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
@@ -94,12 +94,12 @@
     <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
-    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. Both full texts are shown below.</string>
+    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. The full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>
     <string name="about_license_mit">MIT License</string>
-    <string name="about_license_libarchive">libarchive (BSD-2-Clause)</string>
+    <string name="about_license_libarchive">libarchive (BSD-2-Clause; a few files public domain or CC0, see the license text)</string>
     <string name="about_license_liblzma">liblzma / xz (0BSD)</string>
     <string name="about_license_zstd">zstd (BSD-3-Clause)</string>
     <string name="about_license_bzip2">bzip2 (bzip2 licence)</string>
@@ -108,7 +108,7 @@
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
-    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
+    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few files public domain or CC0, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_archive_extract_failed">archive extract failed</string>
