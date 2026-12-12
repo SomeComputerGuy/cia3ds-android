@@ -3036,8 +3036,23 @@ private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> 
             null, null, null,
         )?.use { cursor ->
             if (cursor.moveToFirst()) {
-                val name = cursor.getString(0)
-                val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+                // Each column resolved on its own: a provider
+                // without SIZE (or without DISPLAY_NAME) reports
+                // -1 for the missing one, and the other value
+                // must survive -- reading by position would throw
+                // for the missing column and lose both.
+                val nameIndex = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                )
+                val sizeIndex = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_SIZE,
+                )
+                val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                    cursor.getLong(sizeIndex)
+                } else {
+                    -1L
+                }
                 name to (size.takeIf { it > 0 } ?: -1L)
             } else {
                 null to -1L
