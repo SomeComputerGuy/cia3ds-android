@@ -82,34 +82,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
         runCatching { nativeCancel() }
     }
 
-    // Serializes native engine jobs and tells the service when one
-    // is still finishing (isNativeBusy). Held across the whole
-    // native call in runNative, so it is released only after native
-    // returns -- unlike the collector job, which a cancel can
-    // complete while the NonCancellable producer thread is still
-    // inside native. The native side serializes its entry points
-    // the same way (g_process_mutex); this mutex is the part the
-    // Kotlin/service layer can see.
+    // Serializes native engine jobs and orders the native cancel
+    // flag's clear against the native call it precedes: runNative
+    // holds it across its clear and native call, so the brief
+    // lock-and-clear ndsInfo takes cannot land between that clear
+    // and the call and clear away a stop meant for the job. The
+    // native side serializes its entry points the same way
+    // (g_process_mutex); this mutex is the part the Kotlin layer
+    // can see.
     private val nativeJobMutex = Mutex()
-
-    val isNativeBusy: Boolean get() = nativeJobMutex.isLocked
-
-    // Suspends until no native job holds nativeJobMutex, i.e. the
-    // last native call has returned and released its descriptors.
-    // The service's job awaits this in its terminal paths before
-    // publishing Done/Cancelled: a cancel completes the collector
-    // (and the runNative caller) while the NonCancellable producer
-    // is still inside native, and the job must not read as over
-    // until that producer has really stopped. NonCancellable
-    // makes the wait itself uncancellable, for exactly the
-    // cancelled-collector case: the lock then only ever waits on
-    // the finishing native call, never on a live one.
-    suspend fun awaitNativeIdle() {
-        withContext(NonCancellable) {
-            nativeJobMutex.lock()
-            nativeJobMutex.unlock()
-        }
-    }
 
     private suspend fun decrypt(
         input: Uri,
@@ -424,8 +405,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // stolen by that job's own entry clear. The trailing
     // isCancelled check covers a cancel after native returned
     // without seeing the flag. nativeJobMutex is held across all
-    // of this, and isNativeBusy stays true for the service gate
-    // throughout.
+    // of this.
     private suspend fun runNative(
         input: Uri,
         output: Uri,
@@ -547,10 +527,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@runCatching null
             pfd.use {
+                // The job collecting this preview: its cancellation
+                // is what the seed callback below polls between CDN
+                // attempts (see decrypt's callback for the same wiring).
+                val callerJob = currentCoroutineContext().job
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
                     try {
-                        runBlocking { fetcher.fetch(tid, log = {}) }
+                        runBlocking {
+                            fetcher.fetch(
+                                tid,
+                                log = {},
+                                isCancelled = { callerJob.isCancelled },
+                            )
+                        }
                     } catch (e: CancellationException) {
                         null
                     }
