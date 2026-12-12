@@ -174,6 +174,7 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     bool ncch_decrypted = true;
     bool saw_ncch = false;
     bool saw_content = false;
+    int content0_needs_seed = -1;
     {
         /* The record table is read in one bulk pread (read_cia_records);
          * the bitarray is the layout's header read above. Content 0's
@@ -216,6 +217,16 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                         && ncch[3] == 'H') {
                     saw_ncch = true;
                     if ((ncch[0x88 + 7] & 0x04) == 0) ncch_decrypted = false;
+                    /* Content 0's seed-crypto flag (other_flag byte
+                     * 0x88+7 of the header read here -- partition
+                     * offset 0x18F -- bit 0x20 SeededAesKeyY): stays
+                     * unknown (-1) when content 0 is TMD-encrypted,
+                     * unreadable, or not an NCCH, since its plain
+                     * header cannot be read without decrypting. */
+                    if (index == 0) {
+                        content0_needs_seed =
+                            (ncch[0x88 + 7] & 0x20) ? 1 : 0;
+                    }
                 }
             }
         }
@@ -227,6 +238,8 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     // below cannot tell a decrypted one apart. For TWL the TMD
     // record decides.
     fill_title_fields(tmd, out);
+    /* A TWL CIA's content is an SRL, not an NCCH: no seed crypto. */
+    out.needs_seed = out.is_twl_cia ? 0 : content0_needs_seed;
     out.already_decrypted = out.is_twl_cia
         ? (saw_content && !any_encrypted)
         : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
@@ -251,6 +264,7 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
      * partition that cannot be read as an NCCH settles the verdict
      * as not decrypted (the ctrtool fallback stays available). */
     bool ncch_decrypted = false;
+    int partition0_needs_seed = -1;
     NcsdHeader header;
     if (parse_ncsd_header(ncsd, header)) {
         bool any = false;
@@ -261,9 +275,18 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
             uint64_t off = (uint64_t)header.partitions[i].offset_blocks
                          * header.block_size;
             uint8_t ncch[0x100];
-            if (!pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
-                    || ncch[0] != 'N' || ncch[1] != 'C' || ncch[2] != 'C'
-                    || ncch[3] != 'H' || (ncch[0x88 + 7] & 0x04) == 0) {
+            bool readable = pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
+                    && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
+                    && ncch[3] == 'H';
+            /* Partition 0's seed-crypto flag (other_flag byte 0x88+7
+             * of its plain NCCH header, bit 0x20 SeededAesKeyY),
+             * captured whether or not the partition is NoCrypto --
+             * an encrypted NCSD still carries a plain header. Stays
+             * unknown (-1) when partition 0 is absent or unreadable. */
+            if (i == 0 && readable) {
+                partition0_needs_seed = (ncch[0x88 + 7] & 0x20) ? 1 : 0;
+            }
+            if (!readable || (ncch[0x88 + 7] & 0x04) == 0) {
                 all = false;
             }
         }
@@ -273,6 +296,7 @@ bool sniff_ncsd(int fd, SniffedMetadata &out) {
     out.is_3ds = true;
     format_title_id(title_id_le, out.title_id);
     out.title_version = "0";
+    out.needs_seed = partition0_needs_seed;
     out.already_decrypted = ncch_decrypted;
     out.valid = true;
     return true;

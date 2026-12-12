@@ -82,23 +82,68 @@ bool is_twl_title_id_hex(const std::string &title_id_hex) {
     return is_twl_title_id(strtoull(title_id_hex.c_str(), nullptr, 16));
 }
 
+/* Whether the bundled seeddb.bin carries title_id (hex), in the
+ * format ctrtool's KeyBagInitializer::importSeedDb parses
+ * (ctrtool/src/KeyBag.h:110-123, KeyBag.cpp:881-925): u32 LE entry
+ * count, 12 pad bytes, then count entries of u64 LE title id +
+ * 16-byte seed + 8 pad (0x20 stride). Any read or format failure
+ * answers false, leaving the CDN fallback to decide. */
+bool seeddb_contains(const std::string &seeddb_path,
+                     const std::string &title_id_hex) {
+    uint64_t want = strtoull(title_id_hex.c_str(), nullptr, 16);
+    int fd = open(seeddb_path.c_str(), O_RDONLY | O_LARGEFILE);
+    if (fd < 0) return false;
+    bool found = false;
+    uint8_t hdr[16];
+    if (pread_full(fd, hdr, sizeof(hdr), 0)) {
+        uint32_t count = rd_u32_le(hdr);
+        for (uint32_t i = 0; i < count && !found; ++i) {
+            uint8_t id[8];
+            if (!pread_full(fd, id, sizeof(id),
+                            (off_t)(16 + (uint64_t)i * 32))) {
+                break;
+            }
+            uint64_t v = 0;
+            for (int b = 0; b < 8; ++b) v |= (uint64_t)id[b] << (b * 8);
+            found = (v == want);
+        }
+    }
+    close(fd);
+    return found;
+}
+
 /* The one CDN-seed fetch, shared by the decrypt and preview entry
- * points: the seed for title_id as lowercase hex when the CDN
- * answers a 16-byte seed, "" when there is no title id, the input
- * is already decrypted, or no fetcher callback was given. The
- * decrypt caller passes its log sink so the querying/hit/miss
- * lines stay exactly as they were; preview passes nullptr and
- * calls it bare (it has no log lines). */
+ * points, gated the way ctrtool's NcchProcess uses seeds
+ * (ctrtool/src/NcchProcess.cpp:349-364): a seed is consulted only
+ * when the NCCH carries OtherFlag_SeededAesKeyY, and the bundled
+ * seeddb -- always passed as --seeddb= -- is looked up first, the
+ * --seed= CDN value being only the fallback when the title is not
+ * in it. So the CDN is asked only when the title needs a seed
+ * (needs_seed != 0; see SniffedMetadata) and seeddb.bin lacks it.
+ * When needs_seed is unknown (-1: the plain NCCH header is not
+ * readable without decrypting, e.g. content 0 TMD-encrypted), the
+ * seeddb lookup alone decides. One line names the source ctrtool
+ * will really use; preview passes nullptr and calls it bare. */
 std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
                                const std::string &title_id,
-                               bool already_decrypted) {
-    if (title_id.empty() || already_decrypted || !fetcher.callback) {
+                               bool already_decrypted, int needs_seed,
+                               const std::string &seeddb_path) {
+    if (title_id.empty()) return "";
+    if (already_decrypted || needs_seed == 0) {
+        if (sink) sink->emit("seed: not needed");
         return "";
     }
-    if (sink) sink->emitf("seed-fetch: querying CDN for %s", title_id.c_str());
+    if (seeddb_contains(seeddb_path, title_id)) {
+        if (sink) sink->emit("seed: from bundled seeddb.bin");
+        return "";
+    }
+    if (!fetcher.callback) {
+        if (sink) sink->emit("seed: none found (offline / not on CDN)");
+        return "";
+    }
     std::string raw = fetcher.fetch(title_id);
     if (raw.size() != 16) {
-        if (sink) sink->emit("seed-fetch: CDN miss, falling back to bundled seeddb.bin");
+        if (sink) sink->emit("seed: none found (offline / not on CDN)");
         return "";
     }
     char buf[33];
@@ -106,7 +151,7 @@ std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
         snprintf(buf + i * 2, 3, "%02x", (unsigned char)raw[i]);
     }
     buf[32] = '\0';
-    if (sink) sink->emitf("seed-fetch: using CDN seed %s", buf);
+    if (sink) sink->emit("seed: from CDN");
     return buf;
 }
 
@@ -851,9 +896,26 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
+    /* Seed gating needs the sniff's seed flag; when the picked fd
+     * could not be sniffed (a pipe), re-sniff the staged input --
+     * the same re-sniff run_ctrtool_info does -- and stay at
+     * unknown (-1, seeddb alone decides) if that still fails. */
+    int needs_seed = sniffed_ok ? sniffed.needs_seed : -1;
+    if (!sniffed_ok) {
+        FdGuard staged_fd;
+        staged_fd.fd = open(input_path_for_tools.c_str(),
+                            O_RDONLY | O_LARGEFILE);
+        SniffedMetadata staged;
+        if (staged_fd.fd >= 0
+            && sniff_metadata_from_fd(staged_fd.fd, staged)
+            && staged.valid) {
+            needs_seed = staged.needs_seed;
+        }
+    }
     std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
                                                   info.title_id,
-                                                  info.already_decrypted);
+                                                  info.already_decrypted,
+                                                  needs_seed, seeddb_path);
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1328,7 +1390,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     if (!sniffed.is_twl_cia) {
         std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, nullptr,
                                                       sniffed.title_id,
-                                                      sniffed.already_decrypted);
+                                                      sniffed.already_decrypted,
+                                                      sniffed.needs_seed,
+                                                      seeddb_path);
 
         {
             StdoutCapture cap(log_path);
