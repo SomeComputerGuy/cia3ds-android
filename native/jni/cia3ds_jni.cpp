@@ -137,9 +137,11 @@ bool seeddb_contains(const std::string &seeddb_path,
  * --seed= CDN value being only the fallback when the title is not
  * in it. So the CDN is asked only when the title needs a seed
  * (needs_seed != 0; see SniffedMetadata) and seeddb.bin lacks it.
- * When needs_seed is unknown (-1: the NCCH header could not be
- * read, even header-only-decrypted for a TMD-encrypted content 0),
- * the seeddb lookup alone decides. One line names the source ctrtool
+ * Unknown (needs_seed == -1: the NCCH header could not be read,
+ * even header-only-decrypted for a TMD-encrypted content 0) takes
+ * the same path -- seeddb first, CDN fallback -- so a title whose
+ * header the sniff could not read can still be rescued when it
+ * genuinely needs a seed. One line names the source ctrtool
  * will really use; preview passes nullptr and calls it bare. */
 std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
                                const std::string &title_id,
@@ -946,8 +948,9 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     /* Seed gating reads needs_seed off the sniff that filled info
      * (the fd sniff above, or run_ctrtool_info's re-sniff of the
-     * staged input): -1 when no sniff settled it, and the seeddb
-     * lookup alone then decides inside fetch_cdn_seed_hex. */
+     * staged input): -1 when no sniff settled it, which takes the
+     * same seeddb-first, CDN-fallback path inside
+     * fetch_cdn_seed_hex as a title known to need a seed. */
     std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
                                                   info.title_id,
                                                   info.already_decrypted,
