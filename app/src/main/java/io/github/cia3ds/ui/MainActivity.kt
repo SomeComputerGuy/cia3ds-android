@@ -12,6 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,7 +47,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -294,51 +294,55 @@ private val TOP_BAR_HEIGHT = 48.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
-    // Under 360dp wide the app name at titleMedium no longer fits
-    // beside the logo and the three actions (122dp of title slot
-    // at 320dp for ~142dp of text), so there it drops to
-    // titleSmall with a smaller logo instead of wrapping. The
-    // one-line ellipsis stays as the safety net for larger
-    // font scales.
-    val compactTitle = LocalConfiguration.current.screenWidthDp < 360
-    TopAppBar(
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Image(
-                    painter = painterResource(R.drawable.app_logo),
-                    contentDescription = null,
-                    modifier = Modifier.size(if (compactTitle) 24.dp else 28.dp).clip(CircleShape),
-                )
-                Spacer(Modifier.width(if (compactTitle) 6.dp else 10.dp))
-                Text(
-                    stringResource(R.string.app_name),
-                    style = if (compactTitle) {
-                        MaterialTheme.typography.titleSmall
-                    } else {
-                        MaterialTheme.typography.titleMedium
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        },
-        expandedHeight = TOP_BAR_HEIGHT,
-        actions = {
-            IconButton(onClick = onSettings) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = stringResource(R.string.nav_settings),
-                )
-            }
-            LogMenu()
-            IconButton(onClick = onAbout) {
-                Icon(
-                    imageVector = Icons.Filled.Info,
-                    contentDescription = stringResource(R.string.nav_about),
-                )
-            }
-        },
-    )
+    // Under 380dp of bar width the app name at titleMedium no longer
+    // fits beside the logo and the three 48dp actions (at 320dp the
+    // title slot is ~125dp for ~138dp of titleMedium glyphs, so it
+    // ellipsized to "CIA/NDS Decr..."), so there it drops to
+    // titleSmall with a smaller logo instead of wrapping. Keyed on
+    // the bar's own width, not the screen's, so a narrow split-screen
+    // pane counts too. The one-line ellipsis stays as the safety net
+    // for larger font scales.
+    BoxWithConstraints {
+        val compactTitle = maxWidth < 380.dp
+        TopAppBar(
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(R.drawable.app_logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(if (compactTitle) 20.dp else 28.dp).clip(CircleShape),
+                    )
+                    Spacer(Modifier.width(if (compactTitle) 4.dp else 10.dp))
+                    Text(
+                        stringResource(R.string.app_name),
+                        style = if (compactTitle) {
+                            MaterialTheme.typography.titleSmall
+                        } else {
+                            MaterialTheme.typography.titleMedium
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            expandedHeight = TOP_BAR_HEIGHT,
+            actions = {
+                IconButton(onClick = onSettings) {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = stringResource(R.string.nav_settings),
+                    )
+                }
+                LogMenu()
+                IconButton(onClick = onAbout) {
+                    Icon(
+                        imageVector = Icons.Filled.Info,
+                        contentDescription = stringResource(R.string.nav_about),
+                    )
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
