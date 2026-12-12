@@ -226,14 +226,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var archiveSkippedEntryNames by mutableStateOf<List<String>>(emptyList())
     var archiveScanning by mutableStateOf(false)
     // Why the last archive scan refused the whole archive (see
-    // ArchiveScan.Refused): the tile shows that one plain reason
-    // instead of the no-files wording a completed empty scan
-    // earns. Cleared with every new input (resetForNewInput) and
+    // ArchiveScan.Refused): the left block's bottom shows that
+    // one plain reason instead of the no-files wording a completed
+    // empty scan earns. Cleared with every new input
+    // (resetForNewInput) and
     // by every scan that completes with entries.
     var archiveScanRefusal by mutableStateOf<ArchiveScan.Refused?>(null)
     // Why the single-entry archive's last settle retry refused its
-    // settling extraction (see archiveRefusalText), shown on the
-    // archive tile instead of only the generic unsettled wording.
+    // settling extraction (see archiveRefusalText), shown at the bottom
+    // of the left block instead of only the generic unsettled wording.
     // Cleared with every new input and every retry that settles.
     var archiveEntryRefusalText by mutableStateOf<String?>(null)
     // The staged-archive copy the scan needed to read this archive
@@ -694,9 +695,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // The pending warning names this input's output Uri and
         // its available/needed numbers; a new input must not
         // inherit either (the incoming-intent path can accept a
-        // file while the dialog is up). The rejection error over
-        // the old tile goes the same way: every path that drops
-        // the input (tile X, multi-pick removal) drops its error.
+        // file while the dialog is up). The rejection error at the
+        // bottom of the old block goes the same way: every path that
+        // drops the input (tile X, multi-pick removal) drops its error.
         // Dropping a single warning (or a pending single start)
         // also takes back the output the picker already created
         // for it: no job will ever write that empty file now.
@@ -1007,9 +1008,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // archive vs single; two or more files become a multi-pick batch
     // (its scan does the same gather per file). Only the rejection
     // wording differs between entry points (unsupportedErrorRes).
-    // An unsupported single file sets the error over the still-
-    // loaded input, exactly as before; a supported one installs
-    // through resetForNewInput, which drops any stale error.
+    // An unsupported single file sets the error at the bottom of the
+    // still-loaded input's block, exactly as before; a supported one
+    // installs through resetForNewInput, which drops any stale error.
     // Generation-guarded: an input change while the IO gather runs
     // (the previous tile's X) drops the stale delivery. No
     // persistable grant is taken for any pick: nothing reopens
@@ -1207,8 +1208,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             // A pick that adds files clears a finished job's
             // display exactly as a new pick does, and drops any
-            // stale error over the old tile. The input itself is
-            // kept: entries, skipped tiles and cached previews
+            // stale error at the bottom of the old block. The input
+            // itself is kept: entries, skipped tiles and cached previews
             // all survive (only resetForNewInput drops them).
             resetRuntime()
             singleFileError = null
@@ -1835,9 +1836,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // settled verdict the same way storeNdsSniff does for a sniff
     // result. A still-failed re-settle keeps the entry (and the
     // verdict) Unknown; when the settling extraction itself
-    // refused, its plain refusal reason shows on the tile
-    // (archiveEntryRefusalText) instead of only the generic
-    // unsettled message.
+    // refused, its plain refusal reason shows at the bottom of the
+    // left block (archiveEntryRefusalText) instead of only the
+    // generic unsettled message.
     fun retrySingleArchiveSniff() {
         val entry = archiveEntries.singleOrNull() ?: return
         val archiveUri = pickedArchiveUri ?: return
@@ -2207,6 +2208,15 @@ fun DecryptScreen(state: DecryptUiState) {
     // share for that first frame.
     var controlsContentHeightPx by remember { mutableStateOf(0) }
 
+    // Measured height (px) of the pinned per-pick messages below
+    // the scrolling content (see pickMessages in the controls
+    // card), recorded the same way as the content height above:
+    // the portrait split adds it to the height the card is sized
+    // to, so the messages stay above the fold there instead of
+    // squeezing the scrolling tiles and rows. Zero (no messages)
+    // until the first layout, as above.
+    var pickMessagesHeightPx by remember { mutableStateOf(0) }
+
     val isBatch = when (inputMode) {
         InputMode.Archive -> archiveEntryCount > 1
         InputMode.MultiPick -> true
@@ -2485,6 +2495,105 @@ fun DecryptScreen(state: DecryptUiState) {
             else -> stringResource(R.string.single_save_as)
         }
 
+        // The per-pick message lines: a rejected pick, an archive
+        // refusal or empty scan, a multi-pick with nothing to
+        // convert, and the unsettled-verdict results. They render
+        // pinned below the scrolling content in the controls card
+        // (see controlsCard), just above its Add files / Clear all
+        // button -- at the bottom of the card when there is no
+        // button -- never above the tile, so the tile and the
+        // format rows keep the top of the block and the messages
+        // stay visible however long the scrolling content is.
+        // Conditions and colours are exactly as each line had at
+        // its old place in the scroll content; only the slot moved.
+        val pickMessages: @Composable () -> Unit = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                singleFileError?.let { msg ->
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (inputMode == InputMode.Archive) {
+                    // No loose progress line here: an archive scan's
+                    // progress bar sits inside its tile (PreviewCard's
+                    // scanning, in the scrolling content above).
+                    archiveScanRefusal?.let { refused ->
+                        Text(
+                            archiveRefusalText(
+                                ctx, refused.reason, refused.neededBytes, refused.limitBytes,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    archiveEntryRefusalText?.let { msg ->
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (!archiveScanning && archiveScanRefusal == null && archiveEntries.isEmpty()) {
+                        Text(
+                            stringResource(R.string.batch_archive_no_files),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+                if (inputMode == InputMode.MultiPick) {
+                    if (!multiPickScanning && multiPickEntries.isEmpty()) {
+                        Text(
+                            stringResource(
+                                if (multiPickScanFailed) {
+                                    R.string.multi_pick_scan_failed
+                                } else {
+                                    R.string.multi_pick_no_convertible
+                                }
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+                if (batchNoSettled && !archiveScanning && !multiPickScanning) {
+                    Text(
+                        stringResource(
+                            if (inputMode == InputMode.MultiPick) {
+                                R.string.multi_pick_unsettled_all
+                            } else {
+                                R.string.batch_format_unsettled_all
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                // A still-detecting input says so in the bottom bar
+                // only; a failed sniff keeps its error and retry here.
+                if (singleUnsettled && !singleDetecting) {
+                    Text(
+                        stringResource(R.string.nds_format_unsettled),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(
+                        onClick = { retrySniff() },
+                        enabled = !inputSwitchDisabled,
+                    ) { Text(stringResource(R.string.nds_format_retry)) }
+                }
+                if (isBatch && batchHasUnknown && (batchHasNds || batchHas3ds)) {
+                    Text(
+                        stringResource(R.string.batch_format_unsettled_some),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
         val controlsContent: @Composable () -> Unit = {
             // Remembered so the tile below keeps the same lambda
             // (and ClearAction equality) across recompositions.
@@ -2530,56 +2639,10 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
             }
-            singleFileError?.let { msg ->
-                Text(
-                    msg,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            if (inputMode == InputMode.Archive) {
-                // No loose progress line above the tile: its
-                // scanning progress bar sits inside the tile
-                // (PreviewCard's scanning, below).
-                archiveScanRefusal?.let { refused ->
-                    Text(
-                        archiveRefusalText(
-                            ctx, refused.reason, refused.neededBytes, refused.limitBytes,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                archiveEntryRefusalText?.let { msg ->
-                    Text(
-                        msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                if (!archiveScanning && archiveScanRefusal == null && archiveEntries.isEmpty()) {
-                    Text(
-                        stringResource(R.string.batch_archive_no_files),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-            if (inputMode == InputMode.MultiPick) {
-                if (!multiPickScanning && multiPickEntries.isEmpty()) {
-                    Text(
-                        stringResource(
-                            if (multiPickScanFailed) {
-                                R.string.multi_pick_scan_failed
-                            } else {
-                                R.string.multi_pick_no_convertible
-                            }
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
+            // Per-pick messages (a rejected pick, an archive
+            // refusal or empty scan, a multi-pick with nothing to
+            // convert) render pinned below this scrolling content
+            // (see pickMessages), not above the tile.
 
             // A single-entry archive whose scan-time settle sniffed the
             // entry already carries its info on the entry verdict;
@@ -2788,37 +2851,14 @@ fun DecryptScreen(state: DecryptUiState) {
                 // settled again (or skipped) at batch prep, before
                 // its output is named, never announced as both
                 // families; when none settled there is no row to
-                // pick from, the failure takes the label's place and
+                // pick from, the failure shows at the bottom and
                 // start stays disabled. A single input whose sniff
                 // failed is the same case (singleUnsettled below).
-                if (batchNoSettled) {
-                    if (!archiveScanning && !multiPickScanning) {
-                        Text(
-                            stringResource(
-                                if (inputMode == InputMode.MultiPick) {
-                                    R.string.multi_pick_unsettled_all
-                                } else {
-                                    R.string.batch_format_unsettled_all
-                                }
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-                // A still-detecting input says so in the bottom bar
-                // only; a failed sniff keeps its error and retry here.
-                if (singleUnsettled && !singleDetecting) {
-                    Text(
-                        stringResource(R.string.nds_format_unsettled),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    TextButton(
-                        onClick = { retrySniff() },
-                        enabled = !inputSwitchDisabled,
-                    ) { Text(stringResource(R.string.nds_format_retry)) }
-                }
+                // The unsettled results (none settled, a single
+                // failed sniff with its retry, some entries
+                // unsettled) are per-pick messages and render
+                // pinned below this scrolling content (see
+                // pickMessages), after the rows below.
                 // A multi-pick renders its two rows between its
                 // tile groups above; every other input renders
                 // them here, after its tile.
@@ -2842,14 +2882,6 @@ fun DecryptScreen(state: DecryptUiState) {
                         enabled = !inputSwitchDisabled,
                         showHelp = showNdsFormatHelp,
                         onShowHelpChange = { showNdsFormatHelp = it },
-                    )
-                }
-
-                if (isBatch && batchHasUnknown && (batchHasNds || batchHas3ds)) {
-                    Text(
-                        stringResource(R.string.batch_format_unsettled_some),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
@@ -2928,6 +2960,27 @@ fun DecryptScreen(state: DecryptUiState) {
                             }
                         }
                     }
+                    // The per-pick messages, pinned at the bottom
+                    // of the scrolling content's block: below the
+                    // tiles and format rows, just above the pinned
+                    // input button (or at the card's bottom when
+                    // there is none), visible without scrolling
+                    // however long the content above is. Their
+                    // measured height sizes the portrait card (see
+                    // pickMessagesHeightPx).
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onSizeChanged { size ->
+                                if (size.height != pickMessagesHeightPx) {
+                                    pickMessagesHeightPx = size.height
+                                }
+                            },
+                    ) {
+                        Column(modifier = Modifier.padding(top = 4.dp)) {
+                            pickMessages()
+                        }
+                    }
                     if (showInputButton) {
                         // The input's bottom button, pinned under
                         // the scrolling tiles so it stays reachable
@@ -2990,7 +3043,11 @@ fun DecryptScreen(state: DecryptUiState) {
                 // content taller than the cap (a long multi-pick,
                 // a batch archive) still scrolls inside it, with
                 // the log keeping the uncapped remainder. The
-                // allowance for the button (its height, top
+                // pinned per-pick messages below the scroll area
+                // count in the height too (their measured height),
+                // so they stay above the fold with the tiles and
+                // rows whole instead of squeezing the scroll area.
+                // The allowance for the button (its height, top
                 // padding and a few dp of slack) keeps the last
                 // row from sitting flush on the viewport edge.
                 // Until the content measures (first frame) the
@@ -2998,7 +3055,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 val density = LocalDensity.current
                 val controlsCardModifier = if (controlsContentHeightPx > 0) {
                     val contentHeight = with(density) { controlsContentHeightPx.toDp() }
-                    val needed = contentHeight + 16.dp +
+                    val messagesHeight = with(density) { pickMessagesHeightPx.toDp() }
+                    val needed = contentHeight + messagesHeight + 16.dp +
                         if (showInputButton) 56.dp else 0.dp
                     Modifier
                         .fillMaxWidth()
