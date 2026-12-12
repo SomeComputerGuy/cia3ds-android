@@ -3,6 +3,7 @@ package io.github.cia3ds.seed
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -68,8 +69,18 @@ class SeedFetcher(private val appCtx: Context) {
                 }
             }
 
+            // A recent connect-level failure (dead route, DNS,
+            // timeout -- see the catch below) is remembered
+            // process-wide for a few minutes: without it every
+            // title and every preview tile would pay its own
+            // failed connect on an INTERNET-but-dead network.
+            if (SystemClock.elapsedRealtime() < cdnUnreachableUntilMs) {
+                log("seed: CDN unreachable recently; skipping")
+                return@withContext null
+            }
+
             if (!isOnline()) {
-                log("seed: offline; will use bundled seeddb.bin if needed")
+                log("seed: offline; no seed fetched")
                 return@withContext null
             }
 
@@ -128,18 +139,24 @@ class SeedFetcher(private val appCtx: Context) {
                     // failure -- no route, DNS, timeout, TLS --
                     // will fail the same way for each remaining
                     // country: stop after the first instead of
-                    // paying its timeout per country. A answered
-                    // HTTP status above still tries the next
-                    // country.
-                    if (t is IOException) break
+                    // paying its timeout per country, and note the
+                    // CDN unreachable process-wide (see the check
+                    // above) so later lookups skip the attempt
+                    // entirely. A answered HTTP status above still
+                    // tries the next country.
+                    if (t is IOException) {
+                        cdnUnreachableUntilMs =
+                            SystemClock.elapsedRealtime() + CDN_UNREACHABLE_TTL_MS
+                        break
+                    }
                 }
             }
 
             if (allCountriesReturned404) {
-                log("seed: not on CDN; will use bundled seeddb.bin if needed")
+                log("seed: not on CDN; no seed fetched")
                 try { cached.createNewFile() } catch (_: Throwable) {}
             } else {
-                log("seed: CDN unreachable for $tid; will use bundled seeddb.bin if needed (no negative cache written)")
+                log("seed: CDN unreachable for $tid; no seed fetched (no negative cache written)")
             }
             null
         }
@@ -151,11 +168,15 @@ class SeedFetcher(private val appCtx: Context) {
         val caps = cm.getNetworkCapabilities(net) ?: return false
         // VALIDATED would also require Android's probe of
         // connectivitycheck.gstatic.com to succeed, which fails on
-        // networks that block Google but reach the CDN. The 5 s
-        // connect/read timeouts above plus breaking after the first
-        // IOException bound a dead or captive network to one short
-        // attempt, so INTERNET alone is enough here; no active
-        // network or no INTERNET capability still means offline.
+        // networks that block Google but reach the CDN, so
+        // INTERNET alone is the test here; no active network or no
+        // INTERNET capability still means offline. A dead network
+        // that passes this test pays at most the first lookup's
+        // connect attempt (the 5 s timeouts above do not cover
+        // DNS): the catch in fetch() then notes the CDN
+        // unreachable process-wide for a few minutes, so later
+        // lookups answer offline at once instead of each paying
+        // its own failed connect.
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
@@ -187,6 +208,15 @@ class SeedFetcher(private val appCtx: Context) {
         private const val CDN_CERT_ASSET = "cdn-nintendo-leaf.pem"
         private const val CDN_HOST = "kagiya-ctr.cdn.nintendo.net"
         @Volatile private var cachedFactory: SSLSocketFactory? = null
+
+        // Process-wide "CDN unreachable" note (see fetch()): the
+        // elapsed-realtime deadline until which lookups answer
+        // offline at once. A fresh SeedFetcher is built per job
+        // and per preview, so this cannot live on the instance.
+        // Expiry alone clears it; a network that comes back is
+        // retried after the TTL at the latest.
+        @Volatile private var cdnUnreachableUntilMs = 0L
+        private const val CDN_UNREACHABLE_TTL_MS = 3 * 60 * 1000L
 
         private val cdnHostnameVerifier = HostnameVerifier { hostname, session: SSLSession ->
             if (hostname != CDN_HOST) return@HostnameVerifier false
