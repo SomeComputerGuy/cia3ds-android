@@ -320,6 +320,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var mirroredSingleLog: BatchLog? = null
     var singleLogSeen = 0
     var singleLogSeenEvictions = 0
+    // The terminal BatchState whose single-job outcome line the
+    // mirror has already applied: a replayed mirror pass for the
+    // same job (the same published instance) must neither add the
+    // line again nor strip it through replaceLogBody. Cleared by
+    // resetLog for the next job.
+    var singleOutcomeLoggedFor: Any? = null
     // The batch view's mirror of the service's append-only
     // BatchLog, pulled by cursor as its version flow moves and
     // held here so it (with the finished results above) outlives
@@ -347,6 +353,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         mirroredSingleLog = null
         singleLogSeen = 0
         singleLogSeenEvictions = 0
+        singleOutcomeLoggedFor = null
     }
 
     // Drop the batch mirror (lines and finished outcome) without
@@ -436,9 +443,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // lines (its panel falls back to logLines while it is still
     // empty), else the single log under its header, counted with
     // the mirrored body so a later replaceLogBody or catch-up
-    // keeps the header/body split. A repeat of the line already
-    // last -- a replayed mirror pass, or an outcome the service
-    // log already ends with -- is not appended twice.
+    // keeps the header/body split. Every line also reaches the
+    // saved log (LogStream.appendUiLine), so Save/Copy contain
+    // what the panel showed even when no job ever started.
+    // Callers that can replay (the single-job outcome mirror)
+    // guard by job identity, never by comparing text: a second
+    // identical refusal is a real second line and appends (and
+    // scrolls) like the first.
     // scrollToEnd is for messages that happen before any job
     // starts (a refusal, a failed preparation): no panel tick
     // follows them, and a reader scrolled up in an earlier log
@@ -449,20 +460,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
         val appendedIndex = if (inBatchView) {
-            if (batchLogLines.lastOrNull() != line) {
-                batchLogLines += line
-                batchLogLines.lastIndex
-            } else {
-                -1
-            }
-        } else if (logLines.lastOrNull() != line) {
+            batchLogLines += line
+            batchLogLines.lastIndex
+        } else {
             logLines += line
             mirroredLogSize += 1
             logLines.lastIndex
-        } else {
-            -1
         }
-        if (scrollToEnd && appendedIndex >= 0) {
+        LogStream.appendUiLine(appContext, line)
+        if (scrollToEnd) {
             viewModelScope.launch {
                 runCatching { logListState.scrollToItem(appendedIndex) }
             }
@@ -610,9 +616,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // log line, with no job behind it.
     fun showAlreadyDecryptedSkip() {
         resetLog()
-        val line = "Already decrypted, nothing to do."
-        logLines.add(line)
-        mirroredLogSize += 1
+        appendLogLine(appContext.getString(R.string.error_already_decrypted))
         isRunning = false
         lastResult = DecryptResult.AlreadyDecrypted
         metadata = DecryptMetadata()
@@ -659,7 +663,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             Log.e(TAG, "ERR: decrypt service unavailable")
             val msg = appContext.getString(R.string.error_service_unavailable)
             lastResult = null
-            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
+            appendLogLine(
+                "ERR: " + appContext.getString(R.string.error_could_not_start, msg),
+                scrollToEnd = true,
+            )
             // The picker already created this (still empty) output;
             // no job will ever write it now.
             deleteOutputAsync(outUri)
@@ -706,7 +713,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (!DecryptionService.launch(appContext)) {
             val msg = appContext.getString(R.string.error_service_start_failed)
             lastResult = null
-            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
+            appendLogLine(
+                "ERR: " + appContext.getString(R.string.error_could_not_start, msg),
+                scrollToEnd = true,
+            )
             deleteOutputAsync(outUri)
             return
         }
@@ -736,18 +746,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // returned, so this guard is a safety net that
                 // leaves only its own log line in the service.
                 lastResult = null
-                item.output?.let { deleteOutputAsync(it) }
+                deleteOutputAsync(outUri)
             }
             BatchStart.StartFailed -> {
                 lastResult = null
                 appendLogLine(
-                    appContext.getString(
-                        R.string.error_generic,
+                    "ERR: " + appContext.getString(
+                        R.string.error_could_not_start,
                         appContext.getString(R.string.error_service_start_failed),
                     ),
                     scrollToEnd = true,
                 )
-                item.output?.let { deleteOutputAsync(it) }
+                deleteOutputAsync(outUri)
             }
         }
     }
@@ -1392,8 +1402,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
             appendLogLine(
-                appContext.getString(
-                    R.string.error_generic,
+                "ERR: " + appContext.getString(
+                    R.string.error_could_not_start,
                     appContext.getString(R.string.error_service_unavailable),
                 ),
                 scrollToEnd = true,
@@ -1451,8 +1461,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // has not started yet; this log line is the
                     // visible channel for a preparation failure.
                     appendLogLine(
-                        appContext.getString(
-                            R.string.error_generic,
+                        "ERR: " + appContext.getString(
+                            R.string.error_could_not_start,
                             appContext.getString(R.string.error_batch_no_files_prepared),
                         ),
                         scrollToEnd = true,
@@ -1477,8 +1487,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     val err = "ERR: batch preparation failed: ${t.message}"
                     Log.e(TAG, err, t)
                     appendLogLine(
-                        appContext.getString(
-                            R.string.error_generic,
+                        "ERR: " + appContext.getString(
+                            R.string.error_could_not_start,
                             appContext.getString(R.string.error_batch_prepare_failed),
                         ),
                         scrollToEnd = true,
@@ -1497,34 +1507,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // by the composable when it consumes the PreparedBatch event,
     // so the service it hands the items to is the then-current
     // bound one -- never a tap-time instance captured across
-    // prep's async gap. A refusal (no service, the foreground
-    // service cannot start, or the service declines the batch)
+    // prep's async gap. A refusal (the foreground service cannot
+    // start, or the service declines the batch)
     // leaves the prep-created outputs owned by nobody: take them
     // back and show the error, and do not adopt the job (batchJob
     // stays with whoever launched or adopted the held state).
     fun dispatchPreparedBatch(
-        service: DecryptionService?,
+        service: DecryptionService,
         items: List<BatchItem>,
         format: OutputFormat,
         ndsFormat: NdsOutputFormat,
     ) {
-        val boundService = service ?: run {
-            val err = "ERR: decrypt service unavailable"
-            Log.e(TAG, err)
-            appendLogLine(
-                appContext.getString(
-                    R.string.error_generic,
-                    appContext.getString(R.string.error_service_unavailable),
-                ),
-                scrollToEnd = true,
-            )
-            deleteOutputsAsync(items)
-            return
-        }
         if (!DecryptionService.launch(appContext)) {
             appendLogLine(
-                appContext.getString(
-                    R.string.error_generic,
+                "ERR: " + appContext.getString(
+                    R.string.error_could_not_start,
                     appContext.getString(R.string.error_service_start_failed),
                 ),
                 scrollToEnd = true,
@@ -1532,7 +1529,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             deleteOutputsAsync(items)
             return
         }
-        when (val startResult = boundService.startBatch(
+        when (val startResult = service.startBatch(
             items, format, ndsFormat, isBatch = true,
         )) {
             BatchStart.Started -> {
@@ -1553,8 +1550,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             BatchStart.StartFailed -> {
                 deleteOutputsAsync(items)
                 appendLogLine(
-                    appContext.getString(
-                        R.string.error_generic,
+                    "ERR: " + appContext.getString(
+                        R.string.error_could_not_start,
                         appContext.getString(R.string.error_service_start_failed),
                     ),
                     scrollToEnd = true,
@@ -2485,56 +2482,56 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // incrementally, this makes the finished body exact.
                 // One read from offset 0 returns the whole body with
                 // its offset and eviction count from the same moment.
-                if (jobLog != null) {
-                    val body = jobLog.bodyFrom(0, 0, state.singleLogSeenEvictions)
-                    if (body.found) {
-                        state.replaceLogBody(body.lines)
-                        state.mirroredSingleLog = jobLog
-                        state.singleLogSeen = body.offset
-                        state.singleLogSeenEvictions = body.evictions
+                // The outcome wording the service did not log lands
+                // as the log's last line (the bar keeps its own
+                // Done/Failed/Cancelled pill): the already-decrypted
+                // outcomes are the service's own per-item lines
+                // (nothing-to-do, converted), so the mirror adds
+                // nothing for them. Both the body replacement and
+                // the added line happen once per job, guarded by
+                // the job's identity (singleOutcomeLoggedFor): a
+                // replayed pass must neither strip the line through
+                // replaceLogBody nor add it again.
+                val outcomeKey: Any = bs
+                if (state.singleOutcomeLoggedFor !== outcomeKey) {
+                    if (jobLog != null) {
+                        val body = jobLog.bodyFrom(0, 0, state.singleLogSeenEvictions)
+                        if (body.found) {
+                            state.replaceLogBody(body.lines)
+                            state.mirroredSingleLog = jobLog
+                            state.singleLogSeen = body.offset
+                            state.singleLogSeenEvictions = body.evictions
+                        }
                     }
+                    val outcomeLine = when (val result = r.result) {
+                        is DecryptResult.Success ->
+                            // An already-decrypted input this run
+                            // only converted already has the
+                            // service's converted line per item.
+                            if (r.metadata.alreadyDecrypted) {
+                                null
+                            } else {
+                                ctx.getString(
+                                    if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
+                                        r.metadata.ndsFamily != null
+                                    ) {
+                                        R.string.single_done_trimmed
+                                    } else {
+                                        R.string.single_done
+                                    }
+                                )
+                            }
+                        is DecryptResult.AlreadyDecrypted -> null
+                        is DecryptResult.Cancelled ->
+                            ctx.getString(R.string.single_cancelled)
+                        is DecryptResult.Failure ->
+                            "ERR: " + ctx.getString(R.string.error_generic, result.message)
+                    }
+                    if (outcomeLine != null) {
+                        state.appendLogLine(outcomeLine)
+                    }
+                    state.singleOutcomeLoggedFor = outcomeKey
                 }
-                // The outcome wording lands as the log's last line
-                // (the bar keeps its own Done/Failed/Cancelled
-                // pill): appendLogLine drops it when the service
-                // log's own last line already says it -- the
-                // already-decrypted-converted and nothing-to-do
-                // lines the service logs per item.
-                state.appendLogLine(when (val result = r.result) {
-                    is DecryptResult.Success -> {
-                        // The input was already decrypted and this
-                        // run only converted it (the service logged
-                        // the same line per item): say so with the
-                        // format actually written -- from the result
-                        // metadata for a 3DS title, the requested
-                        // NDS format otherwise.
-                        val converted = when {
-                            !r.metadata.alreadyDecrypted -> null
-                            r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
-                            r.metadata.actualFormat == ActualFormat.Cia -> "cia"
-                            else -> bs.requestedFormat.extension
-                        }
-                        if (converted != null) {
-                            ctx.getString(R.string.already_decrypted_converted, converted)
-                        } else {
-                            ctx.getString(
-                                if (bs.requestedNdsFormat.trimmed && !r.metadata.trimFallback &&
-                                    r.metadata.ndsFamily != null
-                                ) {
-                                    R.string.single_done_trimmed
-                                } else {
-                                    R.string.single_done
-                                }
-                            )
-                        }
-                    }
-                    is DecryptResult.AlreadyDecrypted ->
-                        ctx.getString(R.string.error_already_decrypted)
-                    is DecryptResult.Cancelled ->
-                        ctx.getString(R.string.single_cancelled)
-                    is DecryptResult.Failure ->
-                        ctx.getString(R.string.error_generic, result.message)
-                })
             }
             is BatchState.Cancelled -> {
                 if (bs.isBatch) {
@@ -2555,17 +2552,17 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 val timeLimit = bs.reason == CancelReason.ForegroundTimeLimit
                 // The catch-up above already mirrored the log up
                 // to the cancel (BatchState.Cancelled carries no
-                // log copy); only the cancelled line is added here,
-                // and only when the mirrored log does not end with
-                // it already -- the service logs the time-limit
-                // line itself, just before its cancelled marker,
-                // so that wording must not land twice in the log.
-                val cancelledLine = ctx.getString(
-                    if (timeLimit) R.string.error_fg_limit else R.string.log_cancelled_by_user,
-                )
-                if (state.logLines.takeLast(2).none { it == cancelledLine }) {
-                    state.logLines += cancelledLine
-                    state.mirroredLogSize += 1
+                // log copy); the service owns the time-limit line
+                // (logged just before its cancelled marker), so
+                // the mirror adds only the user-cancel line, once
+                // per job by the same identity guard as the Done
+                // outcome above.
+                val outcomeKey: Any = bs
+                if (state.singleOutcomeLoggedFor !== outcomeKey) {
+                    if (!timeLimit) {
+                        state.appendLogLine(ctx.getString(R.string.log_cancelled_by_user))
+                    }
+                    state.singleOutcomeLoggedFor = outcomeKey
                 }
             }
             BatchState.Idle -> {}

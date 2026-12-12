@@ -73,6 +73,33 @@ object LogStream {
         }
     }
 
+    // A UI-originated line the service did not log (a refusal
+    // before any job starts, or a single job's outcome wording):
+    // while a job's writer is open it takes the line like any
+    // other; with no writer (before a job, or after one settled
+    // and stopped its writer) the line is appended to the file
+    // Save/Copy would offer (readableFile: the current job's log
+    // when there is one, else the previous process's), so the
+    // saved log contains it without displacing the previous
+    // job's text. The next job's start truncates current.log as
+    // always, taking the panel reset with it.
+    @Synchronized
+    fun appendUiLine(ctx: Context, line: String) {
+        val w = writer
+        if (w != null) {
+            runCatching {
+                w.println(line)
+                w.flush()
+            }
+            return
+        }
+        runCatching {
+            val f = readableFile(ctx)
+            f.parentFile?.mkdirs()
+            PrintWriter(FileWriter(f, true)).use { it.println(line) }
+        }
+    }
+
     @Synchronized
     fun stop() {
         runCatching { writer?.flush(); writer?.close() }
