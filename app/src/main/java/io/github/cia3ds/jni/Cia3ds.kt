@@ -769,8 +769,9 @@ data class NdsInfo(
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
             // Native flags a ROM shorter than the 0x4000 header
             // truncated=1: its secure/modcrypt fields are the
-            // provisional "none" defaults, not findings, so report
-            // them unknown instead of a real "no secure area".
+            // provisional defaults (none / not-checked), not
+            // findings, so report them unknown instead of a real
+            // "no secure area".
             val truncated = kv["truncated"] == "1"
             return NdsInfo(
                 family = family,

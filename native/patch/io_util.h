@@ -6,8 +6,9 @@
 #include <stdint.h>
 #include <unistd.h>
 
-/* pread/pwrite loops and little-endian loads shared by the patch layer
- * (nds_core.cpp, nds_modcrypt.c) and metadata_sniff.cpp: each transfer
+/* pread/pwrite loops, little-endian loads and (C++ only) FdGuard,
+ * shared by the patch layer (nds_core.cpp, nds_modcrypt.c) and
+ * metadata_sniff.cpp: each transfer
  * retries on EINTR and the helpers report whether the full count
  * moved. Header-only so both the C and C++ callers can share one copy
  * instead of restating the loop (each restatement is one more place a
@@ -46,3 +47,12 @@ static inline uint32_t rd_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
          | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
+#ifdef __cplusplus
+/* Closes an fd the caller opened itself on scope exit, so every
+ * return path releases it. */
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) close(fd); }
+};
+#endif
