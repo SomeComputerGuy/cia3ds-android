@@ -18,18 +18,20 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 // The zip reader behind Archives: today's zip code, behaviour
-// unchanged for readable zips, plus the two refusals a readable
-// scan must not fold into an empty or partial index -- an encrypted
-// entry (ArchiveRefusal.Encrypted) and an entry whose compression
+// unchanged for readable zips, plus the refusals a readable scan
+// must not fold into an empty or partial index -- an encrypted
+// entry (ArchiveRefusal.Encrypted), an entry whose compression
 // method java.util.zip cannot read (ArchiveRefusal.Unsupported,
-// e.g. Deflate64, LZMA/bzip2/zstd-in-zip, AES). Those surface from
-// the scan entry points as a ZipScanRefusal, which scanZipArchive
-// folds into ArchiveScan.Refused; every other corrupt-entry
-// behaviour (partial index on the streaming fallback, central
-// directory first) is the old one.
+// e.g. Deflate64, LZMA/bzip2/zstd-in-zip, AES), and an entry past
+// the per-entry size cap (ArchiveRefusal.EntryTooLarge, the same
+// MAX_ARCHIVE_ENTRY_BYTES the native core enforces). Those surface
+// from the scan entry points as a ZipScanRefusal, which
+// scanZipArchive folds into ArchiveScan.Refused; every other
+// corrupt-entry behaviour (partial index on the streaming
+// fallback, central directory first) is the old one.
 
-// A zip scan refused for one of the two reasons above, carrying
-// the refusal Archives reports. Raised inside the streaming and
+// A zip scan refused for one of the reasons above, carrying the
+// refusal Archives reports. Raised inside the streaming and
 // seekable scans alike so neither path can read a refused archive
 // as merely empty.
 internal class ZipScanRefusal(val refusal: ArchiveRefusal) : Exception(refusal.name)
@@ -106,7 +108,10 @@ internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteAr
 // anyway) so sizes are counted, not taken from local headers. Entry
 // names go through sanitizeArchiveEntryName (the native reader's
 // policy, fallbackBase its fallback), the index refuses past
-// maxEntries entries, and retained prefixes stop once the aggregate
+// maxEntries entries and past maxEntryBytes counted for one entry
+// (EntryTooLarge: the drain aborts there instead of inflating a
+// bomb entry to its end just to count it), and retained prefixes
+// stop once the aggregate
 // prefixBudgetBytes is spent (entries kept, prefix null then). A
 // corrupt entry stops the scan and the entries gathered so far are
 // returned, matching the old listing behaviour -- except an encrypted
@@ -124,6 +129,7 @@ internal suspend fun scanZipEntries(
     fallbackBase: String = "archive",
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
     prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
+    maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
@@ -149,11 +155,17 @@ internal suspend fun scanZipEntries(
                         size += prefix.size
                         retainedPrefixBytes += prefix.size
                     }
+                    if (size > maxEntryBytes) {
+                        throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                    }
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val read = zin.read(scratch)
                         if (read <= 0) break
                         size += read
+                        if (size > maxEntryBytes) {
+                            throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+                        }
                     }
                     out.add(ArchiveEntryInfo(name, size, out.size, prefix))
                 }
@@ -176,19 +188,25 @@ internal suspend fun scanZipEntries(
 
 // Copies the uncompressed bytes of the non-directory entry at
 // entryIndex (scan order, counting the same entries scanZipEntries
-// counted) to out. Returns false when the zip has no entry there.
-// Identity is the index, not the name: an archive holding two
-// entries under one name extracts each entry's own bytes. Fallback
-// for providers whose descriptor cannot seek.
-internal suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
+// counted) to out, stopping with ZipCopyLimitExceeded past
+// limitBytes (the entry's known size and the per-entry cap, see
+// extractZipEntryToTemp). Returns the bytes copied, or -1 when the
+// zip has no entry there. Identity is the index, not the name: an
+// archive holding two entries under one name extracts each entry's
+// own bytes. Fallback for providers whose descriptor cannot seek.
+internal suspend fun extractZipEntry(
+    input: InputStream,
+    entryIndex: Int,
+    out: OutputStream,
+    limitBytes: Long = Long.MAX_VALUE,
+): Long {
     ZipInputStream(input).use { zin ->
         var index = 0
         var entry = zin.nextEntry
         while (entry != null) {
             if (!entry.isDirectory) {
                 if (index == entryIndex) {
-                    zin.copyToCancellable(out)
-                    return true
+                    return zin.copyToCancellable(out, limitBytes)
                 }
                 index += 1
                 // Read through the skipped entry instead of
@@ -204,22 +222,54 @@ internal suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: O
             entry = zin.nextEntry
         }
     }
-    return false
+    return -1L
 }
+
+// A bounded zip copy stopped past its limit, before the chunk that
+// crossed it was written -- the zip twin of the native reader
+// stopping at its declared size / size cap. The caller picks the
+// refusal (see zipCopyLimitRefusal).
+internal class ZipCopyLimitExceeded : Exception("zip entry exceeds its size limit")
+
+// The refusal a bounded zip copy reports: data past the entry's
+// known size disagrees with its header, so Damaged (the native
+// reader's CORRUPT) while the known size itself is within the cap;
+// past the cap -- the known size was already over it, or none was
+// known -- EntryTooLarge.
+private fun zipCopyLimitRefusal(entrySize: Long): ArchiveRefusal =
+    if (entrySize in 0..MAX_ARCHIVE_ENTRY_BYTES) {
+        ArchiveRefusal.Damaged
+    } else {
+        ArchiveRefusal.EntryTooLarge
+    }
+
+// The bound one zip extraction may write: the entry's known size
+// when it has one, and never past the per-entry cap.
+private fun zipExtractLimit(entrySize: Long): Long =
+    if (entrySize >= 0) minOf(entrySize, MAX_ARCHIVE_ENTRY_BYTES) else MAX_ARCHIVE_ENTRY_BYTES
 
 // Copies input to out in chunks, checking for cancellation between
 // chunks: a multi-gigabyte entry inflates for minutes, and a plain
 // copyTo would keep it going (wake lock held, notification up) long
-// after the user cancelled. CancellationException propagates; the
+// after the user cancelled. Stops with ZipCopyLimitExceeded before
+// writing a chunk that would take the total past limitBytes.
+// Returns the bytes copied. CancellationException propagates; the
 // caller deletes the partial output.
-internal suspend fun InputStream.copyToCancellable(out: OutputStream) {
+internal suspend fun InputStream.copyToCancellable(
+    out: OutputStream,
+    limitBytes: Long = Long.MAX_VALUE,
+): Long {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+    var copied = 0L
     while (true) {
         currentCoroutineContext().ensureActive()
         val read = read(buf)
         if (read <= 0) break
+        if (copied + read > limitBytes) throw ZipCopyLimitExceeded()
         out.write(buf, 0, read)
+        copied += read
     }
+    return copied
 }
 
 // Reads the rest of this stream to its end (the current zip entry)
@@ -239,20 +289,24 @@ internal suspend fun InputStream.discardCancellable() {
 // and every other entry is probed for one byte so an encrypted entry
 // refuses here rather than at extraction (the general-purpose
 // encryption flag is not exposed on ZipEntry, and reading is the
-// only way the platform reader surfaces it). A probe/prefix failure
+// only way the platform reader surfaces it) -- including an entry
+// whose prefix the retained budget no longer holds, which is probed
+// the same way and kept prefix-less. A probe/prefix failure
 // that is not encryption keeps the entry -- its central-directory
 // size stands, the prefix is dropped, and extraction fails that one
 // entry later -- instead of discarding a good index for one bad
 // entry's first byte; an encryption failure refuses the whole
 // archive. Names are sanitised as in the streaming scan, entries
-// past maxEntries refuse TooManyEntries, and retained prefixes stop
-// once prefixBudgetBytes is spent. Suspends so the scan stays
-// cancellable per entry.
+// past maxEntries refuse TooManyEntries, an entry whose declared
+// size is past maxEntryBytes refuses EntryTooLarge, and retained
+// prefixes stop once prefixBudgetBytes is spent. Suspends so the
+// scan stays cancellable per entry.
 internal suspend fun scanSeekableZipEntries(
     zip: ZipFile,
     fallbackBase: String = "archive",
     maxEntries: Int = MAX_ARCHIVE_ENTRIES,
     prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
+    maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
@@ -265,6 +319,9 @@ internal suspend fun scanSeekableZipEntries(
             throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
         }
         if (entry.size < 0) throw IOException("zip entry without size: ${entry.name}")
+        if (entry.size > maxEntryBytes) {
+            throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)
+        }
         if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
             throw ZipScanRefusal(ArchiveRefusal.Unsupported)
         }
@@ -276,8 +333,11 @@ internal suspend fun scanSeekableZipEntries(
                 keepBytes > 0 && retainedPrefixBytes + keepBytes <= prefixBudgetBytes ->
                     zip.getInputStream(entry).use { readPrefixBytes(it, keepBytes) }
                         .also { retainedPrefixBytes += it.size }
-                keepBytes > 0 -> null
                 else -> {
+                    // No retained prefix (nothing asked for, or the
+                    // budget is spent): still probe one byte, so an
+                    // encrypted entry refuses the whole archive here
+                    // whichever branch its prefix would have taken.
                     zip.getInputStream(entry).use { it.read() }
                     null
                 }
@@ -340,33 +400,57 @@ internal suspend fun scanZipArchive(ctx: Context, uri: Uri, archiveName: String?
 // is named by the shared archiveEntryTempFile helper: the raw entry
 // name can exceed the 255-byte filename limit (a long CJK name from
 // a Windows archiver), and the name is only ever shown in logs,
-// never needed at this path. Returns ArchiveExtract.Refused (the
-// reader's own refusal where its error text names one, Unreadable
-// otherwise) when the entry is missing or the zip cannot be read;
-// no temp file is left behind then. A seekable descriptor extracts
-// just this entry (random access by enumeration index); a
-// pipe-backed provider falls back to the streaming skip. Cancelling
-// the caller aborts the copy between chunks, deletes the partial
-// temp and propagates.
+// never needed at this path. The copy is bounded the way the native
+// reader bounds it (entrySize is the scanned size, -1 when unknown;
+// the seekable path's central-directory size stands in when none was
+// scanned): it stops past the known size or the per-entry cap
+// (zipCopyLimitRefusal) and refuses data ending short of a known
+// size as Damaged, so a central directory lying small cannot fill
+// the cache temp past the space the scan charged. Returns
+// ArchiveExtract.Refused (the reader's own refusal where its error
+// text names one, Unreadable otherwise) when the entry is missing
+// or the zip cannot be read; no temp file is left behind then. A
+// seekable descriptor extracts just this entry (random access by
+// enumeration index); a pipe-backed provider falls back to the
+// streaming skip. Cancelling the caller aborts the copy between
+// chunks, deletes the partial temp and propagates.
 internal suspend fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
     entryIndex: Int,
     entryName: String,
+    entrySize: Long = -1L,
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
 ): ArchiveExtract {
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
     var refusal = ArchiveRefusal.Unreadable
+    // The size the seekable copy is bounded by (scanned size, else
+    // the central-directory size): recorded before the copy so the
+    // limit refusal can split on it after the copy stops.
+    var boundedSize = entrySize
     openSeekableZip(ctx, zipUri)?.let { seekable ->
         found = try {
             seekable.use { zip ->
                 val entry = zip.entries.getOrNull(entryIndex) ?: return@use false
+                val knownSize = if (entrySize >= 0) entrySize else entry.size
+                boundedSize = knownSize
                 tmpRoot.mkdirs()
-                tmp.outputStream().use { os -> zip.open(entry).use { it.copyToCancellable(os) } }
-                true
+                val copied = tmp.outputStream().use { os ->
+                    zip.open(entry).use { it.copyToCancellable(os, zipExtractLimit(knownSize)) }
+                }
+                if (knownSize >= 0 && copied != knownSize) {
+                    refusal = ArchiveRefusal.Damaged
+                    false
+                } else {
+                    true
+                }
             }
+        } catch (t: ZipCopyLimitExceeded) {
+            refusal = zipCopyLimitRefusal(boundedSize)
+            runCatching { tmp.delete() }
+            false
         } catch (t: CancellationException) {
             runCatching { tmp.delete() }
             throw t
@@ -379,9 +463,23 @@ internal suspend fun extractZipEntryToTemp(
     if (found == null) {
         found = try {
             tmpRoot.mkdirs()
-            ctx.contentResolver.openInputStream(zipUri)?.use { input ->
-                tmp.outputStream().use { os -> extractZipEntry(input, entryIndex, os) }
-            } ?: false
+            val copied = ctx.contentResolver.openInputStream(zipUri)?.use { input ->
+                tmp.outputStream().use { os ->
+                    extractZipEntry(input, entryIndex, os, zipExtractLimit(entrySize))
+                }
+            } ?: -1L
+            if (copied < 0) {
+                false
+            } else if (entrySize >= 0 && copied != entrySize) {
+                refusal = ArchiveRefusal.Damaged
+                false
+            } else {
+                true
+            }
+        } catch (t: ZipCopyLimitExceeded) {
+            refusal = zipCopyLimitRefusal(entrySize)
+            runCatching { tmp.delete() }
+            false
         } catch (t: CancellationException) {
             runCatching { tmp.delete() }
             throw t

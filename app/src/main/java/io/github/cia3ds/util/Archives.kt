@@ -47,6 +47,15 @@ const val NDS_HEADER_PREFIX_BYTES = 0x160
 // indexes the same way.
 const val MAX_ARCHIVE_ENTRIES = 10000
 
+// The most uncompressed bytes one archive entry may hold, whichever
+// reader serves it: past this the whole archive refuses
+// EntryTooLarge. The native core enforces the same cap
+// (maxEntryBytes in archive_core.h); the zip reader enforces it
+// here -- declared size in the seekable scan, counted size in the
+// streaming scan, and the same bound again at extraction -- so both
+// readers refuse a bomb entry the same way.
+const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
+
 // Aggregate budget for the prefix bytes one scan retains across all
 // entries (each entry's own keeping is keepBytesFor's): an entry
 // keeps its prefix only when the full ask fits what remains of the
@@ -375,7 +384,9 @@ suspend fun extractArchiveEntryToTemp(
             ?: return ArchiveExtract.Refused(ArchiveRefusal.Unsupported)
     }
     return when (reader) {
-        ArchiveKind.Zip -> extractZipEntryToTemp(ctx, archiveUri, entryIndex, entryName, tmpRoot)
+        ArchiveKind.Zip -> extractZipEntryToTemp(
+            ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot,
+        )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
         )
