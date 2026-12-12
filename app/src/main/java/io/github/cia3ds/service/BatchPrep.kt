@@ -351,11 +351,16 @@ suspend fun buildBatchItemsForArchive(
             // settled entry is never extracted at prep (the service
             // extracts it once -- and sniffs its own temp only when
             // the verdict settled by prefix alone, so a batch of
-            // large ROMs pays one extraction, not two); an entry still Unknown after the scan-time
-            // settle is retried here by sniffing its extracted entry
-            // first, so the created file's extension always matches the
-            // family the service will dispatch. An entry whose settling
-            // extraction refused (or whose sniff fails) gets no
+            // large ROMs pays one extraction, not two); an entry
+            // still Unknown after the scan-time settle is not
+            // extracted again either: the scan already paid that
+            // extraction and carried its outcome on the entry
+            // (settleTried/settleRefused), so prep records the
+            // failure from there. Only an entry no settle stamped
+            // is settled here first, by sniffing its extracted
+            // entry, so the created file's extension always matches
+            // the family the service will dispatch. An entry whose
+            // settling extraction refused (or whose sniff fails) gets no
             // output under a guessed name: it rides along as a
             // prep-failure item (output null, prepFailure set)
             // the service records failed without running, so the
@@ -366,11 +371,21 @@ suspend fun buildBatchItemsForArchive(
             // reason names the cause.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, ownedSession)
-                verdict = settled.verdict
+                // The scan's own outcome when it already tried this
+                // entry (settleTried): prep records its failure
+                // without extracting the entry a second time to
+                // rediscover the same Unknown. An entry no settle
+                // stamped is settled here instead.
+                val settledRefused = if (entry.settleTried) {
+                    entry.settleRefused
+                } else {
+                    val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, ownedSession)
+                    verdict = settled.verdict
+                    settled.refused
+                }
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
-                    val failureText = settled.refused?.let { refused ->
+                    val failureText = settledRefused?.let { refused ->
                         archiveRefusalText(
                             ctx, refused.reason, refused.neededBytes, refused.limitBytes,
                         )

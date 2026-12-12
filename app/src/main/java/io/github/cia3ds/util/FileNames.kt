@@ -207,9 +207,11 @@ private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
 // and a traversal "../" alike collapse to the leaf). Control
 // characters are removed, "." / ".." / empty results fall back to
 // fallbackBase (the archive's own base name), and the result is
-// capped at 255 UTF-8 bytes including the extension -- stem
-// characters come off the front of the stem, never splitting a
-// multi-byte character or the extension the name checks read. The
+// capped at 255 UTF-8 bytes including the extension -- the stem
+// keeps its first bytes beside the extension (the excess comes off
+// the stem's end), never splitting a multi-byte character or the
+// extension the name checks read; an extension that alone fills the
+// 255 bytes takes the whole name's first 255 bytes instead. The
 // leaf is first capped at its last 4096 UTF-8 bytes (the native
 // core likewise keeps only the last 4096 bytes of a longer entry
 // path, archive_core.cpp), so a crafted entry name
