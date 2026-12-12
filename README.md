@@ -153,11 +153,12 @@ Requests for games, ROMs, or download links will be closed without a reply.
 
 ## License
 
-The combined app is distributed under GPL-3.0, see [COPYING](COPYING): the
-vendored ndstool code is GPL-3.0 and the vendored libblz code is
-GPL-3.0-or-later. cia3ds-android's own existing code remains
-under the MIT License, see [LICENSE](LICENSE). Third-party attributions in
-[NOTICE](NOTICE).
+The combined app is distributed under GPL-3.0, see [COPYING](COPYING):
+the vendored ndstool code is GPL-3.0 and the vendored libblz code is
+GPL-3.0-or-later. Upstream cia3ds-android's original code remains under
+the MIT License, see [LICENSE](LICENSE). This fork's additions (the
+NDS/DSi code and any other code new in this fork) are under GPL-3.0.
+Third-party attributions in [NOTICE](NOTICE).
 
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux
 [ctr]: https://github.com/3DSGuy/Project_CTR

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* DSi modcrypt (GBATEK, "DSi Cartridge Header" / "Modcrypt (AES-CTR)").
  *
  * The regions described at header 0x220..0x22F are XORed with an AES-CTR

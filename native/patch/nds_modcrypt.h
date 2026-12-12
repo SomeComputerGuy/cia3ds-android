@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 #ifndef CIA3DS_NDS_MODCRYPT_H
 #define CIA3DS_NDS_MODCRYPT_H
 
