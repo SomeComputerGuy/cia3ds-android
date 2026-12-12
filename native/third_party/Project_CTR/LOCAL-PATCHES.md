@@ -81,4 +81,11 @@ form that prompted the fix).
 Both vendored mbedtls copies (`ctrtool/deps/libmbedtls/src/aes.c` and
 `makerom/deps/libmbedtls/src/aes.c`) dispatch to the app's ARMv8
 hardware-AES backend in `native/aes_armv8.c` (outside this tree) on
-arm64.
+arm64. Both copies' `include/mbedtls/aes.h` also gain
+`hw_dec_rk[16*15]` / `hw_dec_rk_valid` fields in `mbedtls_aes_context`
+under `__aarch64__ && CIA3DS_HW_AES` (a struct-layout change): a
+re-vendor that patches only the `.c` files fails to compile on arm64.
+`CIA3DS_HW_AES` must therefore stay a global compile definition
+(`native/CMakeLists.txt`) so every target agrees on the layout. Only
+the ctrtool copy is built; makerom links that same `mbedtls_static`
+(makerom's copy is byte-identical and kept unbuilt).
