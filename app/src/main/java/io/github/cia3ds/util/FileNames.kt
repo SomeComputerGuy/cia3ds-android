@@ -36,18 +36,41 @@ fun String.isSupportedInputName(): Boolean {
     return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
 }
 
-// The archive suffixes the pickers offer: the plain containers, the
-// compressed-tar spellings, and the single compression suffixes a
-// lone ROM can carry ("game.nds.gz"). A suffix is how a picked file
-// becomes an archive candidate (its first bytes are then read to
-// pick the reader) and, for the formats with no reliable magic (v7
-// tar, .lzma alone), the only signal there is.
-private val ARCHIVE_SUFFIXES = listOf(
-    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma",
-    ".zip", ".7z", ".rar", ".tar",
-    ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
-    ".gz", ".bz2", ".xz", ".lzma", ".zst",
+// The archive suffixes the pickers offer, each with the icon kind
+// its format draws (see archiveIconKindOf): the plain containers,
+// the compressed-tar spellings, and the single compression
+// suffixes a lone ROM can carry ("game.nds.gz"). A suffix is how a
+// picked file becomes an archive candidate (its first bytes are
+// then read to pick the reader) and, for the formats with no
+// reliable magic (v7 tar, .lzma alone), the only signal there is.
+// The one table both reads use: ARCHIVE_SUFFIXES (the picker and
+// name-derivation lists) is its suffixes in order, and the icon
+// kind is its second column -- a compressed tar takes its
+// compression's kind. Longer spellings come before the single
+// suffixes they end in, so the first match is the whole spelling.
+private val ARCHIVE_SUFFIX_KINDS = listOf(
+    ".tar.gz" to ArchiveIconKind.Tgz,
+    ".tar.bz2" to ArchiveIconKind.Bz2,
+    ".tar.xz" to ArchiveIconKind.Xz,
+    ".tar.zst" to ArchiveIconKind.Zst,
+    ".tar.lzma" to ArchiveIconKind.Lzma,
+    ".zip" to ArchiveIconKind.Zip,
+    ".7z" to ArchiveIconKind.SevenZ,
+    ".rar" to ArchiveIconKind.Rar,
+    ".tar" to ArchiveIconKind.Tar,
+    ".tgz" to ArchiveIconKind.Tgz,
+    ".tbz2" to ArchiveIconKind.Bz2,
+    ".tbz" to ArchiveIconKind.Bz2,
+    ".txz" to ArchiveIconKind.Xz,
+    ".tzst" to ArchiveIconKind.Zst,
+    ".gz" to ArchiveIconKind.Gz,
+    ".bz2" to ArchiveIconKind.Bz2,
+    ".xz" to ArchiveIconKind.Xz,
+    ".lzma" to ArchiveIconKind.Lzma,
+    ".zst" to ArchiveIconKind.Zst,
 )
+
+private val ARCHIVE_SUFFIXES = ARCHIVE_SUFFIX_KINDS.map { it.first }
 
 // The single-file compression suffixes: stripping one from an
 // archive name derives the raw entry's name ("game.nds.gz" is the
@@ -264,47 +287,38 @@ fun inputExtensionOf(displayName: String): String =
 // The archive format a tile icon is drawn for: one entry per icon
 // the app ships (the vivid file-icon-vectors set, MIT -- see
 // NOTICE), plus Zst/Lzma, which have no icon in the set and take
-// the zip icon's body with their type drawn by the UI instead.
-enum class ArchiveIconKind { Zip, SevenZ, Rar, Tar, Tgz, Bz2, Xz, Gz, Zst, Lzma }
+// the zip icon's body with their type drawn by the UI instead, and
+// Unknown, for a name no suffix matched: the same label-less body
+// with no type drawn at all.
+enum class ArchiveIconKind { Zip, SevenZ, Rar, Tar, Tgz, Bz2, Xz, Gz, Zst, Lzma, Unknown }
 
 // The icon kind for one picked archive name: the one place the
 // format behind a name is decided for display, over the same
-// suffix lists the pickers classify by (ARCHIVE_SUFFIXES above).
-// A compressed tar takes its compression's icon (.tar.gz and .tgz
-// alike), a lone compressed file its own; a multi-volume name
-// (.7z.001, .r00) takes its container's, by the volume pattern
-// isMultiVolumeArchiveName reads. Anything else -- a refused
-// archive whose name matched no suffix, a missing name -- falls
-// back to Zip, the body every label-less icon here shares.
+// suffix table the pickers classify by (ARCHIVE_SUFFIX_KINDS
+// above). A compressed tar takes its compression's icon (.tar.gz
+// and .tgz alike), a lone compressed file its own; a multi-volume
+// name (.7z.001, .r00) takes its container's, by the volume match
+// isMultiVolumeArchiveName reads. Anything else -- an archive
+// accepted by its head bytes under a name no suffix matched
+// (comic.cbr is RAR behind that name, dump.bin a 7z), a missing
+// name -- is Unknown: the label-less body every format-less icon
+// here shares, with no type label drawn, never a guessed format.
 fun archiveIconKindOf(name: String?): ArchiveIconKind {
-    val leaf = (name ?: return ArchiveIconKind.Zip)
+    val leaf = (name ?: return ArchiveIconKind.Unknown)
         .substringAfterLast('/').substringAfterLast('\\')
     val lower = leaf.lowercase(Locale.ROOT)
-    if (lower.isMultiVolumeArchiveName()) {
+    val volume = MULTI_VOLUME_SUFFIX.findAll(lower)
+        .firstOrNull { it.range.last == lower.length - 1 }
+    if (volume != null) {
         return when {
             lower.contains(".7z.") -> ArchiveIconKind.SevenZ
             lower.contains(".tar.") -> ArchiveIconKind.Tar
-            lower.contains(".zip.") || Regex("""\.z\d\d$""").containsMatchIn(lower) ->
-                ArchiveIconKind.Zip
+            // A ".zip.001" volume and a ".z01" volume alike: the
+            // volume match is the zip family's own spelling.
+            volume.value.startsWith(".z", ignoreCase = true) -> ArchiveIconKind.Zip
             else -> ArchiveIconKind.Rar
         }
     }
-    return when {
-        lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> ArchiveIconKind.Tgz
-        lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") || lower.endsWith(".tbz") ->
-            ArchiveIconKind.Bz2
-        lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> ArchiveIconKind.Xz
-        lower.endsWith(".tar.zst") || lower.endsWith(".tzst") -> ArchiveIconKind.Zst
-        lower.endsWith(".tar.lzma") -> ArchiveIconKind.Lzma
-        lower.endsWith(".tar") -> ArchiveIconKind.Tar
-        lower.endsWith(".7z") -> ArchiveIconKind.SevenZ
-        lower.endsWith(".rar") -> ArchiveIconKind.Rar
-        lower.endsWith(".zip") -> ArchiveIconKind.Zip
-        lower.endsWith(".gz") -> ArchiveIconKind.Gz
-        lower.endsWith(".bz2") -> ArchiveIconKind.Bz2
-        lower.endsWith(".xz") -> ArchiveIconKind.Xz
-        lower.endsWith(".zst") -> ArchiveIconKind.Zst
-        lower.endsWith(".lzma") -> ArchiveIconKind.Lzma
-        else -> ArchiveIconKind.Zip
-    }
+    return ARCHIVE_SUFFIX_KINDS.firstOrNull { (suffix, _) -> lower.endsWith(suffix) }?.second
+        ?: ArchiveIconKind.Unknown
 }

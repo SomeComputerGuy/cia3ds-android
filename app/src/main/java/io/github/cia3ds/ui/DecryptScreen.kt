@@ -81,6 +81,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -3522,9 +3523,13 @@ private fun PreviewCard(
 // set, so they take the zip icon's body with its label removed
 // and their type drawn here in the same top bar the set's labels
 // sit in (glyphs at x 6..38 of 72, y 6..21 of 96), white and bold
-// like them, scaled off the box so the badge draws it too.
+// like them, scaled off the box so the badge draws it too. The
+// drawn label is measured and scaled down to that band, so a
+// long one ("LZMA") stops at the fold instead of running over
+// the dog-ear; Unknown takes the same body with no label drawn.
 @Composable
 private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifier) {
+    val textMeasurer = rememberTextMeasurer()
     val (drawable, label) = when (kind) {
         ArchiveIconKind.Zip -> R.drawable.file_icon_zip to null
         ArchiveIconKind.SevenZ -> R.drawable.file_icon_7z to null
@@ -3536,6 +3541,7 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
         ArchiveIconKind.Gz -> R.drawable.file_icon_gz to null
         ArchiveIconKind.Zst -> R.drawable.file_icon_zip_no_label to "ZST"
         ArchiveIconKind.Lzma -> R.drawable.file_icon_zip_no_label to "LZMA"
+        ArchiveIconKind.Unknown -> R.drawable.file_icon_zip_no_label to null
     }
     // The icon's own 72:96 shape, centred in whatever box the
     // caller gives (the square game-icon slot, the small badge
@@ -3550,11 +3556,29 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
                 modifier = Modifier.fillMaxSize(),
             )
             if (label != null) {
-                Text(
-                    text = label,
+                // Fit the label to the band left of the fold (x
+                // 6..38 of 72): at the set's own size a four-letter
+                // label runs over the dog-ear, so measure it and
+                // scale it down to the band. At badge size the
+                // band and the glyphs shrink together, and the
+                // same fit holds.
+                val density = LocalDensity.current
+                val baseFontSize = with(density) { (maxHeight * 0.21f).toSp() }
+                val labelStyle = TextStyle(
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = with(LocalDensity.current) { (maxHeight * 0.21f).toSp() },
+                    fontSize = baseFontSize,
+                )
+                val bandWidthPx = with(density) { (maxWidth * (32f / 72f)).toPx() }
+                val measuredWidthPx = textMeasurer.measure(AnnotatedString(label), labelStyle).size.width
+                val fittedStyle = if (measuredWidthPx > bandWidthPx && measuredWidthPx > 0) {
+                    labelStyle.copy(fontSize = baseFontSize * (bandWidthPx / measuredWidthPx))
+                } else {
+                    labelStyle
+                }
+                Text(
+                    text = label,
+                    style = fittedStyle,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.TopStart)
