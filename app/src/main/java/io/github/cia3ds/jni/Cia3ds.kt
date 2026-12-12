@@ -903,8 +903,12 @@ data class NdsInfo(
             // truncated=1: its secure/modcrypt fields are the
             // provisional defaults (none / not-checked), not
             // findings, so report them unknown instead of a real
-            // "no secure area".
+            // "no secure area". A DS-mode dump (dsi_area_missing=1)
+            // likewise had no modcrypt detect run -- its areas are
+            // not in the file -- so its modcrypt is unknown too,
+            // never the checked "none".
             val truncated = kv["truncated"] == "1"
+            val dsiAreaMissing = kv["dsi_area_missing"] == "1"
             return NdsInfo(
                 family = family,
                 title = kv["title"] ?: "",
@@ -913,7 +917,7 @@ data class NdsInfo(
                 bannerTitle = kv["banner_title"] ?: "",
                 secure = if (truncated) NdsAreaState.Unknown
                     else NdsAreaState.fromNative(kv["secure"] ?: ""),
-                modcrypt = if (truncated) NdsAreaState.Unknown
+                modcrypt = if (truncated || dsiAreaMissing) NdsAreaState.Unknown
                     else NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
                 trimAvailable = kv["trim_available"] == "1",
                 isTwlCia = kv["container"] == "twl-cia",
