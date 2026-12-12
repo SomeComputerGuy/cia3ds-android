@@ -87,6 +87,7 @@ import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.prefs.applyTemplate
+import io.github.cia3ds.service.ArchiveBatchPrep
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchResult
@@ -95,6 +96,7 @@ import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
+import io.github.cia3ds.service.SkippedArchiveEntry
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
@@ -105,7 +107,7 @@ import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveRefusal
 import io.github.cia3ds.util.ArchiveScan
-import io.github.cia3ds.util.archiveMiB
+import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.detectArchiveKind
 import io.github.cia3ds.util.formatBytes
@@ -116,7 +118,7 @@ import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.readArchiveHeadBytes
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanSettledArchive
-import io.github.cia3ds.util.settleArchiveEntryVerdict
+import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
 import kotlinx.coroutines.CancellationException
@@ -180,9 +182,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // earns. Cleared with every new input (resetForNewInput) and
     // by every scan that completes with entries.
     var archiveScanRefusal by mutableStateOf<ArchiveScan.Refused?>(null)
+    // Why the single-entry archive's last settle retry refused its
+    // settling extraction (see archiveRefusalText), shown on the
+    // archive tile instead of only the generic unsettled wording.
+    // Cleared with every new input and every retry that settles.
+    var archiveEntryRefusalText by mutableStateOf<String?>(null)
+    // Entries the last batch prep skipped with their refusal
+    // reasons (see SkippedArchiveEntry), shown on the archive tile
+    // so a skipped entry is visible news, not a silent drop.
+    // Cleared with every new input and replaced by every prep.
+    var archivePrepSkipped by mutableStateOf<List<SkippedArchiveEntry>>(emptyList())
     // The staged-archive copy the scan needed to read this archive
     // (a pipe-backed 7z), 0 when it needed none: the single/batch
-    // space charges ride it on the cache side (see SpaceCheck).
+    // space charges ride it on the cache side (see SpaceCheck),
+    // once per job -- the first archive item carries it.
     var archiveStagedBytes by mutableStateOf(0L)
     var multiPickEntries by mutableStateOf<List<MultiPickEntryInfo>>(emptyList())
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
@@ -409,6 +422,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         archiveEntries = emptyList()
         archiveScanning = false
         archiveScanRefusal = null
+        archiveEntryRefusalText = null
+        archivePrepSkipped = emptyList()
         archiveStagedBytes = 0L
         multiPickEntries = emptyList()
         multiPickSkipped = emptyList()
@@ -533,6 +548,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
                         archiveUri, pickedArchiveName ?: "archive", entry.name, entry.index,
+                        entry.kind,
                     ),
                     output = outUri,
                     displayName = "${pickedArchiveName ?: "archive"} / $entryBase",
@@ -1109,18 +1125,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // same way batch prep retries an unsettled entry, and land a
     // settled verdict the same way storeNdsSniff does for a sniff
     // result. A still-failed re-settle keeps the entry (and the
-    // verdict) Unknown, with the generic unsettled message.
+    // verdict) Unknown; when the settling extraction itself
+    // refused, its plain refusal reason shows on the tile
+    // (archiveEntryRefusalText) instead of only the generic
+    // unsettled message.
     fun retrySingleArchiveSniff() {
         val entry = archiveEntries.singleOrNull() ?: return
         val archiveUri = pickedArchiveUri ?: return
         val retryGeneration = inputGeneration
         archiveScanning = true
+        archiveEntryRefusalText = null
         viewModelScope.launch {
             try {
-                val verdict = withContext(Dispatchers.IO) {
-                    settleArchiveEntryVerdict(appContext, archiveUri, pickedArchiveName, entry)
+                val settled = withContext(Dispatchers.IO) {
+                    settleArchiveEntryVerdictDetailed(appContext, archiveUri, pickedArchiveName, entry)
                 }
                 if (inputGeneration != retryGeneration) return@launch
+                val verdict = settled.verdict
                 archiveEntries = listOf(
                     ArchiveEntryInfo(
                         entry.name,
@@ -1128,8 +1149,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         entry.index,
                         prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
                         verdict = verdict,
+                        kind = entry.kind,
                     )
                 )
+                archiveEntryRefusalText = settled.refused?.let { refused ->
+                    archiveRefusalText(
+                        appContext, refused.reason, refused.neededBytes, refused.limitBytes,
+                    )
+                }
                 if (verdict != NdsVerdict.Unknown) {
                     ndsVerdict = verdict
                 }
@@ -1196,7 +1223,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         status = ""
         runningJob = viewModelScope.launch {
             try {
-                val items = withContext(Dispatchers.IO) {
+                val prep = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(appContext, treeUri) ?: return@withContext null
                     if (archiveSnapshot != null) {
                         buildBatchItemsForArchive(
@@ -1212,16 +1239,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             stagedArchiveBytes = capturedStagedBytes,
                         )
                     } else {
-                        buildBatchItemsForDirect(
-                            ctx = appContext,
-                            entries = multiSnapshot ?: emptyList(),
-                            outDir = outDir,
-                            format = capturedFormat,
-                            ndsFormat = capturedNdsFormat,
-                            template = template,
+                        ArchiveBatchPrep(
+                            buildBatchItemsForDirect(
+                                ctx = appContext,
+                                entries = multiSnapshot ?: emptyList(),
+                                outDir = outDir,
+                                format = capturedFormat,
+                                ndsFormat = capturedNdsFormat,
+                                template = template,
+                            ),
+                            emptyList(),
                         )
                     }
-                } ?: emptyList()
+                } ?: ArchiveBatchPrep(emptyList(), emptyList())
+                val items = prep.items
                 // Prep created the (empty) outputs; if it returns into
                 // an already-cancelled job, or the input has since
                 // changed, nothing will dispatch these items, so take
@@ -1235,6 +1266,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 } catch (t: CancellationException) {
                     withContext(NonCancellable + Dispatchers.IO) { deleteBatchOutputs(appContext, items) }
                     throw t
+                }
+                // Entries prep skipped (their settling extraction
+                // refused) surface on the archive tile with their
+                // plain reasons (archivePrepSkipped), whether or not
+                // the rest of the batch dispatches.
+                archivePrepSkipped = prep.skipped
+                if (prep.skipped.isNotEmpty()) {
+                    prep.skipped.forEach { skipped ->
+                        Log.e(
+                            TAG,
+                            "ERR: batch prep skipped ${skipped.entryName}: " +
+                                archiveRefusalText(
+                                    appContext, skipped.reason,
+                                    skipped.neededBytes, skipped.limitBytes,
+                                ),
+                        )
+                    }
                 }
                 if (items.isEmpty()) {
                     val err = "ERR: no files could be prepared for batch output"
@@ -1354,6 +1402,8 @@ fun DecryptScreen(state: DecryptUiState) {
     var archiveEntries by state::archiveEntries
     var archiveScanning by state::archiveScanning
     var archiveScanRefusal by state::archiveScanRefusal
+    var archiveEntryRefusalText by state::archiveEntryRefusalText
+    var archivePrepSkipped by state::archivePrepSkipped
     var multiPickEntries by state::multiPickEntries
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
@@ -1622,7 +1672,28 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 archiveScanRefusal?.let { refused ->
                     Text(
-                        archiveRefusalText(refused),
+                        archiveRefusalText(
+                            ctx, refused.reason, refused.neededBytes, refused.limitBytes,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                archiveEntryRefusalText?.let { msg ->
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (archivePrepSkipped.isNotEmpty()) {
+                    Text(
+                        archivePrepSkipped.joinToString("\n") { skipped ->
+                            "${skipped.entryName}: " + archiveRefusalText(
+                                ctx, skipped.reason,
+                                skipped.neededBytes, skipped.limitBytes,
+                            )
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -2628,31 +2699,6 @@ private fun rememberBoundService(ctx: Context): DecryptionService? {
         onDispose { runCatching { ctx.unbindService(conn) } }
     }
     return service
-}
-
-// The one plain message per archive refusal (see strings.xml),
-// shown on the archive tile in place of the no-files wording: the
-// dictionary refusal carries its needed/limit figures in MiB when
-// the reader reported them.
-@Composable
-private fun archiveRefusalText(refused: ArchiveScan.Refused): String = when (refused.reason) {
-    ArchiveRefusal.Encrypted -> stringResource(R.string.archive_refused_encrypted)
-    ArchiveRefusal.MultiVolume -> stringResource(R.string.archive_refused_multi_volume)
-    ArchiveRefusal.DictionaryTooLarge ->
-        if (refused.neededBytes > 0 && refused.limitBytes > 0) {
-            stringResource(
-                R.string.archive_refused_dictionary_too_large,
-                archiveMiB(refused.neededBytes),
-                archiveMiB(refused.limitBytes),
-            )
-        } else {
-            stringResource(R.string.archive_refused_dictionary_too_large_unknown)
-        }
-    ArchiveRefusal.Damaged -> stringResource(R.string.archive_refused_damaged)
-    ArchiveRefusal.TooManyEntries -> stringResource(R.string.archive_refused_too_many_entries)
-    ArchiveRefusal.EntryTooLarge -> stringResource(R.string.archive_refused_entry_too_large)
-    ArchiveRefusal.Unsupported -> stringResource(R.string.archive_refused_unsupported)
-    ArchiveRefusal.Unreadable -> stringResource(R.string.archive_refused_unreadable)
 }
 
 private fun titleSubtitleParts(

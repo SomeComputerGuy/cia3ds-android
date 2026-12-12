@@ -13,10 +13,11 @@ import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveRefusal
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.archiveGroupedBaseName
-import io.github.cia3ds.util.settleArchiveEntryVerdict
+import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -180,6 +181,25 @@ private fun createBatchOutputFile(
     return outFile
 }
 
+// One archive entry batch prep could not prepare an item for: its
+// (sanitised) entry name and the plain refusal that stopped its
+// settling extraction -- shown to the user with the batch's other
+// news instead of only a logcat line. A settling sniff that merely
+// failed (no extraction refusal) rides as Unreadable.
+data class SkippedArchiveEntry(
+    val entryName: String,
+    val reason: ArchiveRefusal,
+    val neededBytes: Long = 0L,
+    val limitBytes: Long = 0L,
+)
+
+// Batch prep for an archive: the items created, and the entries
+// skipped with their reasons (see SkippedArchiveEntry).
+data class ArchiveBatchPrep(
+    val items: List<BatchItem>,
+    val skipped: List<SkippedArchiveEntry>,
+)
+
 // Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
 // folder, named from the entry's settled verdict, and hands the
@@ -206,7 +226,7 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     stagedArchiveBytes: Long = 0L,
-): List<BatchItem> {
+): ArchiveBatchPrep {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
@@ -234,11 +254,12 @@ suspend fun buildBatchItemsForArchive(
                 }
             foundDir
                 ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
-                ?: return emptyList()
+                ?: return ArchiveBatchPrep(emptyList(), emptyList())
         } else {
             outDir
         }
         val out = mutableListOf<BatchItem>()
+        val skipped = mutableListOf<SkippedArchiveEntry>()
         // Names assigned in this batch (lowercased): a later entry must not
         // reuse one. The folder's existing names are listed once here
         // and reused for every entry, instead of a listing per item.
@@ -257,13 +278,21 @@ suspend fun buildBatchItemsForArchive(
             // settle is retried here by sniffing its extracted entry
             // first, so the created file's extension always matches the
             // family the service will dispatch. An entry whose settling
-            // sniff fails is skipped: no output is created under a
-            // guessed name.
+            // extraction refused (or whose sniff failed) is skipped --
+            // no output is created under a guessed name -- and handed
+            // back in skipped with its plain refusal reason, so the
+            // caller can show it instead of silently dropping it.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                verdict = settleArchiveEntryVerdict(ctx, archiveUri, archiveName, entry)
+                val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry)
+                verdict = settled.verdict
                 if (verdict == NdsVerdict.Unknown) {
-                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
+                    skipped += SkippedArchiveEntry(
+                        entryName = entry.name,
+                        reason = settled.refused?.reason ?: ArchiveRefusal.Unreadable,
+                        neededBytes = settled.refused?.neededBytes ?: 0L,
+                        limitBytes = settled.refused?.limitBytes ?: 0L,
+                    )
                     continue
                 }
             }
@@ -280,18 +309,25 @@ suspend fun buildBatchItemsForArchive(
             createdFiles += outFile
             out.add(
                 BatchItem(
-                    source = BatchSource.ArchiveEntry(archiveUri, archiveName, entryName, entry.index),
+                    source = BatchSource.ArchiveEntry(
+                        archiveUri, archiveName, entryName, entry.index, entry.kind,
+                    ),
                     output = outFile.uri,
                     displayName = "$archiveName / $entryFileName",
                     inputSizeBytes = entry.size,
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
                     isThreeDsRom = entryName.isThreeDsRomName(),
-                    stagedArchiveBytes = stagedArchiveBytes,
+                    // The staged archive copy is charged once per
+                    // job, not per item: the first created item
+                    // carries it and the service's pre-extract check
+                    // gates the job's one stage on it (see
+                    // StagedArchiveSession in the service).
+                    stagedArchiveBytes = if (out.isEmpty()) stagedArchiveBytes else 0L,
                 )
             )
         }
-        return out
+        return ArchiveBatchPrep(out, skipped)
     } catch (t: Throwable) {
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }

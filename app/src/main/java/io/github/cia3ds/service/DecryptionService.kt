@@ -24,10 +24,14 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.ui.MainActivity
+import io.github.cia3ds.util.ArchiveExtract
+import io.github.cia3ds.util.ArchiveKind
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
+import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.resolveSpaceVolumes
@@ -253,6 +257,13 @@ class DecryptionService : Service() {
             _batchLog.value = batchLog
             LogStream.start(this@DecryptionService)
             LogStream.append("== batch start: ${items.size} item(s) ==")
+            // The job's one staged archive copy (see
+            // StagedArchiveSession): a pipe-backed archive is
+            // staged once for the whole job and every item's
+            // extraction reads it, instead of a fresh whole-archive
+            // copy per item. Deleted in the finally below, on every
+            // exit including cancellation.
+            val stagedSession = StagedArchiveSession()
             try {
                 items.forEachIndexed { index, item ->
                     ensureActive()
@@ -327,9 +338,11 @@ class DecryptionService : Service() {
                     // once the temp exists its bytes are already out
                     // of the free total. The staged copy a
                     // pipe-backed archive needed at scan time also
-                    // rides that pre-extract charge (item's
-                    // stagedArchiveBytes), never after it: the stage
-                    // is gone once extraction finishes.
+                    // rides that pre-extract charge, on the job's
+                    // first archive item only (item's
+                    // stagedArchiveBytes, stamped by batch prep):
+                    // the stage is made once per job (see
+                    // stagedSession) and charged once.
                     fun spaceCharge(
                         verdict: NdsVerdict,
                         fromArchive: Boolean,
@@ -406,9 +419,10 @@ class DecryptionService : Service() {
                                 addLog("extracting ${src.entryName} from archive…")
                                 LogStream.append("extracting ${src.entryName} from archive…")
                                 publish()
-                                val tmp = extractArchiveEntryToTemp(
+                                val extracted = extractArchiveEntryToTemp(
                                     this@DecryptionService, src.archiveUri, src.archiveName,
                                     src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
+                                    kind = src.kind, session = stagedSession,
                                 )
                                 // Take ownership of the temp before
                                 // the next cancellation point: a
@@ -419,13 +433,28 @@ class DecryptionService : Service() {
                                 // ensureActive below, where the
                                 // per-item finally must already see
                                 // the file to delete it.
-                                if (tmp != null) tempFile = tmp
-                                ensureActive()
-                                if (tmp == null) {
-                                    return DecryptResult.Failure(
-                                        getString(R.string.error_archive_extract_failed)
-                                    )
+                                if (extracted is ArchiveExtract.Extracted) {
+                                    tempFile = extracted.file
                                 }
+                                ensureActive()
+                                if (extracted is ArchiveExtract.Refused) {
+                                    // The extract-time twin of the
+                                    // scan refusals: the same plain
+                                    // message (with its figures, for
+                                    // a too-large dictionary) instead
+                                    // of one generic extract failure.
+                                    val msg = archiveRefusalText(
+                                        this@DecryptionService, extracted.reason,
+                                        extracted.neededBytes, extracted.limitBytes,
+                                    )
+                                    val err = "archive extract refused for ${src.entryName}: $msg"
+                                    android.util.Log.e(TAG, err)
+                                    addLog("ERR: $err")
+                                    LogStream.append("ERR: $err")
+                                    publish()
+                                    return DecryptResult.Failure(msg)
+                                }
+                                val tmp = (extracted as ArchiveExtract.Extracted).file
                                 // The extraction just wrote the temp
                                 // into the cache volume: the volumes
                                 // snapshot taken for the pre-extract
@@ -704,6 +733,9 @@ class DecryptionService : Service() {
                 stopForegroundCompat()
                 postDoneNotification(finalResults)
             } finally {
+                // The job's staged archive copy ends with the job,
+                // on every exit (done, cancelled, unexpected).
+                stagedSession.close()
                 // batchJob is cleared only when this collector
                 // finishes, and startBatch also refuses while the
                 // engine is busy: cancelling completes this
@@ -970,25 +1002,29 @@ data class BatchItem(
     // displayName, which is only a human-readable label.
     val isCia: Boolean = false,
     val isThreeDsRom: Boolean = false,
-    // The staged archive copy's bytes when reading this item's
+    // The staged archive copy's bytes when reading this job's
     // archive needed one at scan time (a pipe-backed 7z), else 0:
     // charged on the cache side of the pre-extract space check
     // only (see runItem), where the stage could occupy cache again
-    // during extraction.
+    // during extraction. Stamped on the job's first archive item
+    // only (batch prep): the stage is made and charged once per
+    // job, not per item.
     val stagedArchiveBytes: Long = 0L,
 )
 
 sealed interface BatchSource {
     data class Direct(val uri: Uri) : BatchSource
     // One entry of a picked archive: the archive uri and name (the
-    // name picks the reader alongside the head bytes and derives a
-    // raw single-file entry's name), with the entry's scan name and
-    // its index among the archive's non-directory entries.
+    // name derives a raw single-file entry's name), with the entry's
+    // scan name and its index among the archive's non-directory
+    // entries, and the reader kind the scan detected (null when no
+    // scan stamped one: detected again at extract time).
     data class ArchiveEntry(
         val archiveUri: Uri,
         val archiveName: String,
         val entryName: String,
         val entryIndex: Int,
+        val kind: ArchiveKind? = null,
     ) : BatchSource
 }
 
