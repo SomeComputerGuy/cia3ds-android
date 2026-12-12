@@ -70,6 +70,12 @@ struct CiaInfo {
     std::string title_version;
     bool already_decrypted = false;
     bool is_3ds = false;
+    /* The sniff's NCCH seed-crypto need (SniffedMetadata::needs_seed:
+     * 1/0/-1), carried out of whichever sniff filled this struct so
+     * the seed gate need not sniff the same input again. Stays -1
+     * (unknown) when no sniff settled it (the ctrtool --info text
+     * fallback below reads no NCCH header flags). */
+    int needs_seed = -1;
     CiaKind kind = CiaKind::Unknown;
     int info_rc = 0;
 };
@@ -86,26 +92,37 @@ bool is_twl_title_id_hex(const std::string &title_id_hex) {
  * format ctrtool's KeyBagInitializer::importSeedDb parses
  * (ctrtool/src/KeyBag.h:110-123, KeyBag.cpp:881-925): u32 LE entry
  * count, 12 pad bytes, then count entries of u64 LE title id +
- * 16-byte seed + 8 pad (0x20 stride). Any read or format failure
- * answers false, leaving the CDN fallback to decide. */
+ * 16-byte seed + 8 pad (0x20 stride). Like importSeedDb (the size
+ * check at KeyBag.cpp:912, the one bulk pullData of all entries at
+ * :918), the file is size-checked against the header count and read
+ * in a single transfer, then scanned in memory. Any read or format
+ * failure answers false, leaving the CDN fallback to decide. */
 bool seeddb_contains(const std::string &seeddb_path,
                      const std::string &title_id_hex) {
     uint64_t want = strtoull(title_id_hex.c_str(), nullptr, 16);
     int fd = open(seeddb_path.c_str(), O_RDONLY | O_LARGEFILE);
     if (fd < 0) return false;
     bool found = false;
+    struct stat st;
     uint8_t hdr[16];
-    if (pread_full(fd, hdr, sizeof(hdr), 0)) {
+    if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr)
+        && pread_full(fd, hdr, sizeof(hdr), 0)) {
         uint32_t count = rd_u32_le(hdr);
-        for (uint32_t i = 0; i < count && !found; ++i) {
-            uint8_t id[8];
-            if (!pread_full(fd, id, sizeof(id),
-                            (off_t)(16 + (uint64_t)i * 32))) {
-                break;
+        uint64_t entries_size = (uint64_t)count * 32;
+        if ((uint64_t)st.st_size >= sizeof(hdr) + entries_size) {
+            std::vector<uint8_t> entries((size_t)entries_size);
+            if (entries_size == 0
+                || pread_full(fd, entries.data(), entries.size(),
+                              sizeof(hdr))) {
+                for (uint32_t i = 0; i < count && !found; ++i) {
+                    const uint8_t *id = entries.data() + (size_t)i * 32;
+                    uint64_t v = 0;
+                    for (int b = 0; b < 8; ++b) {
+                        v |= (uint64_t)id[b] << (b * 8);
+                    }
+                    found = (v == want);
+                }
             }
-            uint64_t v = 0;
-            for (int b = 0; b < 8; ++b) v |= (uint64_t)id[b] << (b * 8);
-            found = (v == want);
         }
     }
     close(fd);
@@ -213,6 +230,7 @@ CiaInfo run_ctrtool_info(const std::string &input_path,
         out.title_version = sniffed.title_version;
         out.already_decrypted = sniffed.already_decrypted;
         out.is_3ds = sniffed.is_3ds;
+        out.needs_seed = sniffed.needs_seed;
         out.kind = classify_kind(out.title_id);
         return out;
     }
@@ -796,6 +814,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         info.title_version = sniffed.title_version;
         info.already_decrypted = sniffed.already_decrypted;
         info.is_3ds = sniffed.is_3ds;
+        info.needs_seed = sniffed.needs_seed;
         info.kind = classify_kind(info.title_id);
         info.info_rc = 0;
         sink.emitf("metadata (sniff): title=%s version=%s kind=%d already=%d is_3ds=%d",
@@ -925,26 +944,14 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
      * when the first ask already ran. */
     if (already_decrypted_exit()) return 10;
 
-    /* Seed gating needs the sniff's seed flag; when the picked fd
-     * could not be sniffed (a pipe), re-sniff the staged input --
-     * the same re-sniff run_ctrtool_info does -- and stay at
-     * unknown (-1, seeddb alone decides) if that still fails. */
-    int needs_seed = sniffed_ok ? sniffed.needs_seed : -1;
-    if (!sniffed_ok) {
-        FdGuard staged_fd;
-        staged_fd.fd = open(input_path_for_tools.c_str(),
-                            O_RDONLY | O_LARGEFILE);
-        SniffedMetadata staged;
-        if (staged_fd.fd >= 0
-            && sniff_metadata_from_fd(staged_fd.fd, staged)
-            && staged.valid) {
-            needs_seed = staged.needs_seed;
-        }
-    }
+    /* Seed gating reads needs_seed off the sniff that filled info
+     * (the fd sniff above, or run_ctrtool_info's re-sniff of the
+     * staged input): -1 when no sniff settled it, and the seeddb
+     * lookup alone then decides inside fetch_cdn_seed_hex. */
     std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, &sink,
                                                   info.title_id,
                                                   info.already_decrypted,
-                                                  needs_seed, seeddb_path);
+                                                  info.needs_seed, seeddb_path);
 
     if (bail_if_cancelled()) return 13;
     progress.post(20, "Extracting partitions");
@@ -1348,40 +1355,20 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
      * Jobs clear the flag in Kotlin before entering native (see
      * nativeClearCancel). */
 
-    std::string work = tmp_dir + "/pwork";
-    WorkGuard work_guard{work};
-    if (!prepare_work_dir(tmp_dir, work)) return nullptr;
-
-    std::string log_path = work + "/tool.log";
-    std::string exefs_path = work + "/exefs.bin";
-
-    FdGuard fd_guard;
-    std::string input_for_tools;
-    {
-        int dup_fd = -1;
-        std::string p = try_fd_path(inFd, dup_fd);
-        if (p.empty()) {
-            /* A non-seekable (pipe) fd cannot be pread at all, and
-             * staging a whole copy of it just for a sniff and an
-             * icon would cost a full-input copy under
-             * g_process_mutex -- the job then stages it again.
-             * Return no preview (the caller's null shape) and let
-             * the job's single staging settle the fields. */
-            return nullptr;
-        }
-        fd_guard.fd = dup_fd;
-        input_for_tools = p;
-    }
-
-    /* Sniff through the /proc/self/fd path (a fresh open of the same
-     * regular file), the same shape run_ctrtool_info uses. */
+    /* Sniff inFd directly (pread, as nativeCiaProfile does). A pipe
+     * fd cannot be pread at all, so it still gets no preview here:
+     * staging a whole copy just for a sniff and an icon would cost a
+     * full-input copy under g_process_mutex, and the job then stages
+     * it again -- the job's single staging settles the fields. A
+     * seekable regular fd whose /proc/self/fd path will not reopen
+     * (another app's private file through a provider) sniffs fine
+     * this way; only the ctrtool icon/name run below needs a path,
+     * so when try_fd_path gives none that run is skipped
+     * (parsed=false, like the TWL branch) and the sniff fields are
+     * still returned. */
     SniffedMetadata sniffed;
-    {
-        FdGuard staged_fd;
-        staged_fd.fd = open(input_for_tools.c_str(), O_RDONLY | O_LARGEFILE);
-        if (staged_fd.fd < 0
-            || !sniff_metadata_from_fd(staged_fd.fd, sniffed)
-            || !sniffed.valid) return nullptr;
+    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid) {
+        return nullptr;
     }
     CiaKind kind = classify_kind(sniffed.title_id);
 
@@ -1396,7 +1383,35 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
     std::vector<uint8_t> icon;
     bool parsed = false;
 
-    if (!sniffed.is_twl_cia) {
+    /* The ctrtool icon/name run needs a reopenable path and the
+     * pwork dir it extracts into; both are set up only when that run
+     * will happen (never for a TWL sniff, never when try_fd_path
+     * gives no path), and a failed setup likewise just skips it. */
+    FdGuard fd_guard;
+    WorkGuard work_guard;
+    std::string input_for_tools;
+    std::string log_path;
+    std::string exefs_path;
+    bool run_icon = !sniffed.is_twl_cia;
+    if (run_icon) {
+        int dup_fd = -1;
+        input_for_tools = try_fd_path(inFd, dup_fd);
+        if (input_for_tools.empty()) {
+            run_icon = false;
+        } else {
+            fd_guard.fd = dup_fd;
+            std::string work = tmp_dir + "/pwork";
+            work_guard.p = work;
+            if (!prepare_work_dir(tmp_dir, work)) {
+                run_icon = false;
+            } else {
+                log_path = work + "/tool.log";
+                exefs_path = work + "/exefs.bin";
+            }
+        }
+    }
+
+    if (run_icon) {
         std::string cdn_seed_hex = fetch_cdn_seed_hex(seedFetcher, nullptr,
                                                       sniffed.title_id,
                                                       sniffed.already_decrypted,
