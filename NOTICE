@@ -14,9 +14,9 @@ This product includes software developed by:
 - mbedTLS 2.x (3DSGuy fork, vendored under ctrtool/deps/libmbedtls and
   makerom/deps/libmbedtls), Apache License 2.0
 - libarchive 3.8.11 (https://github.com/libarchive/libarchive), BSD-2-Clause
-  (a few files public domain or CC0, see the license text; vendored under
-  native/third_party/libarchive/; the full text ships in the app as
-  LICENSE-libarchive)
+  (a few parts public domain, CC0 or BSD-3, see the license text;
+  vendored under native/third_party/libarchive/; the full text ships
+  in the app as LICENSE-libarchive)
 - liblzma from xz 5.8.5 (https://github.com/tukaani-project/xz), 0BSD
   (vendored under native/third_party/liblzma/; full text as LICENSE-xz)
 - zstd 1.6.0 (https://github.com/facebook/zstd), BSD-3-Clause

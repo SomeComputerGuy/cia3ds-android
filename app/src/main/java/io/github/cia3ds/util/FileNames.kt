@@ -186,7 +186,8 @@ private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
 // characters come off the front of the stem, never splitting a
 // multi-byte character or the extension the name checks read. The
 // leaf is first capped at its last 4096 UTF-8 bytes (the native
-// core's entry-name cap, archive_core.cpp), so a crafted entry name
+// core likewise keeps only the last 4096 bytes of a longer entry
+// path, archive_core.cpp), so a crafted entry name
 // of tens of KiB costs one short pass here, never a quadratic
 // re-encode per dropped character off the 255-byte cap loop.
 fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {

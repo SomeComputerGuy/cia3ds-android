@@ -4102,6 +4102,7 @@ setup_decode_folder(struct archive_read *a, struct _7z_folder *folder,
 		unsigned char *b[3] = {NULL, NULL, NULL};
 		int64_t sunpack[3] ={-1, -1, -1};
 		int64_t remaining;
+		uint64_t bcj2_buffer_bytes = 0;
 		size_t s[3] = {0, 0, 0};
 		int idx[3] = {0, 1, 2};
 
@@ -4208,6 +4209,28 @@ setup_decode_folder(struct archive_read *a, struct _7z_folder *folder,
 				    "7-Zip sub-stream size exceeds "
 				    "platform maximum");
 				return (ARCHIVE_FATAL);
+			}
+			/* cia3ds: refuse BCJ2 sub-stream buffers over the
+			 * app memory limit, cumulatively (all three are
+			 * live at once), before allocating. */
+			{
+				uint64_t sub_size = (uint64_t)
+				    zip->folder_outbytes_remaining;
+				uint64_t limit = cia3ds_archive_memlimit_bytes();
+				if (sub_size > limit ||
+				    bcj2_buffer_bytes > limit - sub_size) {
+					uint64_t needed = sub_size >
+					    UINT64_MAX - bcj2_buffer_bytes
+					    ? UINT64_MAX
+					    : bcj2_buffer_bytes + sub_size;
+					free(b[0]); free(b[1]); free(b[2]);
+					archive_set_error(&a->archive,
+					    ARCHIVE_ERRNO_MISC,
+					    "cia3ds-dict-too-large:%llu",
+					    (unsigned long long)needed);
+					return (ARCHIVE_FATAL);
+				}
+				bcj2_buffer_bytes += sub_size;
 			}
 			b[i] = malloc((size_t)zip->folder_outbytes_remaining);
 			if (b[i] == NULL) {
