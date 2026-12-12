@@ -73,8 +73,8 @@ const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 
 // The cache directory every archive temp lives in: extracted-entry
 // temps (one at a time per service item, deleted by their owner)
-// and the staged copy a pipe-backed 7z is scanned/extracted from
-// (held by the one StagedArchiveSession a pick owns from its scan
+// and the staged copy a pipe-backed archive is scanned/extracted
+// from (held by the one StagedArchiveSession a pick owns from its scan
 // through batch prep and into its service job, deleted when the
 // pick is replaced/cleared or the job ends).
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
@@ -229,6 +229,34 @@ fun detectArchiveKind(head: ByteArray, name: String?): ArchiveKind? {
     return null
 }
 
+// Whether these head bytes carry the 7z signature: the one format
+// the native reader cannot serve from a stream (it answers
+// NEEDS_SEEK on a pipe, archive_core.cpp's is7zSignature), so the
+// one format a refused staging copy refuses outright instead of
+// falling back to streaming reads.
+internal fun isSevenZipHead(head: ByteArray): Boolean {
+    val signature = byteArrayOf(0x37, 0x7A, 0xBC.toByte(), 0xAF.toByte(), 0x27, 0x1C)
+    return head.size >= signature.size &&
+        signature.indices.all { head[it] == signature[it] }
+}
+
+// Whether a streamable (non-7z) pipe-backed archive may be staged
+// at all: staging one is only an optimisation (it reads in place
+// by stream either way), so it must never cost the job -- a copy
+// that merely fits can leave too little room for the job the
+// archive was picked for, which the space preflight then refuses
+// (it charges the staged bytes) though the job streamed fine
+// unstaged. Stage only with twice the provider-reported size
+// free (the copy plus at least an archive's worth left for the
+// job); no reported size, or free space that cannot be measured,
+// never stages. Written overflow-free (free >= size twice over).
+internal fun streamableArchiveStageHasRoom(
+    reportedSize: Long,
+    freeBytes: Long?,
+): Boolean =
+    reportedSize > 0 && freeBytes != null &&
+        freeBytes >= reportedSize && freeBytes - reportedSize >= reportedSize
+
 // The refusal one native status maps to, or null where the status
 // is not a refusal the caller reports that way: OK (entries ride
 // along), NEEDS_SEEK (the caller stages and retries) and CANCELLED
@@ -305,17 +333,25 @@ internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
 internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int = 512): ByteArray {
     val input = ctx.contentResolver.openInputStream(uri)
         ?: throw IOException("could not open archive: $uri")
-    return input.use { stream ->
-        val buf = ByteArray(maxBytes)
-        var readTotal = 0
-        while (readTotal < maxBytes) {
-            currentCoroutineContext().ensureActive()
-            val read = stream.read(buf, readTotal, maxBytes - readTotal)
-            if (read <= 0) break
-            readTotal += read
-        }
-        buf.copyOf(readTotal)
+    return input.use { stream -> readHeadBytes(stream, maxBytes) }
+}
+
+// The same head bytes from a session's staged copy: a local file
+// read, opening no provider uri.
+internal suspend fun readArchiveHeadBytesFromFile(file: File, maxBytes: Int = 512): ByteArray =
+    file.inputStream().use { stream -> readHeadBytes(stream, maxBytes) }
+
+// Up to maxBytes from stream, checking cancellation between reads.
+private suspend fun readHeadBytes(stream: InputStream, maxBytes: Int): ByteArray {
+    val buf = ByteArray(maxBytes)
+    var readTotal = 0
+    while (readTotal < maxBytes) {
+        currentCoroutineContext().ensureActive()
+        val read = stream.read(buf, readTotal, maxBytes - readTotal)
+        if (read <= 0) break
+        readTotal += read
     }
+    return buf.copyOf(readTotal)
 }
 
 // One archive scan: a multi-volume name is refused before anything
@@ -325,9 +361,12 @@ internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int 
 // refuses Unreadable -- a failed scan, not an empty archive. The
 // detected kind is stamped on every entry (see ArchiveEntryInfo)
 // so later extracts never re-read the head bytes; session, when
-// given, holds the one staged copy a pipe-backed archive needs
-// for the caller's whole pick instead of staging
-// per call.
+// given, decides once per pick how this uri is read (see
+// StagedArchiveSession.sourceFor): a pipe-backed archive with
+// room to stage it (a 7z that fits, a streamable one only with
+// twice its size free) is staged to the session's one cache copy
+// and scanned there, a seekable one in place, and a streamable
+// one not staged by the streaming reads it always had.
 suspend fun scanArchive(
     ctx: Context,
     uri: Uri,
@@ -337,18 +376,32 @@ suspend fun scanArchive(
     if (archiveName?.isMultiVolumeArchiveName() == true) {
         return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
     }
+    // The session's decision comes before any provider open: a
+    // staged copy is scanned without reopening the provider (its
+    // head bytes are read from the copy), and a memoized refusal
+    // for a format only seek can read (7z) refuses here without
+    // re-peeking the pipe for NEEDS_SEEK.
+    val stagedFile = when (val source = session?.sourceFor(ctx, uri)) {
+        is ArchiveSource.Staged -> source.file
+        is ArchiveSource.Refused -> return ArchiveScan.Refused(source.reason)
+        ArchiveSource.InPlace, null -> null
+    }
     val head = try {
-        readArchiveHeadBytes(ctx, uri)
+        when {
+            stagedFile != null -> readArchiveHeadBytesFromFile(stagedFile)
+            else -> session?.headFor(uri) ?: readArchiveHeadBytes(ctx, uri)
+        }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {
         return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
+    session?.recordHeadFor(uri, head)
     val kind = detectArchiveKind(head, archiveName)
         ?: return ArchiveScan.Refused(ArchiveRefusal.Unsupported)
     val scan = try {
         when (kind) {
-            ArchiveKind.Zip -> scanZipArchive(ctx, uri, archiveName)
+            ArchiveKind.Zip -> scanZipArchive(ctx, uri, archiveName, session)
             ArchiveKind.Native -> scanNativeArchive(ctx, uri, archiveName, session)
         }
     } catch (e: ZipScanRefusal) {
@@ -385,9 +438,12 @@ suspend fun scanArchive(
 // refuses data longer or shorter than it when known. Cancelling
 // the caller aborts between chunks (zip copy loop, native
 // keepGoing alike), deletes the partial temp and propagates.
-// session, when given, holds the one staged copy a pipe-backed
-// archive needs for the caller's whole job instead of staging per
-// entry.
+// session, when given, decides once per job how this uri is read
+// (see StagedArchiveSession.sourceFor): a pipe-backed archive
+// with room to stage it (a 7z that fits, a streamable one only
+// with twice its size free) is extracted from the session's one
+// staged copy, a seekable one in place, and a streamable one
+// not staged by the streaming reads it always had.
 suspend fun extractArchiveEntryToTemp(
     ctx: Context,
     archiveUri: Uri,
@@ -399,20 +455,34 @@ suspend fun extractArchiveEntryToTemp(
     kind: ArchiveKind? = null,
     session: StagedArchiveSession? = null,
 ): ArchiveExtract {
+    // The session's decision first, as in scanArchive: a staged
+    // copy serves this extract without opening the provider, and
+    // a memoized refusal for a format only seek can read (7z)
+    // refuses here without reopening the pipe to re-peek.
+    val stagedFile = when (val source = session?.sourceFor(ctx, archiveUri)) {
+        is ArchiveSource.Staged -> source.file
+        is ArchiveSource.Refused -> return ArchiveExtract.Refused(source.reason)
+        ArchiveSource.InPlace, null -> null
+    }
     val reader = kind ?: run {
         val head = try {
-            readArchiveHeadBytes(ctx, archiveUri)
+            when {
+                stagedFile != null -> readArchiveHeadBytesFromFile(stagedFile)
+                else -> session?.headFor(archiveUri)
+                    ?: readArchiveHeadBytes(ctx, archiveUri)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
         }
+        session?.recordHeadFor(archiveUri, head)
         detectArchiveKind(head, archiveName)
             ?: return ArchiveExtract.Refused(ArchiveRefusal.Unsupported)
     }
     return when (reader) {
         ArchiveKind.Zip -> extractZipEntryToTemp(
-            ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot,
+            ctx, archiveUri, entryIndex, entryName, entrySize, tmpRoot, session,
         )
         ArchiveKind.Native -> extractNativeEntryToTemp(
             ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
@@ -599,6 +669,18 @@ internal sealed interface ArchiveStaging {
     data class Refused(val reason: ArchiveRefusal) : ArchiveStaging
 }
 
+// How one archive uri is read for the rest of a pick/job, decided
+// once by StagedArchiveSession.sourceFor: from the session's one
+// staged cache copy, from the provider uri in place (a seekable
+// fd, or a streamable format not staged or whose staging was
+// refused), or not at all -- staging refused for a format only
+// seek can read (7z), reported with the staging refusal's reason.
+internal sealed interface ArchiveSource {
+    data class Staged(val file: File) : ArchiveSource
+    data object InPlace : ArchiveSource
+    data class Refused(val reason: ArchiveRefusal) : ArchiveSource
+}
+
 // The one staged copy a pipe-backed archive needs for one pick:
 // owned by the caller from its scan through batch prep's settle
 // retry and handed into the service job (on the job's archive
@@ -612,6 +694,25 @@ internal sealed interface ArchiveStaging {
 // has closed it, and resets after that must stay harmless). With
 // no session the readers stage for the one call and delete in
 // their own finally, as before.
+//
+// sourceFor is where the per-uri decision is made, once: a
+// regular, seekable fd is read in place; a pipe-backed 7z (the
+// one format only seek can read) is staged once under
+// stageArchiveToCache's full-space cap; a pipe-backed streamable
+// format (zip, tar family, single-stream compressed --
+// everything but the 7z signature) is staged once only with
+// twice its reported size free, so the copy reads its provider
+// once per pick instead of reopening it for every settle and
+// entry without ever consuming the room the job needs (see
+// streamableArchiveStageHasRoom) -- otherwise it reads in place
+// by stream, memoized, exactly as it did before staging
+// existed. A refused stage memoizes with the decision: a
+// streamable format then streams in place, while a 7z keeps the
+// refusal, reported without reopening the pipe to re-peek for
+// NEEDS_SEEK. The head bytes behind that classification are
+// read before staging (headFor, at most 512 per uri) and kept,
+// so later calls classify from the session, not from a fresh
+// provider open.
 //
 // The session is shared between threads by design -- the UI reads
 // stagedBytesFor on the main thread (space preflight), close()
@@ -637,6 +738,16 @@ class StagedArchiveSession {
     // installed (a staged copy never changes size): stagedBytesFor
     // reads this instead of statting the same file once per item.
     private val stagedBytesByUri = ConcurrentHashMap<String, Long>()
+
+    // Uris sourceFor probed regular and seekable, read in place for
+    // the rest of this pick/job without probing again.
+    private val inPlaceByUri = ConcurrentHashMap.newKeySet<String>()
+
+    // The head bytes (at most 512) first read for each uri, kept so
+    // a memoized refusal classifies its format (7z signature, see
+    // isSevenZipHead) and a kind-less extract detects its reader
+    // without reopening the provider.
+    private val headByUri = ConcurrentHashMap<String, ByteArray>()
 
     // Guards only closed + install/snapshot below, held for map
     // operations alone -- never across a staging copy.
@@ -710,6 +821,100 @@ class StagedArchiveSession {
     internal fun stagedFileForKey(key: String): File? =
         (byUri[key] as? ArchiveStaging.Staged)?.file
 
+    // The memoized staging refusal for this uri, null when this
+    // session holds a staged copy for it, holds no outcome yet, or
+    // is already closed: the refusal half of stagedFileFor, so the
+    // session's decision (sourceFor) can report (7z) or stream
+    // around (streamable formats) a refusal stageFor already
+    // reached instead of re-staging.
+    internal fun stagedRefusalForKey(key: String): ArchiveRefusal? =
+        (byUri[key] as? ArchiveStaging.Refused)?.reason
+
+    // The head bytes first read for this uri (see headByUri), null
+    // when none were read yet in this session.
+    internal fun headFor(uri: Uri): ByteArray? = headByUri[uri.toString()]
+
+    // Keeps this uri's head bytes for the rest of the session (see
+    // headByUri). The bytes are never mutated by their readers.
+    internal fun recordHeadFor(uri: Uri, head: ByteArray) {
+        headByUri[uri.toString()] = head
+    }
+
+    // How this uri is read for the rest of the pick/job, decided
+    // once per uri and then only read back: the staged copy when
+    // one is held, the memoized refusal (Refused for a 7z, whose
+    // head signature isSevenZipHead reads, InPlace for a streamable
+    // format) when staging already refused, in place when the fd
+    // probed regular and seekable, and otherwise one stageFor --
+    // gated up front for a streamable format (its kind decided
+    // from the head bytes before any copy): staged only when
+    // streamableArchiveStageHasRoom holds, otherwise memoized
+    // InPlace and read by stream as it always was, so the
+    // optimisation can never consume the room the job itself
+    // needs. A 7z stages under stageArchiveToCache's full-space
+    // cap as before. A refused stage classifies by those same
+    // head bytes: 7z refuses with the stage's reason, every other
+    // format falls back to the streaming reads it always had. A
+    // head that cannot be read at all decides InPlace: the
+    // caller's own read then fails as it did before staging
+    // existed (and the native reader's NEEDS_SEEK retry still
+    // reaches the memoized refusal for a 7z whose pipe died).
+    // Cancellation propagates.
+    internal suspend fun sourceFor(ctx: Context, uri: Uri): ArchiveSource {
+        val key = uri.toString()
+        stagedFileForKey(key)?.let { return ArchiveSource.Staged(it) }
+        stagedRefusalForKey(key)?.let { reason ->
+            val head = headByUri[key] ?: try {
+                readArchiveHeadBytes(ctx, uri).also { headByUri[key] = it }
+            } catch (t: CancellationException) {
+                throw t
+            } catch (_: Throwable) {
+                return ArchiveSource.InPlace
+            }
+            return if (isSevenZipHead(head)) {
+                ArchiveSource.Refused(reason)
+            } else {
+                ArchiveSource.InPlace
+            }
+        }
+        if (key in inPlaceByUri) return ArchiveSource.InPlace
+        if (!inputNeedsStaging(ctx, uri)) {
+            inPlaceByUri.add(key)
+            return ArchiveSource.InPlace
+        }
+        // The kind decides the staging gate below, so read the head
+        // bytes (kept for the session, see headByUri) before any
+        // copy; unreadable decides InPlace (see the doc above).
+        val head = headByUri[key] ?: try {
+            readArchiveHeadBytes(ctx, uri).also { headByUri[key] = it }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (_: Throwable) {
+            return ArchiveSource.InPlace
+        }
+        if (!isSevenZipHead(head)) {
+            val reportedSize = runCatching {
+                androidx.documentfile.provider.DocumentFile.fromSingleUri(ctx, uri)?.length()
+            }.getOrNull() ?: -1L
+            val freeBytes = runCatching {
+                StatFs(ctx.cacheDir.path).availableBytes
+            }.getOrNull()
+            if (!streamableArchiveStageHasRoom(reportedSize, freeBytes)) {
+                inPlaceByUri.add(key)
+                return ArchiveSource.InPlace
+            }
+        }
+        return when (val staged = stageFor(ctx, uri)) {
+            is ArchiveStaging.Staged -> ArchiveSource.Staged(staged.file)
+            is ArchiveStaging.Refused ->
+                if (isSevenZipHead(head)) {
+                    ArchiveSource.Refused(staged.reason)
+                } else {
+                    ArchiveSource.InPlace
+                }
+        }
+    }
+
     // The staged files this session currently holds, for a sweep
     // that must spare a live stage (the service job's start sweep
     // would otherwise delete the pick's stage from under the
@@ -725,6 +930,8 @@ class StagedArchiveSession {
                 snapshot = byUri.values.toList()
                 byUri.clear()
                 stagedBytesByUri.clear()
+                inPlaceByUri.clear()
+                headByUri.clear()
             }
         }
         snapshot.forEach { staging ->
@@ -803,10 +1010,14 @@ internal suspend fun copyArchiveStage(
     return written
 }
 
-// A pipe-backed archive a reader can only serve with seek (7z) is
-// staged to one cache file for the duration of the single call that
-// asked: copied under ARCHIVE_TMP_DIR_NAME and deleted by the
-// caller (or kept by a StagedArchiveSession). The copy is capped
+// A pipe-backed archive is staged to one cache file for the
+// duration of the single call that asked -- a 7z can only be
+// served from seek, and a streamable kind stages only when its
+// pick has twice its reported size free (see
+// StagedArchiveSession.sourceFor), so its pick reads the provider
+// once instead of per scan/settle/entry: copied under
+// ARCHIVE_TMP_DIR_NAME and deleted by the caller (or kept by a
+// StagedArchiveSession). The copy is capped
 // at the cache volume's free space measured at the start --
 // providers that hand out pipes commonly report no size, so the
 // reported-size check alone would let the copy fill the volume --

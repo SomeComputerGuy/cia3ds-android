@@ -19,9 +19,14 @@ import java.io.File
 
 // The libarchive reader behind Archives: the 7z/RAR/tar/compressed
 // formats through ArchiveNative, over the picked file's own
-// descriptor. A reader that needs seek on a pipe-backed source
-// (7z) answers NEEDS_SEEK; the copy is then staged to a cache file
-// (stageArchiveToCache, after its space check), the same call
+// descriptor. Archives decides a pipe-backed archive's staging up
+// front when a session is carried (StagedArchiveSession.sourceFor:
+// a 7z staged to a copy, a streamable format only with twice its
+// size free, and this reader seated on the staged copy by the
+// stagedFileFor checks below); the NEEDS_SEEK
+// answer remains the per-call path with no session -- a reader that
+// needs seek on a pipe-backed source (7z) is then staged to a cache
+// file (stageArchiveToCache, after its space check), the same call
 // retried on the staged file, and deleted when the StagedArchive-
 // Session holding it ends -- or, with no session, in this call's
 // finally. Cancellation is the calling coroutine's own job
