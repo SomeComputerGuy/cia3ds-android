@@ -57,7 +57,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,9 +68,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -80,6 +78,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -338,6 +337,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // on every Settings/About round-trip and on the portrait/
     // landscape branch switch, both of which uncompose the card.
     val controlsScrollState = ScrollState(0)
+    // The two format rows' help-dialog visibility, held here for
+    // the same reason as the scroll states above: a
+    // composition-local flag dies when the 600dp breakpoint switch
+    // (or a Settings/About round-trip) uncomposes the controls
+    // card, closing a dialog the user is reading. Cleared with
+    // every new input (resetForNewInput), so a dialog left open
+    // over the old input never reappears over the new one's row.
+    var showThreeDsFormatHelp by mutableStateOf(false)
+    var showNdsFormatHelp by mutableStateOf(false)
 
     // Every cleared log starts again from the session header.
     fun resetLog() {
@@ -529,6 +537,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         pendingStart = null
         checkingSpace = false
         singleFileError = null
+        // A format help dialog left open over the old input must
+        // not reappear over the new one's format row.
+        showThreeDsFormatHelp = false
+        showNdsFormatHelp = false
         resetRuntime()
     }
 
@@ -1587,6 +1599,8 @@ fun DecryptScreen(state: DecryptUiState) {
 
     var format by state::format
     var ndsFormat by state::ndsFormat
+    var showThreeDsFormatHelp by state::showThreeDsFormatHelp
+    var showNdsFormatHelp by state::showNdsFormatHelp
     var requestedFormat by state::requestedFormat
     var zipGrouped by state::zipGrouped
 
@@ -1978,6 +1992,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
+                        showHelp = showThreeDsFormatHelp,
+                        onShowHelpChange = { showThreeDsFormatHelp = it },
                     )
                     if (format != OutputFormat.Cia) {
                         Text(
@@ -2014,6 +2030,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
+                        showHelp = showNdsFormatHelp,
+                        onShowHelpChange = { showNdsFormatHelp = it },
                     )
                 }
                 unknownEntries.forEach { entry ->
@@ -2114,6 +2132,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
+                        showHelp = showThreeDsFormatHelp,
+                        onShowHelpChange = { showThreeDsFormatHelp = it },
                     )
                 }
                 if (showNdsRow && inputMode != InputMode.MultiPick) {
@@ -2123,6 +2143,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
+                        showHelp = showNdsFormatHelp,
+                        onShowHelpChange = { showNdsFormatHelp = it },
                     )
                 }
 
@@ -3116,30 +3138,27 @@ private const val TAG = "cia3ds-ui"
 // and the help button all fit the available width on one row they
 // share it -- heading left, selector after it, help at the row's
 // end; otherwise the heading keeps its full wording over the
-// centred selector, as before. The fit is decided from measured
-// widths (the text measurer for the heading, the laid-out sizes
-// of the selector and the help button), never a fixed width
-// guess, so a larger font scale breaks to the stacked layout
-// sooner. Neither measured width depends on the layout chosen --
-// the selector is the same row either way -- so the decision
-// settles instead of flipping back and forth.
+// centred selector, as before. The fit is decided in the single
+// measure pass below -- heading width from the text measurer,
+// selector and help button from measuring them loose, before any
+// heading text is composed -- so the first frame already has its
+// final height and nothing below the heading jumps when the row
+// enters composition. Neither measured width depends on the
+// layout chosen -- the selector is the same row either way -- so
+// the decision settles instead of flipping back and forth, and a
+// larger font scale breaks to the stacked layout sooner.
 @Composable
 private fun FormatSection(
     inlineLabel: String,
     stackedLabel: String,
     help: List<String>,
+    showHelp: Boolean,
+    onShowHelpChange: (Boolean) -> Unit,
     content: @Composable () -> Unit,
 ) {
-    var showHelp by remember { mutableStateOf(false) }
-    // Laid-out widths, captured on the first (stacked) layout and
-    // kept current by onSizeChanged; the help button falls back
-    // to its 48dp touch target until it has been laid out.
-    var selectorWidthPx by remember { mutableIntStateOf(0) }
-    var helpWidthPx by remember { mutableIntStateOf(0) }
     val helpButton: @Composable () -> Unit = {
         IconButton(
-            onClick = { showHelp = true },
-            modifier = Modifier.onSizeChanged { helpWidthPx = it.width },
+            onClick = { onShowHelpChange(true) },
         ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
@@ -3148,56 +3167,68 @@ private fun FormatSection(
             )
         }
     }
-    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer()
+    // Read here, in composition: the measure pass below is not a
+    // composable context, and the heading style is a composition
+    // local.
+    val labelStyle = MaterialTheme.typography.labelLarge
+    SubcomposeLayout(modifier = Modifier.fillMaxWidth()) { constraints ->
+        val maxWidth = constraints.maxWidth
+        // The selector and the help button first, measured loose
+        // at the available width: their widths decide the layout
+        // (the shorter heading's from the text measurer, as the
+        // inline row's fit has always been decided), and neither
+        // depends on the layout chosen, so the decision below
+        // needs no second pass.
+        val selector = subcompose("selector") { content() }.single()
+            .measure(Constraints(maxWidth = maxWidth))
+        val helpButtonPlaceable = subcompose("help") { helpButton() }.single()
+            .measure(Constraints(maxWidth = maxWidth))
         val labelWidthPx = textMeasurer.measure(
             AnnotatedString(inlineLabel),
-            MaterialTheme.typography.labelLarge,
+            labelStyle,
         ).size.width
-        val helpPx = helpWidthPx.takeIf { it > 0 } ?: with(density) { 48.dp.roundToPx() }
-        val fitsInline = selectorWidthPx > 0 &&
-            labelWidthPx + with(density) { 12.dp.roundToPx() } + selectorWidthPx +
-                with(density) { 8.dp.roundToPx() } + helpPx <=
-                    with(density) { maxWidth.roundToPx() }
+        val fitsInline = labelWidthPx + 12.dp.roundToPx() + selector.width +
+            8.dp.roundToPx() + helpButtonPlaceable.width <= maxWidth
         if (fitsInline) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(inlineLabel, style = MaterialTheme.typography.labelLarge)
-                Spacer(Modifier.width(12.dp))
-                Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
-                Spacer(Modifier.weight(1f))
-                helpButton()
+            val label = subcompose("label") {
+                Text(inlineLabel, style = labelStyle)
+            }.single().measure(Constraints(maxWidth = maxWidth))
+            val height = maxOf(label.height, selector.height, helpButtonPlaceable.height)
+            layout(maxWidth, height) {
+                label.placeRelative(0, (height - label.height) / 2)
+                selector.placeRelative(
+                    label.width + 12.dp.roundToPx(),
+                    (height - selector.height) / 2,
+                )
+                helpButtonPlaceable.placeRelative(
+                    maxWidth - helpButtonPlaceable.width,
+                    (height - helpButtonPlaceable.height) / 2,
+                )
             }
         } else {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stackedLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.weight(1f),
-                    )
-                    helpButton()
-                }
-                Box(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
-                }
+            val label = subcompose("label") {
+                Text(stackedLabel, style = labelStyle)
+            }.single().measure(
+                Constraints(maxWidth = (maxWidth - helpButtonPlaceable.width).coerceAtLeast(0)),
+            )
+            val headingHeight = maxOf(label.height, helpButtonPlaceable.height)
+            val selectorY = headingHeight + 4.dp.roundToPx()
+            layout(maxWidth, selectorY + selector.height) {
+                label.placeRelative(0, (headingHeight - label.height) / 2)
+                helpButtonPlaceable.placeRelative(
+                    maxWidth - helpButtonPlaceable.width,
+                    (headingHeight - helpButtonPlaceable.height) / 2,
+                )
+                selector.placeRelative((maxWidth - selector.width) / 2, selectorY)
             }
         }
     }
     if (showHelp) {
         AlertDialog(
-            onDismissRequest = { showHelp = false },
+            onDismissRequest = { onShowHelpChange(false) },
             confirmButton = {
-                TextButton(onClick = { showHelp = false }) { Text(stringResource(android.R.string.ok)) }
+                TextButton(onClick = { onShowHelpChange(false) }) { Text(stringResource(android.R.string.ok)) }
             },
             title = { Text(stackedLabel) },
             text = {
@@ -3219,6 +3250,8 @@ private fun ThreeDsFormatRow(
     format: OutputFormat,
     onFormatChange: (OutputFormat) -> Unit,
     enabled: Boolean,
+    showHelp: Boolean,
+    onShowHelpChange: (Boolean) -> Unit,
 ) {
     FormatSection(
         inlineLabel = inlineLabel,
@@ -3228,6 +3261,8 @@ private fun ThreeDsFormatRow(
             stringResource(R.string.format_desc_cci),
             stringResource(R.string.format_desc_3ds),
         ),
+        showHelp = showHelp,
+        onShowHelpChange = onShowHelpChange,
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutputFormat.entries.forEach { f ->
@@ -3252,15 +3287,18 @@ private fun NdsFormatRow(
     ndsFormat: NdsOutputFormat,
     onFormatChange: (NdsOutputFormat) -> Unit,
     enabled: Boolean,
+    showHelp: Boolean,
+    onShowHelpChange: (Boolean) -> Unit,
 ) {
     FormatSection(
         inlineLabel = inlineLabel,
         stackedLabel = stackedLabel,
         help = listOf(
-            stringResource(R.string.format_desc_nds_decrypted, "nds"),
-            stringResource(R.string.format_desc_nds_decrypted, "dsi"),
+            stringResource(R.string.format_desc_nds),
             stringResource(R.string.format_desc_nds_trim_help),
         ),
+        showHelp = showHelp,
+        onShowHelpChange = onShowHelpChange,
     ) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),

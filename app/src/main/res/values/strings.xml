@@ -51,7 +51,7 @@
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
-    <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
+    <string name="format_desc_nds">.nds / .dsi: secure area and DSi modcrypt decrypted where present. Both are the same file; only the extension differs. For emulators and editing.</string>
     <string name="nds_trim">Trim</string>
     <string name="format_desc_nds_trim_help">Trim: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
     <string name="format_help">What do these formats mean?</string>
