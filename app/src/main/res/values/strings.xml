@@ -26,6 +26,7 @@
     <string name="space_low_error">Not enough free space before decrypt: input %1$s, estimated need %2$s, available %3$s.</string>
     <string name="space_low_continue">Continue</string>
     <string name="space_low_cancel">Cancel</string>
+    <string name="space_checking">Checking free space…</string>
 
     <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 

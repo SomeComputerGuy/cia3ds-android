@@ -232,6 +232,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // cached preview instead.
     var singlePreviewFetched by mutableStateOf(false)
     private var singleSniffJob: Job? = null
+    // The zip settle scan (and its single-entry retry) and the
+    // multi-pick settle scan, kept like singleSniffJob so a new
+    // input cancels a superseded scan outright instead of leaving
+    // it extracting/sniffing entries the user has moved on from.
+    private var zipScanJob: Job? = null
+    private var multiPickScanJob: Job? = null
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
@@ -499,6 +505,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        zipScanJob?.cancel()
+        zipScanJob = null
+        multiPickScanJob?.cancel()
+        multiPickScanJob = null
         singleFileUri = null
         singleFileName = null
         singleFileSize = -1L
@@ -1131,7 +1141,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startZipScan(uri: Uri) {
         val scanGeneration = inputGeneration
         zipScanning = true
-        viewModelScope.launch {
+        zipScanJob?.cancel()
+        zipScanJob = viewModelScope.launch {
             try {
                 val entries = withContext(Dispatchers.IO) { scanSettledZip(appContext, uri) }
                 if (inputGeneration == scanGeneration) {
@@ -1163,7 +1174,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startMultiPickScan(uris: List<Uri>) {
         val scanGeneration = inputGeneration
         multiPickScanning = true
-        viewModelScope.launch {
+        multiPickScanJob?.cancel()
+        multiPickScanJob = viewModelScope.launch {
             try {
                 val (entries, skipped) = withContext(Dispatchers.IO) {
                     // One provider query per Uri for name+size (see
@@ -1329,7 +1341,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val zipUri = pickedZipUri ?: return
         val retryGeneration = inputGeneration
         zipScanning = true
-        viewModelScope.launch {
+        zipScanJob?.cancel()
+        zipScanJob = viewModelScope.launch {
             try {
                 val verdict = withContext(Dispatchers.IO) {
                     settleZipEntryVerdict(appContext, zipUri, entry)
@@ -1800,8 +1813,16 @@ fun DecryptScreen(state: DecryptUiState) {
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
+        // A zip whose scan finished with no entries (nothing
+        // convertible, or the scan failed) has no input a format
+        // row could describe: neither row shows for it, and it is
+        // not unsettled either -- the error tile above already
+        // says what happened, with no retry to offer.
+        val zipEmptyAfterScan =
+            inputMode == InputMode.Zip && !zipScanning && zipEntryCount == 0
         val showNdsRow = if (isBatch) batchHasNds else state.isNds()
-        val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
+        val showThreeDsRow =
+            if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled && !zipEmptyAfterScan
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
@@ -2743,6 +2764,11 @@ private fun JobActionBar(
             fill = 0f,
             fillColor = scheme.primary,
             label = when {
+                // The output is picked and its space preflight is
+                // still running (canStart already greys the pill
+                // out): say so instead of sitting on the start
+                // label, as the detecting/unsettled labels do.
+                state.checkingSpace -> stringResource(R.string.space_checking)
                 singleDetecting -> stringResource(R.string.nds_format_detecting)
                 singleUnsettled -> stringResource(R.string.nds_format_unsettled)
                 // No tile exists while the multi-pick settle scan
@@ -3046,8 +3072,23 @@ private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> 
             null, null, null,
         )?.use { cursor ->
             if (cursor.moveToFirst()) {
-                val name = cursor.getString(0)
-                val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+                // Each column resolved on its own: a provider
+                // without SIZE (or without DISPLAY_NAME) reports
+                // -1 for the missing one, and the other value
+                // must survive -- reading by position would throw
+                // for the missing column and lose both.
+                val nameIndex = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                )
+                val sizeIndex = cursor.getColumnIndex(
+                    DocumentsContract.Document.COLUMN_SIZE,
+                )
+                val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                    cursor.getLong(sizeIndex)
+                } else {
+                    -1L
+                }
                 name to (size.takeIf { it > 0 } ?: -1L)
             } else {
                 null to -1L
