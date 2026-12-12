@@ -307,16 +307,21 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
 
     struct NdsModcryptArea areas[2] = {};
     if (wants & NDS_SNIFF_WANT_MODCRYPT) {
-        if (out.dsi_area_missing) {
-            /* DS-mode dump: the modcrypt areas lie in the DSi area this
-             * file does not hold, so no detect ran and there is no
-             * state to report. Leave modcrypt at its UNCHECKED default
-             * (not NONE, which means a checked "no areas"); the
-             * dsi_area_missing=1 info line tells callers why. */
-            out.modcrypt = NDS_MODCRYPT_STATE_UNCHECKED;
-        } else if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
-            /* Checked: a non-DSi ROM, or a DSi one with no areas. */
+        if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
+            /* Checked: a non-DSi ROM, or a DSi one with no areas --
+             * header 0x1C bit1 clear, or set with both descriptors at
+             * 0x220 zero. This verdict comes from the header alone
+             * (already read in full above), so it stands even on a
+             * DS-mode dump. */
             out.modcrypt = NDS_MODCRYPT_STATE_NONE;
+        } else if (out.dsi_area_missing) {
+            /* DS-mode dump with areas in its header: those areas lie
+             * in the DSi area this file does not hold, so no detect
+             * ran and there is no state to report. Leave modcrypt at
+             * its UNCHECKED default (not NONE, which means a checked
+             * "no areas"); the dsi_area_missing=1 info line tells
+             * callers why. */
+            out.modcrypt = NDS_MODCRYPT_STATE_UNCHECKED;
         } else {
             /* The header's SHA1-HMAC digests of the decrypted ARM9i/ARM7i
              * binaries say which state the areas are in; digests matching
@@ -436,9 +441,9 @@ std::string nds_format_info(const NdsInfo &info) {
     /* Only truncated ROMs carry the key, so a complete ROM's info
      * text is unchanged. */
     if (info.truncated) out += "\ntruncated=1";
-    /* Likewise only a DS-mode dump carries this key, so info
-     * consumers can tell its not-checked modcrypt from a ROM whose
-     * detect found no areas. */
+    /* Likewise only a DS-mode dump carries this key (its modcrypt
+     * was not checked for want of areas in the file, or was checked
+     * from the header alone and found none). */
     if (info.dsi_area_missing) out += "\ndsi_area_missing=1";
     return out;
 }
@@ -525,12 +530,18 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
         emit("ERR: file is truncated inside the secure area");
         return 23;
     }
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
+        info.modcrypt == NDS_MODCRYPT_STATE_NONE) {
+        emit("ERR: this ROM has no modcrypt areas");
+        return 21;
+    }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) && info.dsi_area_missing) {
         /* A DS-mode dump holds no DSi area, so the modcrypt areas are
          * not in this file to toggle (the sniff left the state
-         * UNCHECKED for exactly that reason): 21, like the other
-         * op-not-applicable refusals here, rather than the not-checked
-         * refusal below. */
+         * UNCHECKED for exactly that reason; a header-proven
+         * no-areas ROM was already refused above): 21, like the
+         * other op-not-applicable refusals here, rather than the
+         * not-checked refusal below. */
         emit("ERR: DSi area missing (DS-mode dump); the modcrypt areas "
              "are not in this file");
         return 21;
@@ -542,11 +553,6 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
          * verdict would misreport a caller error as a ROM property.
          * 21, like the invalid-ops refusal above. */
         emit("ERR: modcrypt state was not checked for this input");
-        return 21;
-    }
-    if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
-        info.modcrypt == NDS_MODCRYPT_STATE_NONE) {
-        emit("ERR: this ROM has no modcrypt areas");
         return 21;
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&

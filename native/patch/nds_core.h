@@ -58,9 +58,11 @@ struct NdsInfo {
      * used size fits, so the DSi area (ARM9i/ARM7i -- the modcrypt
      * areas) is not in this file at all. The sniff then folds used_size
      * and trim_size back to the 0x80 size (plus the Download Play
-     * signature block when present) and leaves modcrypt UNCHECKED: no
-     * detect ran on areas this file does not hold, so NONE (checked:
-     * no areas) would misreport it; process logs the fallback and
+     * signature block when present) and leaves modcrypt UNCHECKED when
+     * the header describes areas (a checked "no areas" verdict, NONE,
+     * comes first when the header alone proves there are none: 0x1C
+     * bit1 clear, or set with both descriptors zero); no detect ran
+     * on areas this file does not hold. Process logs the fallback and
      * refuses a modcrypt op on such a dump. */
     bool dsi_area_missing = false;
     /* True when the sniff stopped before judging the secure/modcrypt
@@ -106,7 +108,9 @@ enum NdsSniffWants {
  * unitcode-2 ROM whose 0x210 total size runs past the file while its
  * 0x80 NDS used size fits is a DS-mode dump: the sniff returns it
  * complete at the 0x80 size with dsi_area_missing set (and modcrypt
- * UNCHECKED when wanted; see the field). The info previews pass both
+ * UNCHECKED when wanted and the header describes areas, or the
+ * checked NONE when the header alone proves there are none; see the
+ * field). The info previews pass both
  * wants; a process entry passes NDS_SNIFF_WANT_MODCRYPT only with
  * the modcrypt ops bit, so a job that will not toggle the areas pays
  * no AES+SHA1 pass (and no banner read) and out.modcrypt stays
