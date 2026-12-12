@@ -3,7 +3,6 @@ package io.github.cia3ds.jni
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
@@ -25,6 +24,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Locale
 
@@ -299,45 +299,32 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
-    // The provider-reported size of a picked input, handed to
-    // nativeProcessNds as its pipe-staging progress hint: a
-    // pipe-backed (non-regular) fd carries no size fstat can read,
-    // so the staging leg has no denominator unless the provider's
-    // OpenableColumns.SIZE supplies one. -1 when the provider
-    // reports no size (or the query fails): native then posts no
-    // staging percentage at all instead of inventing movement for a
-    // stream of unknown length. A hint only -- native never checks
-    // the streamed byte count against it, so a provider whose size
-    // drifted cannot fail a good copy. Callers run this on IO.
-    private fun inputSizeHint(input: Uri): Long {
-        val queried = try {
-            appCtx.contentResolver.query(
-                input, arrayOf(OpenableColumns.SIZE), null, null, null,
-            )?.use { cursor ->
-                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
-                    cursor.getLong(index)
-                } else {
-                    -1L
-                }
-            }
-        } catch (t: CancellationException) {
-            throw t
-        } catch (t: Throwable) {
-            null
-        }
-        return queried?.takeIf { it > 0 } ?: -1L
-    }
-
+    // inputSizeBytes is the size the caller already knows for this
+    // input (the BatchItem's inputSizeBytes: the pick-time provider
+    // query for a direct file, the archive entry's recorded size
+    // for an archive item), handed to nativeProcessNds as its
+    // pipe-staging progress hint: a pipe-backed (non-regular) fd
+    // carries no size fstat can read, so the staging leg has no
+    // denominator unless a known size supplies one. -1 (or any
+    // non-positive value) means unknown: native then posts no
+    // staging percentage at all instead of inventing movement for
+    // a stream of unknown length. A hint only -- native never
+    // checks the streamed byte count against it, so a size that
+    // drifted cannot fail a good copy, and a regular file (an
+    // extracted archive temp, say) never consults it at all.
+    // Re-querying the provider here, per item, would only repeat
+    // the pick's query -- and answer nothing at all for a file://
+    // archive temp no provider serves.
     private suspend fun processNds(
         input: Uri,
         output: Uri,
         ops: Int,
         originalName: String,
+        inputSizeBytes: Long = -1L,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
     ): DecryptResult {
-        val sizeHint = inputSizeHint(input)
+        val sizeHint = inputSizeBytes.takeIf { it > 0 } ?: -1L
         return runNative(
             input = input,
             output = output,
@@ -376,8 +363,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
         output: Uri,
         ops: Int,
         originalName: String,
+        // The caller-known input size for native's pipe-staging
+        // progress hint (see processNds): the batch service passes
+        // its item's inputSizeBytes, -1 when no size is known.
+        inputSizeBytes: Long = -1L,
     ): Flow<DecryptUpdate> = engineFlow { progressEmit, logEmit ->
-        processNds(input, output, ops, originalName, progressEmit, logEmit)
+        processNds(input, output, ops, originalName, inputSizeBytes, progressEmit, logEmit)
     }
 
     // Runs one blocking native job on an IO thread. Cancelling the
@@ -599,13 +590,25 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 return
             }
             val tmp = File(target.parentFile, SEEDDB_TMP_NAME)
-            tmp.writeBytes(asset)
-            if (!tmp.renameTo(target)) {
-                // Rename is atomic on this filesystem; only if it
-                // refuses do we fall back to copying in place,
-                // still under the lock, and drop the staging file.
-                runCatching { tmp.copyTo(target, overwrite = true) }
+            // A failed install fails the caller, exactly as a
+            // failed primary write above it always has: no
+            // in-place copy fallback (it would break the
+            // never-half-written guarantee the temp plus rename
+            // exists for -- the sibling writeCachedSeed in
+            // SeedFetcher throws on rename failure for the same
+            // reason), the staging file is dropped, and
+            // seedDbEnsured is set only once the rename has put
+            // the complete file in place, so a later call retries
+            // the setup instead of trusting the flag over a
+            // wrong-or-absent database.
+            try {
+                tmp.writeBytes(asset)
+                if (!tmp.renameTo(target)) {
+                    throw IOException("could not install seeddb.bin")
+                }
+            } catch (t: Throwable) {
                 runCatching { tmp.delete() }
+                throw t
             }
             seedDbEnsured = true
             // Take back the pre-move home: seeddb.bin used to live

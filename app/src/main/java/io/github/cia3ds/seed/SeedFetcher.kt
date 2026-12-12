@@ -12,6 +12,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -65,7 +66,11 @@ class SeedFetcher(private val appCtx: Context) {
                 // read at all.
                 val cachedLength = cached.length()
                 val cachedBytes: ByteArray? = try {
-                    cached.readBytes()
+                    // Capped at 17 like the CDN read below: the
+                    // only legal cache sizes are 16 and 0, and one
+                    // byte past 16 settles "corrupt" without ever
+                    // materialising a whole oversized file.
+                    cached.inputStream().use { it.readAtMost(17) }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     null
@@ -127,7 +132,20 @@ class SeedFetcher(private val appCtx: Context) {
                         val code = conn.responseCode
                         when (code) {
                             200 -> {
-                                val bytes = conn.inputStream.use { it.readBytes() }
+                                // Read at most 17 bytes, never to
+                                // EOF: a seed is exactly 16 bytes,
+                                // so a 17th byte already proves an
+                                // oversized body (an error page, a
+                                // captive portal) that the size
+                                // judge below rejects -- without
+                                // allocating however large a body
+                                // the host sends, and without a
+                                // slow drip of body bytes keeping
+                                // this read (and the user's Stop,
+                                // polled only between countries)
+                                // waiting past the bytes a seed
+                                // could ever need.
+                                val bytes = conn.inputStream.use { it.readAtMost(17) }
                                 if (bytes.size == 16) {
                                     log("seed: got per-title seed from CDN ($country)")
                                     // Caching is best-effort and its
@@ -196,6 +214,25 @@ class SeedFetcher(private val appCtx: Context) {
             }
             null
         }
+
+    // Reads at most limit bytes, stopping at EOF: a short array
+    // (possibly empty) when the stream ends first, exactly limit
+    // bytes when it does not. The seed reads pass 17 -- one past
+    // the only legal size -- so the size judge tells a complete
+    // 16-byte seed from both a truncated stream and an oversized
+    // one while never reading, or allocating, past the cap. Hand
+    // looped rather than readNBytes: that is not on every API
+    // level this app runs on (minSdk 24).
+    private fun InputStream.readAtMost(limit: Int): ByteArray {
+        val buf = ByteArray(limit)
+        var off = 0
+        while (off < limit) {
+            val n = read(buf, off, limit - off)
+            if (n < 0) break
+            off += n
+        }
+        return if (off == limit) buf else buf.copyOf(off)
+    }
 
     // Writes one cached seed by writing a temp file in the seeds
     // dir and renaming it over the cache file, the way
