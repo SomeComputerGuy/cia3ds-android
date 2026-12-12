@@ -44,7 +44,7 @@ const val EXTRA_COPY_MULTIPLIER = 1.0
 // already-decrypted conversion skips the region pass entirely.
 // Measured with the host driver on real dumps (direct fd, no
 // staging copy) the work dir peaks at 2.0x the input for the
-// 3DS rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
+// makerom rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
 // already-decrypted conversion; the NCSD streaming rebuild peaks
 // at the same 2.0x direct-fd: same partitions + one partition's
 // regions), so cache 2.0x + destination output 1.0x = 3.0 covers
@@ -61,15 +61,17 @@ const val EXTRA_COPY_MULTIPLIER = 1.0
 // too whenever an op applies, and the pipe stage is that same
 // copy), and the TWL base already counts the staged CIA beside
 // the extracted SRL, so charging it again there would double-count
-// the same bytes. zipTemp is the extracted-zip-temp copy at the
-// pre-extract peak: it exists alongside the whole job peak (the
+// the same bytes. zipTemp is the extracted-entry temp copy at the
+// pre-extract peak (a zip entry's temp, or any archive entry's
+// staged temp): it exists alongside the whole job peak (the
 // native side stages its own copy from it where it stages at
 // all), so it adds +1.0x in every branch -- false once that temp
 // already exists (its bytes are already out of the free-space
 // total). spaceChargeBytes splits that total per volume (see
 // below); the split sums back to the multiplier, so a job whose
 // staging and destination share one volume is charged exactly the
-// multiplier as before.
+// multiplier as before (plus any stagedArchiveBytes the caller
+// passes, which rides on the cache side on top of the split).
 fun spaceHeadroomMultiplier(
     isNds: Boolean,
     isTwlCia: Boolean = false,
@@ -116,20 +118,26 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts (region files and, after makerom, the
 // partitions are freed as consumed, so they are not on top of
-// that peak), plus the zip temp at the pre-extract peak and the
-// pipe-staged input copy where needsStaging (cache copies,
-// already inside that rest). A negative input size is the
-// unknown sentinel (the provider reported no size): it charges
-// nothing, so the check reads Unknown and proceeds -- never a
-// fabricated 0-byte input the gate would pass as measured.
+// that peak), plus the extracted-entry temp when zipTemp and
+// the pipe-staged input copy where needsStaging (cache copies,
+// already inside that rest), plus stagedArchiveBytes when the
+// caller staged its archive to a cache file to read it (the
+// stage copy's real length, on the cache side on top of the
+// split). A negative input size is the unknown sentinel (the
+// provider reported no size): it charges nothing for the input,
+// so the check reads Unknown and proceeds -- never a fabricated
+// 0-byte input the gate would pass as measured; a staged length
+// is a measured copy either way, so it still charges.
 fun spaceChargeBytes(
     inputSizeBytes: Long,
     isNds: Boolean,
     isTwlCia: Boolean = false,
     needsStaging: Boolean = false,
     zipTemp: Boolean = false,
+    stagedArchiveBytes: Long = 0L,
 ): Pair<Long, Long> {
-    if (inputSizeBytes < 0L) return 0L to 0L
+    val staged = stagedArchiveBytes.coerceAtLeast(0L)
+    if (inputSizeBytes < 0L) return staged to 0L
     val totalNeededBytes = spaceNeededBytes(
         inputSizeBytes,
         spaceHeadroomMultiplier(
@@ -140,7 +148,7 @@ fun spaceChargeBytes(
         ),
     )
     val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes).coerceAtLeast(0L)
-    return (totalNeededBytes - destNeededBytes) to destNeededBytes
+    return (totalNeededBytes - destNeededBytes + staged) to destNeededBytes
 }
 
 // One volume's free bytes and filesystem id (statvfs f_fsid, null
@@ -156,7 +164,7 @@ private fun fsidOf(path: String): Long? =
 // and post-sniff for every item -- reuses the same resolution
 // instead of paying it per check or per item. Checking is then
 // just arithmetic on the snapshot. The snapshots go stale only
-// where bytes move: a zip extraction writes its temp into the
+// where bytes move: an archive extraction writes its temp into the
 // cache volume, each finished item's output shrinks the
 // destination, and each item's temp deletion frees cache again.
 // refreshed(uri) re-reads both: the cache side is a local path, so
@@ -171,7 +179,7 @@ private fun fsidOf(path: String): Long? =
 // taken back (deleted), so re-opening an earlier item's output
 // would fail and the stale destination snapshot would silently
 // survive the batch. A refresh that changed only the cache side
-// (a zip extraction wrote only its temp there; the destination
+// (an archive extraction wrote only its temp there; the destination
 // snapshot cannot have moved) uses refreshedCache() instead of
 // re-opening the destination at all. The service refreshes the
 // cache side after an extract and both sides at an item's first

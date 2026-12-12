@@ -28,7 +28,7 @@
     <string name="space_low_cancel">Cancel</string>
     <string name="space_checking">Checking free space…</string>
 
-    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
+    <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file).</string>
 
     <string name="single_pick">Choose a file</string>
     <string name="add_files">Add files</string>
@@ -36,13 +36,13 @@
     <string name="already_in_list">Already in the list: %1$s</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or a .zip containing them.</string>
-    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip file.</string>
+    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file) containing them.</string>
+    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file).</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
     <string name="single_done_trimmed">Done. Decrypted and trimmed file ready.</string>
-    <string name="status_extracting_zip">Extracting from zip…</string>
+    <string name="status_extracting_archive">Extracting from archive…</string>
     <string name="single_cancelled">Cancelled.</string>
     <string name="log_cancelled_by_user">Cancelled by user.</string>
     <string name="single_format_fallback">Saved as .cia (cannot rebuild as .%1$s for this title type).</string>
@@ -61,21 +61,32 @@
     <string name="format_help">What do these formats mean?</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
-    <string name="batch_zip_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this zip.</string>
-    <string name="batch_zip_scan_failed">Could not read this zip file.</string>
+    <string name="batch_archive_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this archive.</string>
+    <string name="archive_refused_encrypted">This archive is password-protected. Encrypted archives are not supported; extract it on a computer first.</string>
+    <string name="archive_refused_multi_volume">Multi-part archives are not supported. Join the parts into one archive (or extract on a computer) and pick that.</string>
+    <string name="archive_refused_dictionary_too_large">This archive needs about %1$d MiB of memory to unpack (its compression dictionary); this device allows %2$d MiB. Re-pack it with a smaller dictionary.</string>
+    <string name="archive_refused_dictionary_too_large_unknown">This archive needs too much memory to unpack (its compression dictionary). Re-pack it with a smaller dictionary.</string>
+    <string name="archive_refused_damaged">This archive is damaged or incomplete.</string>
+    <string name="archive_refused_too_many_entries">This archive has too many files in it.</string>
+    <string name="archive_refused_entry_too_large">A file inside this archive is too large.</string>
+    <string name="archive_refused_unsupported">This archive\'s format or compression method is not supported.</string>
+    <string name="archive_refused_unreadable">Could not read this archive file.</string>
+    <string name="archive_refused_not_enough_space">Not enough free space in the cache to unpack this archive. Free space, or pick the archive from device storage.</string>
+    <string name="archive_prep_output_failed">Output could not be created.</string>
+    <string name="archive_prep_grouped_folder_failed">Could not create the grouped output folder \'%1$s\'. Choose \'No folder\' for Archive output and try again.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
-    <string name="batch_zip_output_label">ZIP output</string>
-    <string name="batch_zip_flat">No folder</string>
-    <string name="batch_zip_grouped">Grouped</string>
-    <string name="batch_zip_flat_help">Files go directly into the folder you pick.</string>
-    <string name="batch_zip_grouped_help">Files go into a new subfolder named after the .zip.</string>
+    <string name="batch_archive_output_label">Archive output</string>
+    <string name="batch_archive_flat">No folder</string>
+    <string name="batch_archive_grouped">Grouped</string>
+    <string name="batch_archive_flat_help">Files go directly into the folder you pick.</string>
+    <string name="batch_archive_grouped_help">Files go into a new subfolder named after the archive.</string>
     <string name="batch_running">%1$d / %2$d · %3$d%% · %4$s</string>
     <string name="batch_preparing">Preparing files…</string>
     <string name="batch_cancel">Cancel</string>
     <string name="batch_format_fallback_warning">Non-game files (DLC, patches, system) will be saved as .cia regardless of the selected format.</string>
-    <string name="batch_format_unsettled_all">Could not tell whether any file in this zip is 3DS or NDS, so decrypting is not available.</string>
+    <string name="batch_format_unsettled_all">Could not tell whether any file in this archive is 3DS or NDS, so decrypting is not available.</string>
     <string name="batch_format_unsettled_some">Some files could not be identified yet; they will be checked again before decrypting, and skipped if that fails.</string>
     <string name="nds_format_detecting">Detecting file type…</string>
     <string name="nds_format_unsettled">Could not tell whether this file is 3DS or NDS, so decrypting is not available.</string>
@@ -83,7 +94,7 @@
     <string name="batch_done_summary">Done: %1$d ok / %2$d skipped / %3$d failed</string>
     <string name="multi_pick_no_convertible">None of the picked files can be converted.</string>
     <string name="multi_pick_scan_failed">Could not read the picked files.</string>
-    <string name="multi_pick_skipped_zip_reason">Skipped — pick a .zip on its own instead.</string>
+    <string name="multi_pick_skipped_archive_reason">Skipped — pick an archive on its own instead.</string>
     <string name="multi_pick_skipped_unsupported_reason">Skipped — isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl file.</string>
     <string name="multi_pick_verdict_unsettled">Not identified yet</string>
     <string name="multi_pick_unsettled_all">Could not tell what type any picked file is, so decrypting is not available.</string>
@@ -98,6 +109,10 @@
     <string name="about_license_hide">Hide license details</string>
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0) — this app, ndstool, libblz</string>
     <string name="about_license_mit">MIT License</string>
+    <string name="about_license_libarchive">libarchive (BSD-2-Clause; a few parts public domain, CC0 or BSD-3, see the license text)</string>
+    <string name="about_license_liblzma">liblzma / xz (0BSD)</string>
+    <string name="about_license_zstd">zstd (BSD-3-Clause)</string>
+    <string name="about_license_bzip2">bzip2 (bzip2 licence)</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
     <string name="about_license_project_ctr">ctrtool, makerom (Project_CTR) — MIT License</string>
     <string name="about_license_libyaml">libyaml — MIT License</string>
@@ -110,11 +125,10 @@
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
     <string name="about_license_third_party_title">Third-party components</string>
-    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
+    <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few parts public domain, CC0 or BSD-3, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_could_not_start">Could not start: %1$s</string>
-    <string name="error_zip_extract_failed">zip extract failed</string>
     <string name="error_batch_no_files_prepared">no files could be prepared</string>
     <string name="error_service_unavailable">decrypt service unavailable</string>
     <string name="error_fg_limit">Android\'s background time limit was reached. Try again later.</string>
@@ -133,8 +147,8 @@
     <string name="notif_text_percent">%1$d%%</string>
     <string name="notif_done_title">Decryption finished</string>
     <string name="notif_done_text">%1$d ok / %2$d skipped / %3$d failed</string>
-    <string name="zip_scanning">Scanning…</string>
-    <plurals name="zip_entries_inside">
+    <string name="archive_scanning">Scanning…</string>
+    <plurals name="archive_entries_inside">
         <item quantity="one">%1$d file inside</item>
         <item quantity="other">%1$d files inside</item>
     </plurals>

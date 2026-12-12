@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.CiaProfileAttempt
 import io.github.cia3ds.jni.DecryptResult
@@ -16,9 +17,12 @@ import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
-import io.github.cia3ds.util.ZipEntryInfo
+import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.isCiaName
-import io.github.cia3ds.util.settleZipEntryVerdict
+import io.github.cia3ds.util.archiveGroupedBaseName
+import io.github.cia3ds.util.settleArchiveEntryVerdictDetailed
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,10 +31,11 @@ import kotlinx.coroutines.ensureActive
 // One supported file from a multi-pick: its uri and name, its size
 // for the space charges, the verdict the pick-time settle stamped
 // on it (Unknown until that settle lands, or when its sniff failed
-// -- batch prep retries those, as it does unsettled zip entries),
-// and the 3DS header profile its tile preview settled, when the
-// preview fetched one (NotTried until then: prep sniffs the file
-// itself rather than re-reading what a preview already settled).
+// -- batch prep retries those, as it does unsettled archive
+// entries), and the 3DS header profile its tile preview settled,
+// when the preview fetched one (NotTried until then: prep sniffs
+// the file itself rather than re-reading what a preview already
+// settled).
 data class MultiPickEntryInfo(
     val uri: Uri,
     val name: String,
@@ -83,7 +88,7 @@ internal data class ListedChild(
     val isDirectory: Boolean,
 )
 
-// The existing grouped folder for a zip in a listing of the output
+// The existing grouped folder for an archive in a listing of the output
 // folder, if one is there. The match ignores case, like every other
 // name comparison in this file (the listings are lowercased): the
 // providers this runs against (FAT/SD via ExternalStorageProvider)
@@ -93,10 +98,10 @@ internal data class ListedChild(
 // matching rule is unit-testable.
 internal fun findGroupedFolderChild(
     children: List<ListedChild>,
-    zipBaseName: String,
+    archiveBaseName: String,
 ): ListedChild? =
     children.firstOrNull {
-        it.isDirectory && it.name.equals(zipBaseName, ignoreCase = true)
+        it.isDirectory && it.name.equals(archiveBaseName, ignoreCase = true)
     }
 
 // The tree uri behind a tree (or tree-child document) uri, and the
@@ -168,7 +173,7 @@ private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
 
-// The one output-naming step of batch prep, shared by the zip and
+// The one output-naming step of batch prep, shared by the archive and
 // multi-pick builders: name from the settled verdict's family,
 // de-duplicated within the batch and against the folder's existing
 // names (lowercased) so a later item never reuses an earlier item's
@@ -202,14 +207,21 @@ private fun createBatchOutputFile(
     return outFile
 }
 
-// Batch prep for a picked zip or a multi-pick of direct files:
+// Batch prep for an archive: the items created, one per entry --
+// entries prep cannot hand over ride along as prep-failure items
+// (see buildBatchItemsForArchive below), never dropped unnamed.
+data class ArchiveBatchPrep(
+    val items: List<BatchItem>,
+)
+
+// Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
 // folder -- except an entry the settled verdict (and, for a
 // direct file, its sniffed 3DS profile) already decides is an
 // already-decrypted no-op, which gets no file and a null
 // output -- named from the entry's settled verdict, and hands
 // the service one BatchItem per entry. The service later
-// extracts each zip entry (extractZipEntryToTemp, the same
+// extracts each archive entry (extractArchiveEntryToTemp, the same
 // extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
 // authoritatively only for a prefix-settled verdict. An entry
@@ -224,29 +236,37 @@ private fun createBatchOutputFile(
 // left in the user's folder looking like a real decrypt. A grouped
 // subdirectory created here is deleted too once empty.
 
-suspend fun buildBatchItemsForZip(
+suspend fun buildBatchItemsForArchive(
     ctx: Context,
-    zipUri: Uri,
-    zipName: String,
-    entries: List<ZipEntryInfo>,
+    archiveUri: Uri,
+    archiveName: String,
+    entries: List<ArchiveEntryInfo>,
     outDir: DocumentFile,
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
-    zipGrouped: Boolean,
+    archiveGrouped: Boolean,
     template: String,
-): List<BatchItem> {
-    val zipBaseName = zipName.substringBeforeLast('.').ifBlank { "archive" }
+    session: StagedArchiveSession? = null,
+): ArchiveBatchPrep {
+    val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
+    // The pick's one staged copy: the caller's session settles
+    // this prep's retries off the same stage its scan made, and
+    // rides on the created items into the service job. A
+    // caller-supplied session is not closed here (its owner
+    // deletes it with the pick / at job end); a local one serves
+    // this prep alone and is closed below.
+    val ownedSession = session ?: StagedArchiveSession()
     try {
-        val targetDir: DocumentFile = if (zipGrouped) {
+        val targetDir: DocumentFile = if (archiveGrouped) {
             // Reuse an existing grouped folder found in the same
             // one-query listing of outDir: findFile would list outDir
             // again with a resolver query per child. The findFile
             // fallback covers a folder listChildren cannot query.
             val children = listChildren(ctx, outDir)
             val existingDir = children
-                ?.let { findGroupedFolderChild(it, zipBaseName) }
+                ?.let { findGroupedFolderChild(it, archiveBaseName) }
                 ?.let { child ->
                     val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
                     val childUri =
@@ -266,29 +286,38 @@ suspend fun buildBatchItemsForZip(
                     // "Games" on a case-insensitive provider).
                     outDir.listFiles().firstOrNull {
                         it.isDirectory &&
-                            it.name?.equals(zipBaseName, ignoreCase = true) == true
+                            it.name?.equals(archiveBaseName, ignoreCase = true) == true
                     }
                 } else {
                     null
                 }
             foundDir
-                ?: outDir.createDirectory(zipBaseName)?.also { createdDir = it }
+                ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
                 // No grouped folder and none could be created:
                 // every entry is recorded as a prep failure (see
                 // the settle/create failures in the loop below)
                 // instead of the whole batch vanishing here.
-                ?: return entries.map { entry ->
-                    val entryFileName = entry.name.substringAfterLast('/')
-                    BatchItem(
-                        source = BatchSource.ZipEntry(zipUri, entry.name, entry.index),
-                        output = null,
-                        displayName = "$zipName / $entryFileName",
-                        inputSizeBytes = entry.size,
-                        verdict = entry.verdict,
-                        isCia = entry.name.isCiaName(),
-                        prepFailure = DecryptResult.Failure("could not create output folder"),
-                    )
-                }
+                ?: return ArchiveBatchPrep(
+                    entries.map { entry ->
+                        val entryFileName = entry.name.substringAfterLast('/')
+                        BatchItem(
+                            source = BatchSource.ArchiveEntry(
+                                archiveUri, archiveName, entry.name, entry.index, entry.kind,
+                                session = ownedSession,
+                            ),
+                            output = null,
+                            displayName = "$archiveName / $entryFileName",
+                            inputSizeBytes = entry.size,
+                            verdict = entry.verdict,
+                            isCia = entry.name.isCiaName(),
+                            prepFailure = DecryptResult.Failure(
+                                ctx.getString(
+                                    R.string.archive_prep_grouped_folder_failed, archiveBaseName,
+                                ),
+                            ),
+                        )
+                    },
+                )
         } else {
             outDir
         }
@@ -311,26 +340,41 @@ suspend fun buildBatchItemsForZip(
             // settle is retried here by sniffing its extracted entry
             // first, so the created file's extension always matches the
             // family the service will dispatch. An entry whose settling
-            // sniff fails gets no output under a guessed name: it
-            // rides along as a prep-failure item (output null,
-            // prepFailure set) the service records failed without
-            // running, so the entry is named and counted like any
-            // other failed item instead of vanishing from the batch.
+            // extraction refused (or whose sniff fails) gets no
+            // output under a guessed name: it rides along as a
+            // prep-failure item (output null, prepFailure set)
+            // the service records failed without running, so the
+            // entry is named and counted like any other failed
+            // item instead of vanishing from the batch. The
+            // failure carries the settling extraction's plain
+            // refusal text when it refused, so the recorded
+            // reason names the cause.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                verdict = settleZipEntryVerdict(ctx, zipUri, entry)
+                val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, ownedSession)
+                verdict = settled.verdict
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
                     out.add(
                         BatchItem(
-                            source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                            source = BatchSource.ArchiveEntry(
+                                archiveUri, archiveName, entryName, entry.index, entry.kind,
+                                session = ownedSession,
+                            ),
                             output = null,
-                            displayName = "$zipName / $entryFileName",
+                            displayName = "$archiveName / $entryFileName",
                             inputSizeBytes = entry.size,
                             verdict = verdict,
                             isCia = entryName.isCiaName(),
-                            prepFailure = DecryptResult.Failure("could not identify file type"),
-                        )
+                            prepFailure = DecryptResult.Failure(
+                                settled.refused?.let { refused ->
+                                    archiveRefusalText(
+                                        ctx, refused.reason, refused.neededBytes, refused.limitBytes,
+                                    )
+                                } ?: "could not identify file type",
+                            ),
+                            stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+                        ),
                     )
                     continue
                 }
@@ -348,12 +392,16 @@ suspend fun buildBatchItemsForZip(
             if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, null)) {
                 out.add(
                     BatchItem(
-                        source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                        source = BatchSource.ArchiveEntry(
+                            archiveUri, archiveName, entryName, entry.index, entry.kind,
+                            session = ownedSession,
+                        ),
                         output = null,
-                        displayName = "$zipName / $entryFileName",
+                        displayName = "$archiveName / $entryFileName",
                         inputSizeBytes = entry.size,
                         verdict = verdict,
                         isCia = entryName.isCiaName(),
+                        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
                     )
                 )
                 continue
@@ -375,14 +423,20 @@ suspend fun buildBatchItemsForZip(
                 Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
                 out.add(
                     BatchItem(
-                        source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                        source = BatchSource.ArchiveEntry(
+                            archiveUri, archiveName, entryName, entry.index, entry.kind,
+                            session = ownedSession,
+                        ),
                         output = null,
-                        displayName = "$zipName / $entryFileName",
+                        displayName = "$archiveName / $entryFileName",
                         inputSizeBytes = entry.size,
                         verdict = verdict,
                         isCia = entryName.isCiaName(),
-                        prepFailure = DecryptResult.Failure("could not create output file"),
-                    )
+                        prepFailure = DecryptResult.Failure(
+                            ctx.getString(R.string.archive_prep_output_failed),
+                        ),
+                        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+                    ),
                 )
                 continue
             }
@@ -390,12 +444,26 @@ suspend fun buildBatchItemsForZip(
             createdFiles += outFile
             out.add(
                 BatchItem(
-                    source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                    source = BatchSource.ArchiveEntry(
+                        archiveUri, archiveName, entryName, entry.index, entry.kind,
+                        session = ownedSession,
+                    ),
                     output = outFile.uri,
-                    displayName = "$zipName / $entryFileName",
+                    displayName = "$archiveName / $entryFileName",
                     inputSizeBytes = entry.size,
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
+                    // Every archive item carries the job's one
+                    // staged-copy charge (the stage this prep's
+                    // settle may have just made, or the pick scan
+                    // made before it): the service charges it on
+                    // the first archive item that actually reaches
+                    // extraction and clears it once its session
+                    // holds the stage -- a positional stamp on the
+                    // first created item would lose the charge
+                    // entirely when that item failed its
+                    // pre-extract space check before extracting.
+                    stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
                 )
             )
         }
@@ -405,21 +473,25 @@ suspend fun buildBatchItemsForZip(
         if (createdFiles.isEmpty()) {
             createdDir?.let { runCatching { it.delete() } }
         }
-        return out
+        return ArchiveBatchPrep(out)
     } catch (t: Throwable) {
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }
         throw t
+    } finally {
+        if (session == null) {
+            ownedSession.close()
+        }
     }
 }
 
 // Batch prep for a multi-pick: the direct-file twin of
-// buildBatchItemsForZip. Outputs go straight into the picked
-// folder (there is no zip to group under), each file keeps its own
+// buildBatchItemsForArchive. Outputs go straight into the picked
+// folder (there is no archive to group under), each file keeps its own
 // name as the display name, and an entry still Unknown after the
 // pick-time settle is retried here by sniffing the file itself --
 // recorded as a prep-failure item (no output created) when that
-// sniff fails, exactly as an unsettled zip entry is.
+// sniff fails, exactly as an unsettled archive entry is.
 suspend fun buildBatchItemsForDirect(
     ctx: Context,
     entries: List<MultiPickEntryInfo>,
@@ -472,7 +544,7 @@ suspend fun buildBatchItemsForDirect(
                     continue
                 }
             }
-            // The direct twin of the zip prep decision: an
+            // The direct twin of the archive prep decision: an
             // already-decrypted no-op gets no output file. An NDS
             // verdict decides from its carried info; a 3DS verdict
             // needs the header-only profile. A profile the tile

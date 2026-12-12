@@ -4,11 +4,12 @@ package io.github.cia3ds.util
 
 import java.util.Locale
 
-// File-name policy for picked inputs (single files, zip entries and
-// incoming intents): which names are 3DS ROMs, plain NDS/DSi ROMs or
-// CIA files. Lives beside ZipEntries, the main consumer, so the
-// extension list exists exactly once. Every helper accepts a plain
-// file name or a zip entry path ("folder/game.cci").
+// File-name policy for picked inputs (single files, archive entries
+// and incoming intents): which names are 3DS ROMs, plain NDS/DSi
+// ROMs, CIA files or archives. Lives beside ZipArchive, the main
+// consumer, so the extension lists exist exactly once. Every helper
+// accepts a plain file name or an archive entry path
+// ("folder/game.cci").
 
 // A ".cci" is the same NCSD cartridge image as a ".3ds", just under the
 // other usual name, so input-name checks treat the two alike.
@@ -35,51 +36,227 @@ fun String.isSupportedInputName(): Boolean {
     return lower.isCiaName() || lower.isThreeDsRomName() || lower.isNdsRomName()
 }
 
-fun String.isZipName(): Boolean {
-    val lower = substringAfterLast('/').lowercase(Locale.ROOT)
-    return lower.endsWith(".zip")
+// The archive suffixes the pickers offer: the plain containers, the
+// compressed-tar spellings, and the single compression suffixes a
+// lone ROM can carry ("game.nds.gz"). A suffix is how a picked file
+// becomes an archive candidate (its first bytes are then read to
+// pick the reader) and, for the formats with no reliable magic (v7
+// tar, .lzma alone), the only signal there is.
+private val ARCHIVE_SUFFIXES = listOf(
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lzma",
+    ".zip", ".7z", ".rar", ".tar",
+    ".tgz", ".tbz2", ".tbz", ".txz", ".tzst",
+    ".gz", ".bz2", ".xz", ".lzma", ".zst",
+)
+
+// The single-file compression suffixes: stripping one from an
+// archive name derives the raw entry's name ("game.nds.gz" is the
+// ROM "game.nds" behind a gzip filter).
+private val COMPRESSION_SUFFIXES = listOf(".gz", ".bz2", ".xz", ".lzma", ".zst")
+
+fun String.isArchiveName(): Boolean {
+    val lower = substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.ROOT)
+    return ARCHIVE_SUFFIXES.any { lower.endsWith(it) }
 }
 
-// How one picked file is treated: a .zip becomes the zip input (or,
-// inside a multi-pick, a skipped entry -- a multi-pick never expands
-// an archive), a supported name becomes a direct input, anything
-// else is rejected (single pick / incoming) or skipped (multi-pick).
-enum class PickFileKind { Zip, Supported, Unsupported }
+// True when the name says the file is one volume of a multi-part
+// archive (".part1.rar", ".r00", ".7z.001", ".zip.001", ".z01"): the
+// picker hands over one document per pick, so a volume on its own
+// can never be read whole -- such a pick is refused as multi-volume
+// before any scan runs (see Archives.scanArchive).
+private val MULTI_VOLUME_SUFFIX = Regex(
+    """\.part\d+\.rar|\.r\d\d|\.(?:7z|zip|tar|rar)\.\d{3}|\.z\d\d""",
+    RegexOption.IGNORE_CASE,
+)
+
+fun String.isMultiVolumeArchiveName(): Boolean {
+    val leaf = substringAfterLast('/').substringAfterLast('\\')
+    return MULTI_VOLUME_SUFFIX.findAll(leaf).any { it.range.last == leaf.length - 1 }
+}
+
+// The archive name with every archive suffix stripped, repeatedly:
+// the grouped-output folder name ("game.tar.gz" -> "game", and a
+// lone compressed ROM keeps its own suffix, "game.nds.gz" ->
+// "game.nds"). "archive" when nothing is left.
+fun archiveGroupedBaseName(archiveName: String): String {
+    var base = archiveName.substringAfterLast('/').substringAfterLast('\\').trim()
+    while (true) {
+        val lower = base.lowercase(Locale.ROOT)
+        val suffix = ARCHIVE_SUFFIXES.firstOrNull { lower.endsWith(it) } ?: break
+        base = base.dropLast(suffix.length)
+    }
+    return base.ifBlank { "archive" }
+}
+
+// The name of the raw single entry behind a compression filter:
+// the archive name minus its one compression suffix ("game.nds.gz"
+// -> "game.nds", "data.xz" -> "data"). A name carrying no
+// compression suffix keeps its last segment whole; "archive" when
+// nothing is left.
+fun rawArchiveEntryName(archiveName: String): String {
+    val fileName = archiveName.substringAfterLast('/').substringAfterLast('\\').trim()
+    val lower = fileName.lowercase(Locale.ROOT)
+    val suffix = COMPRESSION_SUFFIXES.firstOrNull { lower.endsWith(it) }
+    val base = if (suffix != null) fileName.dropLast(suffix.length) else fileName
+    return base.ifBlank { "archive" }
+}
+
+// The UTF-8 byte length of this string, counted per character
+// (a surrogate pair is one 4-byte character): one forward walk, so
+// sizing a hostile name costs a single pass however long it is.
+private fun String.utf8ByteLength(): Int {
+    var total = 0
+    var i = 0
+    while (i < length) {
+        val c = this[i]
+        when {
+            c.isHighSurrogate() && i + 1 < length && this[i + 1].isLowSurrogate() -> {
+                total += 4
+                i += 2
+            }
+            c.code < 0x80 -> {
+                total += 1
+                i += 1
+            }
+            c.code < 0x800 -> {
+                total += 2
+                i += 1
+            }
+            else -> {
+                total += 3
+                i += 1
+            }
+        }
+    }
+    return total
+}
+
+// The longest prefix of this string fitting maxBytes of UTF-8,
+// whole characters only: one forward walk that stops where the
+// budget runs out, however long the string is.
+private fun String.takeUtf8Bytes(maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var total = 0
+    var i = 0
+    while (i < length) {
+        val c = this[i]
+        val pair = c.isHighSurrogate() && i + 1 < length && this[i + 1].isLowSurrogate()
+        val bytes = when {
+            pair -> 4
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            else -> 3
+        }
+        if (total + bytes > maxBytes) break
+        total += bytes
+        i += if (pair) 2 else 1
+    }
+    return if (i == length) this else substring(0, i)
+}
+
+// The longest suffix of this string fitting maxBytes of UTF-8,
+// whole characters only: one backward walk. The entry-name cap
+// takes the leaf's tail, so the extension the name checks read
+// survives a stem far past the cap.
+private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var total = 0
+    var i = length
+    while (i > 0) {
+        val pair = i >= 2 && this[i - 2].isHighSurrogate() && this[i - 1].isLowSurrogate()
+        val c = if (pair) this[i - 2] else this[i - 1]
+        val bytes = when {
+            pair -> 4
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            else -> 3
+        }
+        if (total + bytes > maxBytes) break
+        total += bytes
+        i -= if (pair) 2 else 1
+    }
+    return if (i == 0) this else substring(i)
+}
+
+// The one entry-name sanitiser: an archive entry's path is never
+// used as a path, only its last segment is ever shown or named
+// from (split on both '/' and '\\', so a Windows-made entry path
+// and a traversal "../" alike collapse to the leaf). Control
+// characters are removed, "." / ".." / empty results fall back to
+// fallbackBase (the archive's own base name), and the result is
+// capped at 255 UTF-8 bytes including the extension -- stem
+// characters come off the front of the stem, never splitting a
+// multi-byte character or the extension the name checks read. The
+// leaf is first capped at its last 4096 UTF-8 bytes (the native
+// core likewise keeps only the last 4096 bytes of a longer entry
+// path, archive_core.cpp), so a crafted entry name
+// of tens of KiB costs one short pass here, never a quadratic
+// re-encode per dropped character off the 255-byte cap loop.
+fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
+    val leaf = rawName.substringAfterLast('/').substringAfterLast('\\')
+        .filter { it.code >= 0x20 && it.code != 0x7F }
+        .takeLastUtf8Bytes(4096)
+    val name = if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf
+    if (name.utf8ByteLength() <= 255) return name
+    val dot = name.lastIndexOf('.')
+    val stem = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    val extBytes = ext.utf8ByteLength()
+    if (extBytes >= 255) {
+        // No room for any stem beside an absurd extension: cap the
+        // whole name at 255 bytes, whole characters only.
+        return name.takeUtf8Bytes(255).ifBlank { "archive" }
+    }
+    return (stem.takeUtf8Bytes(255 - extBytes) + ext).ifBlank { "archive" }
+}
+
+// How one picked file is treated: an archive name becomes the
+// archive input (inside a multi-pick, a skipped entry -- a
+// multi-pick never expands an archive; a multi-volume name is
+// refused by the archive scan before it reads anything), a
+// supported name becomes a direct input (ROM names keep priority:
+// a ".nds" is a ROM whatever its first bytes say), anything else
+// is rejected (single pick / incoming, after the magic sniff in
+// Archives) or skipped (multi-pick).
+enum class PickFileKind { Archive, Supported, Unsupported }
 
 fun classifyPickedName(name: String?): PickFileKind = when {
     name == null -> PickFileKind.Unsupported
-    name.isZipName() -> PickFileKind.Zip
     name.isSupportedInputName() -> PickFileKind.Supported
+    // A multi-volume suffix (.r00, .7z.001) names no container on
+    // its own, but it is still an archive pick: it lands here so
+    // the archive scan refuses it as multi-volume before reading.
+    name.isArchiveName() || name.isMultiVolumeArchiveName() -> PickFileKind.Archive
     else -> PickFileKind.Unsupported
 }
 
 // The split of one multi-pick by classifyPickedName, as indices into
 // the picked list (in pick order): the supported files that become
-// batch items, and the skipped .zip / unsupported files, listed as
-// skipped instead of expanded or rejected as a whole.
+// batch items, and the skipped archive / unsupported files, listed
+// as skipped instead of expanded or rejected as a whole.
 data class MultiPickSplit(
     val supportedIndices: List<Int>,
-    val skippedZipIndices: List<Int>,
+    val skippedArchiveIndices: List<Int>,
     val skippedUnsupportedIndices: List<Int>,
 )
 
 fun multiPickSplit(names: List<String?>): MultiPickSplit {
     val supported = mutableListOf<Int>()
-    val skippedZip = mutableListOf<Int>()
+    val skippedArchive = mutableListOf<Int>()
     val skippedUnsupported = mutableListOf<Int>()
     names.forEachIndexed { index, name ->
         when (classifyPickedName(name)) {
             PickFileKind.Supported -> supported += index
-            PickFileKind.Zip -> skippedZip += index
+            PickFileKind.Archive -> skippedArchive += index
             PickFileKind.Unsupported -> skippedUnsupported += index
         }
     }
-    return MultiPickSplit(supported, skippedZip, skippedUnsupported)
+    return MultiPickSplit(supported, skippedArchive, skippedUnsupported)
 }
 
-// The extension of a picked file name, a zip entry path, or a
-// "<zip> / <entry>" display name: "" when the last path segment has
-// no dot. Lets the already-decrypted check tell a same-extension
-// output (a no-op) from a conversion (.nds -> .dsi).
+// The extension of a picked file name, an archive entry path, or a
+// "<archive> / <entry>" display name: "" when the last path segment
+// has no dot. Lets the already-decrypted check tell a
+// same-extension output (a no-op) from a conversion (.nds -> .dsi).
 fun inputExtensionOf(displayName: String): String =
     displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.ROOT)

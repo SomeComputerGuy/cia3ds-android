@@ -26,7 +26,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,11 +48,14 @@ fun AboutScreen() {
     val ctx = LocalContext.current
     val engineVersion = Cia3ds.version()
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
-    // Both full texts are generated assets (see app/build.gradle.kts),
-    // read off the composition thread only while the section is shown.
-    // A null text after loading means the asset could not be read; the
-    // section then shows a fallback instead of silently omitting it.
-    val licenseTexts = produceState<Pair<String?, String?>?>(null, fullLicenseShown) {
+    // The full texts are generated assets (see app/build.gradle.kts:
+    // COPYING and LICENSE from the repo root, the archive libraries'
+    // LICENSE-* assets beside them), read off the composition thread
+    // only while the section is shown. A null text after loading
+    // means the asset could not be read; the section then shows a
+    // fallback instead of silently omitting it. The one licenses
+    // list below drives both this load and the boxes.
+    val licenseTexts = produceState<List<String?>?>(null, fullLicenseShown) {
         if (!fullLicenseShown) {
             value = null
             return@produceState
@@ -62,7 +64,7 @@ fun AboutScreen() {
             // Trimmed here, once, when the load lands -- never in
             // composition, where every recomposition would re-trim
             // the full COPYING text on the main thread.
-            readLicenseAsset(ctx, "COPYING")?.trim() to readLicenseAsset(ctx, "LICENSE")?.trim()
+            licenses.map { (name, _) -> readLicenseAsset(ctx, name)?.trim() }
         }
     }
     // The vendored third-party texts ship as the same generated assets
@@ -81,8 +83,6 @@ fun AboutScreen() {
         }
     }
     val scroll = rememberScrollState()
-    val gplScroll = rememberScrollState()
-    val mitScroll = rememberScrollState()
 
     Column(
         modifier = Modifier
@@ -161,72 +161,30 @@ fun AboutScreen() {
                     )
                 }
                 if (fullLicenseShown) {
-                    // Null pair: still loading. Loaded pair with a null
-                    // text: the asset could not be read.
+                    // Null list: still loading. Loaded list with a null
+                    // entry: that asset could not be read.
                     val texts = licenseTexts.value
                     val loadFailed = stringResource(R.string.about_license_load_failed)
-                    Text(
-                        stringResource(R.string.about_license_gpl),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
                     // Each license gets its own height-capped
-                    // scrolling box: the full texts are tens of KB,
-                    // and in the page's own scroll column they would
-                    // stretch the page by their full height and lose
-                    // the reader's place. Only the capped viewport
-                    // is shown at once.
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .verticalScroll(gplScroll),
-                    ) {
-                        Text(
-                            texts?.first ?: if (texts != null) loadFailed else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    Text(
-                        stringResource(R.string.about_license_mit),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(240.dp)
-                            .verticalScroll(mitScroll),
-                    ) {
-                        Text(
-                            texts?.second ?: if (texts != null) loadFailed else "",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
+                    // scrolling box (see LicenseBox): the full texts
+                    // are tens of KB, and in the page's own scroll
+                    // column they would stretch the page by their
+                    // full height and lose the reader's place. Only
+                    // the capped viewport is shown at once.
+                    licenses.zip(texts ?: List(licenses.size) { null }).forEach { (license, text) ->
+                        LicenseBox(
+                            labelRes = license.second,
+                            text = if (texts == null) "" else text ?: loadFailed,
                         )
                     }
                     val thirdPartyTexts = thirdPartyLicenseTexts.value
                     for ((titleRes, _) in thirdPartyLicenseAssets) {
                         key(titleRes) {
-                            val boxScroll = rememberScrollState()
-                            Text(
-                                stringResource(titleRes),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                            val text = thirdPartyTexts?.get(titleRes)
+                            LicenseBox(
+                                labelRes = titleRes,
+                                text = if (thirdPartyTexts != null) text ?: loadFailed else "",
                             )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(240.dp)
-                                    .verticalScroll(boxScroll),
-                            ) {
-                                val text = thirdPartyTexts?.get(titleRes)
-                                Text(
-                                    text ?: if (thirdPartyTexts != null) loadFailed else "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
                         }
                     }
                 }
@@ -283,6 +241,39 @@ fun AboutScreen() {
     }
 }
 
+// The app's own licence texts, as (asset name, label) pairs: the
+// GPL and MIT texts. The one list drives both the asset load and
+// the boxes, so adding a licence is adding one line here.
+private val licenses = listOf(
+    "COPYING" to R.string.about_license_gpl,
+    "LICENSE" to R.string.about_license_mit,
+)
+
+// One license's label and its height-capped scrolling box. The
+// scroll state is rememberScrollState(), like the page's own, so
+// each box keeps its place across configuration changes.
+@Composable
+private fun LicenseBox(labelRes: Int, text: String) {
+    val scroll = rememberScrollState()
+    Text(
+        stringResource(labelRes),
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(240.dp)
+            .verticalScroll(scroll),
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+        )
+    }
+}
+
 // Null when the asset cannot be read, so the caller can say so instead
 // of showing nothing. Call off the main thread.
 private fun readLicenseAsset(ctx: Context, name: String): String? =
@@ -293,7 +284,9 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
 // Heading string resource to generated asset name (app/build.gradle.kts)
 // for every vendored third-party text compiled into libcia3ds.so.
 // mbedTLS's full Apache text is shown below; ndstool's and libblz's
-// GPL text is the COPYING shown above.
+// GPL text is the COPYING shown above. The archive decoder libraries
+// (libarchive, liblzma, zstd, bzip2) ride this same list: their
+// LICENSE-* assets are generated beside the Project_CTR ones.
 private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_project_ctr to "Project_CTR-LICENSE",
     R.string.about_license_libyaml to "libyaml-LICENSE",
@@ -302,4 +295,8 @@ private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_libnintendo_n3ds to "libnintendo-n3ds-LICENSE",
     R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
     R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
+    R.string.about_license_libarchive to "LICENSE-libarchive",
+    R.string.about_license_liblzma to "LICENSE-xz",
+    R.string.about_license_zstd to "LICENSE-zstd",
+    R.string.about_license_bzip2 to "LICENSE-bzip2",
 )

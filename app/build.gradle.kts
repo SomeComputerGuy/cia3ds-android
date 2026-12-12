@@ -16,7 +16,10 @@ plugins {
 // and mbedTLS's full Apache text. ndstool's vendored COPYING is
 // identical to the root COPYING and libblz has no license file of its
 // own (a GPL-3.0-or-later header in blz.c), so the root COPYING is
-// the full GPL text for both and ships once, above.
+// the full GPL text for both and ships once, above. The archive
+// decoder libraries vendored under native/third_party/ (libarchive,
+// liblzma, zstd, bzip2) ship the same way, each under its own
+// LICENSE-* name in the list below.
 // The subclass only adds the output directory AGP's
 // addGeneratedSourceDirectory needs to wire: it sets this property to
 // build/generated/assets/syncLicenseAssets and makes the asset tasks
@@ -44,6 +47,10 @@ val licenseAssets = listOf(
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE") to "libnintendo-n3ds-LICENSE",
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE") to "libbroadon-es-LICENSE",
     rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt") to "mbedTLS-APACHE-2.0",
+    rootProject.file("native/third_party/libarchive/COPYING") to "LICENSE-libarchive",
+    rootProject.file("native/third_party/liblzma/COPYING.0BSD") to "LICENSE-xz",
+    rootProject.file("native/third_party/zstd/LICENSE") to "LICENSE-zstd",
+    rootProject.file("native/third_party/bzip2/LICENSE") to "LICENSE-bzip2",
 )
 licenseAssets.forEach { (file, _) ->
     require(file.isFile) { "license file not found: $file" }

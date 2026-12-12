@@ -19,6 +19,14 @@
 # (nativeNdsInfo: FindClass + no-arg ctor + GetFieldID text/icon/failed).
 -keep class io.github.cia3ds.jni.Cia3ds$NdsInfoResult { *; }
 
+# Archive results are constructed and filled from native code (JNI
+# FindClass + no-arg ctor + GetFieldID), and ArchiveCallback methods
+# are looked up by name, so these must survive shrinking.
+-keep class io.github.cia3ds.jni.ArchiveScanResult { *; }
+-keep class io.github.cia3ds.jni.ArchiveExtractResult { *; }
+-keep class io.github.cia3ds.jni.ArchiveCallback { *; }
+-keep class io.github.cia3ds.jni.ArchiveNative { *; }
+
 # CiaProfileResult is constructed and filled from native code too
 # (nativeCiaProfile: FindClass + no-arg ctor + GetFieldID
 # kind/alreadyDecrypted/isNcsd).
