@@ -179,5 +179,4 @@ uint64_t cia3ds_archive_memlimit_bytes(void);
 #define SIZEOF_WCHAR_T 4
 #define STDC_HEADERS 1
 #define STRERROR_R_CHAR_P 1
-#define HAVE_SYS_TIME_H 1
 #endif /* CIA3DS_ARCHIVE_CONFIG_H */

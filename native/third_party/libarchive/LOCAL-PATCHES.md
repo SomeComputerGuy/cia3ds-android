@@ -1,7 +1,9 @@
 # Local patches to the vendored libarchive tree
 
 This tree is vendored from the libarchive 3.8.11 release archive
-(see README.md), reduced to the read path. The app builds it in
+(see README.md), reduced to the read path. Files nothing in the
+built read path calls are not vendored at all; README.md lists
+exactly what is built. The app builds it in
 place for Android, so a re-vendor must re-apply every hunk below
 or the app loses the memory limit those hunks enforce. Each hunk
 is marked with a `/* cia3ds: ... */` comment in the source.
@@ -53,7 +55,9 @@ source charset is UTF-16BE/LE or UTF-8, using libarchive's own
 built-in UTF-16/UTF-8-to-UTF-8 converter
 (`archive_string_append_unicode` with a flag-adjusted copy of the
 conversion object): no iconv, no locale. Keeping that form makes
-the copy a success, so the readers do not fall back or warn.
+the copy a success, so the readers do not fall back or warn;
+names with invalid sequences are kept too (the U+FFFD replacements
+are a usable name), so they report success as well.
 Names in other charsets keep upstream behaviour.
 `archive_entry_pathname()` (archive_entry.c) also falls back to
 the UTF-8 form whenever the locale conversion fails, instead of

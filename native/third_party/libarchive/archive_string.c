@@ -4371,6 +4371,7 @@ archive_mstring_copy_mbs_len_l(struct archive_mstring *aes,
 			/* Invalid sequences were replaced with U+FFFD;
 			 * the result is still a usable name. */
 			aes->aes_set |= AES_SET_UTF8;
+			r = 0;
 		}
 	}
 #endif
