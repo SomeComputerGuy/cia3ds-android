@@ -907,7 +907,9 @@ class DecryptionService : Service() {
                 batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
-                _state.value = BatchState.Cancelled(items.size, isBatch, cancelReason)
+                _state.value = BatchState.Cancelled(
+                    items.size, isBatch, cancelReason, results.toList(),
+                )
                 stopForegroundCompat()
                 throw e
             } catch (t: Throwable) {
@@ -968,8 +970,9 @@ class DecryptionService : Service() {
             if (batchJob === job) {
                 // The log itself already sits in this job's
                 // BatchLog (read by cursor into the UI mirror);
-                // Cancelled carries the total, isBatch and the
-                // cancel reason, as the body's own cancel path does.
+                // Cancelled carries the total, isBatch, the cancel
+                // reason and the finished results (here the last
+                // Running tick's), as the body's own cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
                     // A job cancelled before its body ran never
@@ -994,8 +997,10 @@ class DecryptionService : Service() {
                                     .forEach { deleteOutput(it) }
                             }
                         } finally {
-                            _state.value =
-                                BatchState.Cancelled(running.total, running.isBatch, cancelReason)
+                            _state.value = BatchState.Cancelled(
+                                running.total, running.isBatch, cancelReason,
+                                running.finishedSoFar,
+                            )
                             stopForegroundCompat()
                             stopSelf()
                             if (batchJob === job) batchJob = null
@@ -1258,17 +1263,19 @@ enum class CancelReason {
 
 sealed interface BatchState {
     data object Idle : BatchState
-    // Carries the total, the dispatcher's batch classification and
-    // the cancel reason, so the UI can tell a single cancel from
-    // a batch cancel (and a user stop from the time limit) after
-    // relaunch, when no input is loaded to say which it was. The
-    // log up to the cancel lives in the job's BatchLog
-    // (DecryptionService.batchLog), pulled into the UI mirror by
-    // cursor like every other line.
+    // Carries the total, the dispatcher's batch classification, the
+    // cancel reason and the results finished before the cut, so the
+    // UI can tell a single cancel from a batch cancel (and a user
+    // stop from the time limit) after relaunch, when no input is
+    // loaded to say which it was -- and can still see a success the
+    // run produced before it was stopped. The log up to the cancel
+    // lives in the job's BatchLog (DecryptionService.batchLog),
+    // pulled into the UI mirror by cursor like every other line.
     data class Cancelled(
         val total: Int = 0,
         val isBatch: Boolean = false,
         val reason: CancelReason = CancelReason.User,
+        val results: List<BatchResult> = emptyList(),
     ) : BatchState
     // Per-tick progress only: no log lines ride along (neither the
     // running item's nor the whole-batch log -- both live in the
