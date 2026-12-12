@@ -5,9 +5,17 @@ plugins {
 }
 
 // Package the repo-root license texts as assets so the About screen can
-// show both full texts. Releases ship only the APK, so a "see COPYING"
+// show the full texts. Releases ship only the APK, so a "see COPYING"
 // pointer in the app would reach nobody. The repo-root files stay the
 // one copy of each text; these generated assets are copies of them.
+// The vendored third-party license files compiled into libcia3ds.so
+// (see native/CMakeLists.txt) ship the same way, renamed per component
+// so the flat assets cannot collide: Project_CTR's MIT text (the
+// makerom/LICENSE file covers ctrtool too), libyaml's, libfmt's,
+// libtoolchain's, libnintendo-n3ds's and libbroadon-es's MIT texts,
+// mbedTLS's Apache-2.0 pointer and full Apache text, and ndstool's
+// GPL-3.0 copy. libblz has no license file of its own (a GPL-3.0-or-later
+// header in blz.c); the root COPYING above is its full text.
 // The subclass only adds the output directory AGP's
 // addGeneratedSourceDirectory needs to wire: it sets this property to
 // build/generated/assets/syncLicenseAssets and makes the asset tasks
@@ -24,6 +32,33 @@ abstract class SyncLicenseAssets : Sync() {
 
 val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
     from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
+    from(rootProject.file("native/third_party/Project_CTR/makerom/LICENSE")) {
+        rename("LICENSE", "Project_CTR-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/makerom/deps/libyaml/LICENSE")) {
+        rename("LICENSE", "libyaml-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE.rst")) {
+        rename("LICENSE.rst", "libfmt-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libtoolchain/LICENSE")) {
+        rename("LICENSE", "libtoolchain-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE")) {
+        rename("LICENSE", "libnintendo-n3ds-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE")) {
+        rename("LICENSE", "libbroadon-es-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/LICENSE")) {
+        rename("LICENSE", "mbedTLS-LICENSE")
+    }
+    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt")) {
+        rename("apache-2.0.txt", "mbedTLS-APACHE-2.0")
+    }
+    from(rootProject.file("native/third_party/ndstool/COPYING")) {
+        rename("COPYING", "ndstool-COPYING")
+    }
     into(outputDir)
 }
 
@@ -134,8 +169,6 @@ androidComponents {
 }
 
 dependencies {
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.core.splashscreen)
@@ -145,10 +178,8 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
-    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
 
-    debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
 }
