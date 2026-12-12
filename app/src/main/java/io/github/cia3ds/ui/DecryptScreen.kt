@@ -65,11 +65,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -118,10 +121,12 @@ import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveIconKind
 import io.github.cia3ds.util.ArchiveRefusal
 import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.ArchiveScan
+import io.github.cia3ds.util.archiveIconKindOf
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.detectArchiveKind
@@ -2454,8 +2459,13 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
             } else if (inputMode == InputMode.Archive && !isBatch && info != null) {
                 // A single-entry archive sniffed as an NDS title gets
-                // the card (banner icon included) instead.
-                NdsPreviewCard(info, clear)
+                // the card (banner icon included), with the archive's
+                // format badge on it, instead.
+                NdsPreviewCard(
+                    info,
+                    clear,
+                    archiveIcon = archiveIconKindOf(pickedArchiveName),
+                )
             } else if (inputMode == InputMode.Archive) {
                 PreviewCard(
                     title = pickedArchiveName ?: "?",
@@ -2467,6 +2477,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     icon = null,
                     scanning = archiveScanning,
                     reserveIconSlot = false,
+                    archiveIcon = archiveIconKindOf(pickedArchiveName),
                     clear = clear,
                 )
                 MetadataLine(metadata)
@@ -2586,6 +2597,11 @@ fun DecryptScreen(state: DecryptUiState) {
                             ),
                             icon = null,
                             reserveIconSlot = false,
+                            archiveIcon = if (skipped.isArchive) {
+                                archiveIconKindOf(skipped.name)
+                            } else {
+                                null
+                            },
                             clear = ClearAction(
                                 onClick = onClear,
                                 enabled = tileClearEnabled,
@@ -3383,6 +3399,14 @@ private fun PreviewCard(
     // line above the tile.
     scanning: Boolean = false,
     clear: ClearAction? = null,
+    // The picked archive's format icon (see archiveIconKindOf):
+    // drawn in the icon slot when the tile has no game icon of
+    // its own (an archive tile, a skipped multi-pick archive),
+    // and -- with archiveBadge -- as the small badge on the game
+    // icon when it has one (a single-entry archive's game card).
+    // A plain game tile passes neither.
+    archiveIcon: ArchiveIconKind? = null,
+    archiveBadge: Boolean = false,
 ) {
     // Wrapped once per distinct bitmap: asImageBitmap() per
     // recomposition would re-wrap every tile icon on each tick.
@@ -3404,8 +3428,10 @@ private fun PreviewCard(
             ) {
                 // The 3DS card always reserves the 48dp slot (spinner
                 // while reading, empty when there is no icon); the NDS
-                // card is text-only without a banner icon.
-                if (icon != null || reserveIconSlot) {
+                // card is text-only without a banner icon. An archive
+                // tile's format icon takes the same slot at the same
+                // size, scanning or settled.
+                if (icon != null || reserveIconSlot || archiveIcon != null) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -3421,6 +3447,19 @@ private fun PreviewCard(
                                 contentDescription = null,
                                 contentScale = ContentScale.Fit,
                                 filterQuality = filterQuality,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (archiveBadge && archiveIcon != null) {
+                                ArchiveFormatIcon(
+                                    archiveIcon,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(22.dp),
+                                )
+                            }
+                        } else if (archiveIcon != null) {
+                            ArchiveFormatIcon(
+                                archiveIcon,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else if (loading) {
@@ -3476,6 +3515,49 @@ private fun PreviewCard(
     }
 }
 
+// One archive format's file icon in the game-icon slot (or, at
+// badge size, on a game icon): the converted vivid icon for the
+// format (see archiveIconKindOf). ZST/LZMA have no icon in the
+// set, so they take the zip icon's body with its label removed
+// and their type drawn here in the same top bar the set's labels
+// sit in (glyphs at x 6..38 of 72, y 6..21 of 96), white and bold
+// like them, scaled off the box so the badge draws it too.
+@Composable
+private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifier) {
+    val (drawable, label) = when (kind) {
+        ArchiveIconKind.Zip -> R.drawable.file_icon_zip to null
+        ArchiveIconKind.SevenZ -> R.drawable.file_icon_7z to null
+        ArchiveIconKind.Rar -> R.drawable.file_icon_rar to null
+        ArchiveIconKind.Tar -> R.drawable.file_icon_tar to null
+        ArchiveIconKind.Tgz -> R.drawable.file_icon_tgz to null
+        ArchiveIconKind.Bz2 -> R.drawable.file_icon_bz2 to null
+        ArchiveIconKind.Xz -> R.drawable.file_icon_xz to null
+        ArchiveIconKind.Gz -> R.drawable.file_icon_gz to null
+        ArchiveIconKind.Zst -> R.drawable.file_icon_zip_no_label to "ZST"
+        ArchiveIconKind.Lzma -> R.drawable.file_icon_zip_no_label to "LZMA"
+    }
+    BoxWithConstraints(modifier) {
+        Icon(
+            painter = painterResource(drawable),
+            contentDescription = null,
+            tint = Color.Unspecified,
+            modifier = Modifier.fillMaxSize(),
+        )
+        if (label != null) {
+            Text(
+                text = label,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = with(LocalDensity.current) { (maxHeight * 0.21f).toSp() },
+                maxLines = 1,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = maxWidth * 0.083f, top = maxHeight * 0.055f),
+            )
+        }
+    }
+}
+
 @Composable
 private fun GamePreviewCard(
     preview: GamePreview?,
@@ -3507,7 +3589,14 @@ private fun GamePreviewCard(
 }
 
 @Composable
-private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
+private fun NdsPreviewCard(
+    info: NdsInfo,
+    clear: ClearAction,
+    // Set only for a single-entry archive's card: the archive's
+    // format badge on the banner icon (or the format icon itself
+    // when the ROM carried no banner). A direct file passes none.
+    archiveIcon: ArchiveIconKind? = null,
+) {
     // FilterQuality.None keeps the 32x32 banner pixels sharp
     // (nearest-neighbour) at 48dp.
     val title = info.bannerTitle.takeIf { it.isNotBlank() }
@@ -3530,6 +3619,8 @@ private fun NdsPreviewCard(info: NdsInfo, clear: ClearAction) {
         }.joinToString("  ·  "),
         reserveIconSlot = false,
         filterQuality = FilterQuality.None,
+        archiveIcon = archiveIcon,
+        archiveBadge = archiveIcon != null,
         clear = clear,
     )
 }

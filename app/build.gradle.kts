@@ -19,7 +19,8 @@ plugins {
 // the full GPL text for both and ships once, above. The archive
 // decoder libraries vendored under native/third_party/ (libarchive,
 // liblzma, zstd, bzip2) ship the same way, each under its own
-// LICENSE-* name in the list below.
+// LICENSE-* name in the list below. The file-icon-vectors icons
+// (drawables, not native code) ship their MIT text the same way.
 // The subclass only adds the output directory AGP's
 // addGeneratedSourceDirectory needs to wire: it sets this property to
 // build/generated/assets/syncLicenseAssets and makes the asset tasks
@@ -51,6 +52,7 @@ val licenseAssets = listOf(
     rootProject.file("native/third_party/liblzma/COPYING.0BSD") to "LICENSE-xz",
     rootProject.file("native/third_party/zstd/LICENSE") to "LICENSE-zstd",
     rootProject.file("native/third_party/bzip2/LICENSE") to "LICENSE-bzip2",
+    rootProject.file("native/third_party/file-icons/LICENSE") to "LICENSE-file-icons",
 )
 licenseAssets.forEach { (file, _) ->
     require(file.isFile) { "license file not found: $file" }

@@ -181,7 +181,8 @@ the MIT License, see [LICENSE](LICENSE). This fork's additions (the
 NDS/DSi code, the archive reading code and any other code new in this
 fork) are under GPL-3.0. Archive reading uses the vendored libarchive,
 liblzma (xz), zstd and bzip2 libraries (BSD-2-Clause, 0BSD, BSD-3-Clause
-and the bzip2 licence respectively). Third-party attributions in
+and the bzip2 licence respectively). The archive tile icons are
+file-icon-vectors' vivid set (MIT). Third-party attributions in
 [NOTICE](NOTICE).
 
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux

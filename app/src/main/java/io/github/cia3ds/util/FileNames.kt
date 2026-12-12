@@ -260,3 +260,51 @@ fun multiPickSplit(names: List<String?>): MultiPickSplit {
 // same-extension output (a no-op) from a conversion (.nds -> .dsi).
 fun inputExtensionOf(displayName: String): String =
     displayName.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.ROOT)
+
+// The archive format a tile icon is drawn for: one entry per icon
+// the app ships (the vivid file-icon-vectors set, MIT -- see
+// NOTICE), plus Zst/Lzma, which have no icon in the set and take
+// the zip icon's body with their type drawn by the UI instead.
+enum class ArchiveIconKind { Zip, SevenZ, Rar, Tar, Tgz, Bz2, Xz, Gz, Zst, Lzma }
+
+// The icon kind for one picked archive name: the one place the
+// format behind a name is decided for display, over the same
+// suffix lists the pickers classify by (ARCHIVE_SUFFIXES above).
+// A compressed tar takes its compression's icon (.tar.gz and .tgz
+// alike), a lone compressed file its own; a multi-volume name
+// (.7z.001, .r00) takes its container's, by the volume pattern
+// isMultiVolumeArchiveName reads. Anything else -- a refused
+// archive whose name matched no suffix, a missing name -- falls
+// back to Zip, the body every label-less icon here shares.
+fun archiveIconKindOf(name: String?): ArchiveIconKind {
+    val leaf = (name ?: return ArchiveIconKind.Zip)
+        .substringAfterLast('/').substringAfterLast('\\')
+    val lower = leaf.lowercase(Locale.ROOT)
+    if (lower.isMultiVolumeArchiveName()) {
+        return when {
+            lower.contains(".7z.") -> ArchiveIconKind.SevenZ
+            lower.contains(".tar.") -> ArchiveIconKind.Tar
+            lower.contains(".zip.") || Regex("""\.z\d\d$""").containsMatchIn(lower) ->
+                ArchiveIconKind.Zip
+            else -> ArchiveIconKind.Rar
+        }
+    }
+    return when {
+        lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> ArchiveIconKind.Tgz
+        lower.endsWith(".tar.bz2") || lower.endsWith(".tbz2") || lower.endsWith(".tbz") ->
+            ArchiveIconKind.Bz2
+        lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> ArchiveIconKind.Xz
+        lower.endsWith(".tar.zst") || lower.endsWith(".tzst") -> ArchiveIconKind.Zst
+        lower.endsWith(".tar.lzma") -> ArchiveIconKind.Lzma
+        lower.endsWith(".tar") -> ArchiveIconKind.Tar
+        lower.endsWith(".7z") -> ArchiveIconKind.SevenZ
+        lower.endsWith(".rar") -> ArchiveIconKind.Rar
+        lower.endsWith(".zip") -> ArchiveIconKind.Zip
+        lower.endsWith(".gz") -> ArchiveIconKind.Gz
+        lower.endsWith(".bz2") -> ArchiveIconKind.Bz2
+        lower.endsWith(".xz") -> ArchiveIconKind.Xz
+        lower.endsWith(".zst") -> ArchiveIconKind.Zst
+        lower.endsWith(".lzma") -> ArchiveIconKind.Lzma
+        else -> ArchiveIconKind.Zip
+    }
+}

@@ -286,7 +286,8 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
 // mbedTLS's full Apache text is shown below; ndstool's and libblz's
 // GPL text is the COPYING shown above. The archive decoder libraries
 // (libarchive, liblzma, zstd, bzip2) ride this same list: their
-// LICENSE-* assets are generated beside the Project_CTR ones.
+// LICENSE-* assets are generated beside the Project_CTR ones, and
+// the file-icon-vectors MIT text (the archive tile icons) with them.
 private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_project_ctr to "Project_CTR-LICENSE",
     R.string.about_license_libyaml to "libyaml-LICENSE",
@@ -299,4 +300,5 @@ private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_liblzma to "LICENSE-xz",
     R.string.about_license_zstd to "LICENSE-zstd",
     R.string.about_license_bzip2 to "LICENSE-bzip2",
+    R.string.about_license_file_icons to "LICENSE-file-icons",
 )
