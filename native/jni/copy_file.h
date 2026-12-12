@@ -300,9 +300,14 @@ inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
 /* copy_fd_to_path for a caller that already read a leading prefix
  * from fd (the fd offset sits just past it) to settle whether the
  * whole input is worth staging: writes the prefix first, then the
- * rest of fd. `out` carries the prefix bytes in copied/total like a
- * normal copy, so progress and the read-phase byte count see the
- * whole file. */
+ * rest of fd. Written for the one caller that exists -- the
+ * pipe-backed sniff staging in nds_jni.cpp, whose fd is not a
+ * regular file -- so the input's total size is unknown: out.total
+ * stays 0, there is no progress total and no byte-count verification
+ * (copy_loop only posts progress and only verifies when the expected
+ * count is non-zero), and out.copied counts the prefix plus the rest
+ * of the fd. The staged-file sniff downstream is what validates the
+ * result. */
 inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         size_t prefix_len,
                                         const std::string &path,
@@ -310,9 +315,6 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                         const CopyOptions &opts = {}) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
-    uint64_t size = copy_file_detail::regular_size(fd);
-    out.total = size;
-    uint64_t expected = size > prefix_len ? size - prefix_len : 0;
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
     bool ok = true;
@@ -325,7 +327,7 @@ inline bool copy_prefix_then_fd_to_path(int fd, const uint8_t *prefix,
                                          prefix_len, out);
     }
     if (ok) {
-        ok = copy_file_detail::copy_loop(fd, dest, out, opts, expected,
+        ok = copy_file_detail::copy_loop(fd, dest, out, opts, 0,
                                          false, 0);
     }
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);

@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class Cia3ds private constructor(private val appCtx: Context) {
 
@@ -50,7 +51,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int, tmpDir: String): NdsInfoResult?
+    private external fun nativeNdsInfo(
+        inFd: Int,
+        tmpDir: String,
+        sniffCancel: NativeSniffCancelCallback,
+    ): NdsInfoResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
@@ -171,50 +176,95 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext NdsSniffResult.Failed("cannot open input")
             pfd.use { pfd ->
-                // Drop any stale cancel flag before the native call,
-                // under nativeJobMutex and with the isCancelled check
-                // after it, exactly as runNative does for jobs: this
-                // wrapper bypasses runNative, and nativeNdsInfo's
-                // slow paths poll the flag but never clear it (a
-                // clear after g_process_mutex would steal a stop
-                // pressed for a job queued behind this sniff). Only
-                // the clear needs the mutex -- runNative holds it
-                // across its own clear and native call, so this
-                // clear can never land in between; a stop landing
-                // after it is seen by the sniff's polls, which abort
-                // the sniff without clearing it away from the job.
-                nativeJobMutex.lock()
+                // The sniff's own cancel token, like runNative's
+                // child-job handle but never the job flag: this
+                // wrapper bypasses runNative, and the blocking
+                // native call is not interruptible by the caller
+                // cancelling, so cancelling the caller's job (picking
+                // another file, dismissing a scan, Stop during batch
+                // prep) sets this per-call token from
+                // invokeOnCompletion, which nativeNdsInfo's slow
+                // (staging/extraction) paths poll alongside g_cancel.
+                // Setting g_cancel here instead would poison a job
+                // queued behind this sniff on g_process_mutex. The
+                // token is registered on a bare child job (no body,
+                // as in runNative) so it completes -- and its handler
+                // fires -- the moment the caller is cancelled, while
+                // this thread is still inside native; the coroutine's
+                // own job would not complete until the native call
+                // returned. Registering before the clear below means
+                // a cancel landing before the native call is caught
+                // by the isCancelled check and one landing after it
+                // is seen by the polls; the trailing check after the
+                // call turns an aborted sniff into
+                // CancellationException rather than a Failed verdict.
+                // The handler is disposed once native has returned
+                // (it no longer polls); setting the token after that
+                // is harmless.
+                val callerJob = currentCoroutineContext().job
+                val sniffCancelled = AtomicBoolean(false)
+                val sniffJob = Job(callerJob)
+                val cancelHandle = sniffJob.invokeOnCompletion {
+                    sniffCancelled.set(true)
+                }
                 try {
-                    runCatching { nativeClearCancel() }
-                    if (currentCoroutineContext().job.isCancelled) {
+                    // Drop any stale job cancel flag before the
+                    // native call, under nativeJobMutex and with the
+                    // isCancelled check after it, exactly as runNative
+                    // does for jobs: nativeNdsInfo's slow paths poll
+                    // the flag but never clear it (a clear after
+                    // g_process_mutex would steal a stop pressed for
+                    // a job queued behind this sniff). Only the clear
+                    // needs the mutex -- runNative holds it across its
+                    // own clear and native call, so this clear can
+                    // never land in between; a service stop landing
+                    // after it sets g_cancel and aborts the sniff
+                    // through the same polls, without clearing it
+                    // away from the job. The sniff token needs no
+                    // clearing: it starts clear with every call.
+                    nativeJobMutex.lock()
+                    try {
+                        runCatching { nativeClearCancel() }
+                        if (callerJob.isCancelled) {
+                            throw CancellationException()
+                        }
+                    } finally {
+                        nativeJobMutex.unlock()
+                    }
+                    // Info and banner icon arrive from the one native call
+                    // that sniffed the ROM (for a DSiWare CIA, from the one
+                    // extraction it made). A native null is the settled
+                    // not-NDS verdict; the failed flag is a sniff that
+                    // could not settle either way.
+                    val sniffCancel = NativeSniffCancelCallback {
+                        sniffCancelled.get()
+                    }
+                    val result = nativeNdsInfo(
+                        pfd.fd, tmpDir.absolutePath, sniffCancel,
+                    )
+                    if (callerJob.isCancelled) {
                         throw CancellationException()
                     }
+                    result ?: return@use NdsSniffResult.NotNds
+                    if (result.failed) {
+                        return@use NdsSniffResult.Failed("native NDS sniff failed")
+                    }
+                    val info = NdsInfo.fromNative(result.text)
+                        ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
+                    // A missing or failed banner icon never fails the
+                    // sniff itself: the info above is the verdict.
+                    val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
+                        runCatching {
+                            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                                setPixels(px, 0, 32, 0, 0, 32, 32)
+                            }
+                        }.getOrNull()
+                    }
+                    NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
                 } finally {
-                    nativeJobMutex.unlock()
+                    cancelHandle.dispose()
+                    sniffJob.cancel()
                 }
-                // Info and banner icon arrive from the one native call
-                // that sniffed the ROM (for a DSiWare CIA, from the one
-                // extraction it made). A native null is the settled
-                // not-NDS verdict; the failed flag is a sniff that
-                // could not settle either way.
-                val result = nativeNdsInfo(
-                    pfd.fd, tmpDir.absolutePath,
-                ) ?: return@use NdsSniffResult.NotNds
-                if (result.failed) {
-                    return@use NdsSniffResult.Failed("native NDS sniff failed")
-                }
-                val info = NdsInfo.fromNative(result.text)
-                    ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
-                // A missing or failed banner icon never fails the
-                // sniff itself: the info above is the verdict.
-                val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-                    runCatching {
-                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                            setPixels(px, 0, 32, 0, 0, 32, 32)
-                        }
-                    }.getOrNull()
-                }
-                NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
             }
         } catch (t: CancellationException) {
             throw t
@@ -543,6 +593,14 @@ fun interface NativeLogCallback {
 
 fun interface NativeSeedFetcherCallback {
     fun onFetch(titleIdHex: String): ByteArray?
+}
+
+// Polled by nativeNdsInfo's slow paths between chunks: true once a
+// bare child job of the sniff caller has completed (cancelled), set
+// there from invokeOnCompletion -- the sniff's own token, never the
+// job flag nativeCancel sets.
+fun interface NativeSniffCancelCallback {
+    fun isCancelled(): Boolean
 }
 
 sealed interface DecryptResult {

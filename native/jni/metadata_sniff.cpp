@@ -55,18 +55,20 @@ uint64_t sig_section_size(uint32_t sig_type) {
 
 /* Everything both CIA readers need from the header/signature/TMD
  * walk: where the TMD body starts, where the first content starts,
- * the TMD title id, version and content count, and the header's
- * content bitarray (header+0x20, 0x2000 bytes: kCiaMaxContentNum
- * 0x10000 contents at one bit each in cia.h). read_at(dst, n, off)
- * moves n bytes from off into dst or returns false (pread_full for
- * an fd, a bounds-checked memcpy for a prefix buffer) -- the only
- * difference between the two readers, so the layout walk exists
- * exactly once, in three reads (the full 0x2020 header, the
- * signature type, the 100-byte TMD header that carries the title
- * id). */
+ * where the content records start, the TMD title id, version and
+ * content count, and the header's content bitarray (header+0x20,
+ * 0x2000 bytes: kCiaMaxContentNum 0x10000 contents at one bit each in
+ * cia.h). read_at(dst, n, off) moves n bytes from off into dst or
+ * returns false (pread_full for an fd, a bounds-checked memcpy for a
+ * prefix buffer) -- the only difference between the two readers, so
+ * the layout walk exists exactly once, in three reads (the full
+ * 0x2020 header, the signature type, the 100-byte TMD header that
+ * carries the title id). The record-table read itself is likewise
+ * shared: read_cia_records below. */
 struct CiaTmdLayout {
     uint64_t tmd_body_off = 0;
     uint64_t content_off = 0;
+    uint64_t records_off = 0;
     uint64_t title_id = 0;
     uint16_t title_version = 0;
     uint16_t num_contents = 0;
@@ -97,6 +99,12 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
 
     out.tmd_body_off = tmd_off + sig_sz;
     out.content_off = tmd_off + align_up(tmd_size, kAlign);
+    /* 100 is the 100-byte ESTitleMetaHeader and 0x920 (2336) is the
+     * ESV1TitleMetaHeader that follows it -- a 32-byte hash plus 64
+     * content-meta groups of 36 bytes each (es_tmd.h next to the
+     * vendored ctrtool) -- so records_off is where the content
+     * records start. */
+    out.records_off = out.tmd_body_off + 100 + 0x920;
     out.title_id = rd_u64_be(tmd_hdr + 0x0C);
     out.title_version = rd_u16_be(tmd_hdr + 0x5C);
     out.num_contents = rd_u16_be(tmd_hdr + 0x5E);
@@ -120,6 +128,29 @@ void select_content0_sha256(const uint8_t *records, uint32_t num_contents,
     }
 }
 
+/* The one bulk read of a CIA's content-record table (one 48-byte
+ * ESV1ContentMeta each: id@0, index@4, type@6, size@8, hash@16), at
+ * tmd.records_off: a DLC CIA's hundreds of records over FUSE/SAF are
+ * otherwise ~2 round trips each. False when the read fails;
+ * num_contents == 0 reads nothing and succeeds with empty records. */
+bool read_cia_records(int fd, const CiaTmdLayout &tmd,
+                      std::vector<uint8_t> &records) {
+    records.assign((size_t)tmd.num_contents * 48, 0);
+    return tmd.num_contents == 0 ||
+           pread_full(fd, records.data(), records.size(),
+                      (off_t)tmd.records_off);
+}
+
+/* The title fields both CIA readers report from the layout: the
+ * TWL test on the title id, the formatted title id and version. */
+void fill_title_fields(const CiaTmdLayout &tmd, SniffedMetadata &out) {
+    out.is_twl_cia = is_twl_title_id(tmd.title_id);
+    format_title_id(tmd.title_id, out.title_id);
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)tmd.title_version);
+    out.title_version = vbuf;
+}
+
 bool sniff_cia(int fd, SniffedMetadata &out) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_full(fd, dst, n, off);
@@ -127,8 +158,6 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     CiaTmdLayout tmd;
     if (!read_cia_tmd_layout(fd_read, tmd)) return false;
 
-    uint64_t title_id = tmd.title_id;
-    uint16_t title_version = tmd.title_version;
     uint16_t num_contents = tmd.num_contents;
 
     /* Every included content decides the decrypted verdict, the way
@@ -146,25 +175,16 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     bool saw_ncch = false;
     bool saw_content = false;
     {
-        uint64_t cmd_off = tmd.tmd_body_off + 100 + 0x920;
-        /* 100 is the 100-byte ESTitleMetaHeader and 0x920
-         * (2336) is the ESV1TitleMetaHeader that follows it -- a
-         * 32-byte hash plus 64 content-meta groups of 36 bytes each
-         * (es_tmd.h next to the vendored ctrtool) -- so cmd_off is
-         * where the content records start, one 48-byte
-         * ESV1ContentMeta each (id@0, index@4, type@6, size@8,
-         * hash@16), read in one pread (a DLC CIA's hundreds of
-         * records over FUSE/SAF are otherwise ~2 round trips each;
-         * the bitarray is the layout's header read above). Content
-         * 0's record is selected by its index field, not assumed
-         * to be the first record; when no record carries index 0
-         * (or the record read fails) content0_sha256 stays empty
-         * and the TMD hash gate in twl_cia refuses extraction. A
-         * failed bulk read settles not-decrypted exactly as the
-         * old per-record failure did (any_encrypted). */
-        std::vector<uint8_t> records((size_t)num_contents * 48);
-        bool records_ok = num_contents == 0 ||
-            pread_full(fd, records.data(), records.size(), (off_t)cmd_off);
+        /* The record table is read in one bulk pread (read_cia_records);
+         * the bitarray is the layout's header read above. Content 0's
+         * record is selected by its index field, not assumed to be the
+         * first record; when no record carries index 0 (or the record
+         * read fails) content0_sha256 stays empty and the TMD hash gate
+         * in twl_cia refuses extraction. A failed bulk read settles
+         * not-decrypted exactly as the old per-record failure did
+         * (any_encrypted). */
+        std::vector<uint8_t> records;
+        bool records_ok = read_cia_records(fd, tmd, records);
         if (!records_ok) any_encrypted = true;
         if (records_ok && num_contents > 0) {
             select_content0_sha256(records.data(), num_contents,
@@ -185,8 +205,14 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                 any_encrypted = true;
             } else if (size >= 0x200) {
                 uint8_t ncch[0x100];
-                if (pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))
-                        && ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
+                /* An unreadable NCCH header is not a verified
+                 * non-NCCH content: only a successful read whose
+                 * magic is not NCCH is ignored, a failed pread
+                 * settles not-decrypted exactly as a failed record
+                 * read above does (and as sniff_ncsd does). */
+                if (!pread_full(fd, ncch, sizeof(ncch), (off_t)(off + 0x100))) {
+                    ncch_decrypted = false;
+                } else if (ncch[0] == 'N' && ncch[1] == 'C' && ncch[2] == 'C'
                         && ncch[3] == 'H') {
                     saw_ncch = true;
                     if ((ncch[0x88 + 7] & 0x04) == 0) ncch_decrypted = false;
@@ -196,14 +222,11 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     }
 
     out.is_3ds = false;
-    // TWL titles carry bit 47 of the title id (DSiWare); their content
-    // is an SRL with no NCCH header, so the NCCH check below cannot
-    // tell a decrypted one apart. For TWL the TMD record decides.
-    out.is_twl_cia = is_twl_title_id(title_id);
-    format_title_id(title_id, out.title_id);
-    char vbuf[16];
-    snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)title_version);
-    out.title_version = vbuf;
+    // TWL titles carry bit 47 of the title id (fill_title_fields);
+    // their content is an SRL with no NCCH header, so the NCCH check
+    // below cannot tell a decrypted one apart. For TWL the TMD
+    // record decides.
+    fill_title_fields(tmd, out);
     out.already_decrypted = out.is_twl_cia
         ? (saw_content && !any_encrypted)
         : (saw_content && saw_ncch && !any_encrypted && ncch_decrypted);
@@ -274,19 +297,14 @@ bool sniff_cia_twl_fd(int fd, SniffedMetadata &out) {
     CiaTmdLayout tmd;
     if (!read_cia_tmd_layout(fd_read, tmd)) return false;
 
-    out.is_twl_cia = is_twl_title_id(tmd.title_id);
-    format_title_id(tmd.title_id, out.title_id);
-    char vbuf[16];
-    snprintf(vbuf, sizeof(vbuf), "%u", (unsigned)tmd.title_version);
-    out.title_version = vbuf;
+    fill_title_fields(tmd, out);
     out.valid = true;
     if (out.is_twl_cia && tmd.num_contents > 0) {
         /* One bulk read of the record table for content 0's hash --
          * the only record read the TWL verdict needs (the TMD hash
          * gate in twl_cia refuses extraction when it stays empty). */
-        uint64_t cmd_off = tmd.tmd_body_off + 100 + 0x920;
-        std::vector<uint8_t> records((size_t)tmd.num_contents * 48);
-        if (pread_full(fd, records.data(), records.size(), (off_t)cmd_off)) {
+        std::vector<uint8_t> records;
+        if (read_cia_records(fd, tmd, records)) {
             select_content0_sha256(records.data(), tmd.num_contents,
                                    out.content0_sha256);
         }
