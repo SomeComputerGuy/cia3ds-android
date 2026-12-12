@@ -1799,8 +1799,16 @@ fun DecryptScreen(state: DecryptUiState) {
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
+        // A zip whose scan finished with no entries (nothing
+        // convertible, or the scan failed) has no input a format
+        // row could describe: neither row shows for it, and it is
+        // not unsettled either -- the error tile above already
+        // says what happened, with no retry to offer.
+        val zipEmptyAfterScan =
+            inputMode == InputMode.Zip && !zipScanning && zipEntryCount == 0
         val showNdsRow = if (isBatch) batchHasNds else state.isNds()
-        val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
+        val showThreeDsRow =
+            if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled && !zipEmptyAfterScan
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
