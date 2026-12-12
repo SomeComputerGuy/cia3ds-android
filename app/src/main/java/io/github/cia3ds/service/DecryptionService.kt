@@ -492,7 +492,7 @@ class DecryptionService : Service() {
                         // non-Success cleanup like every result
                         // that wrote nothing.
                         fun alreadyDecryptedSkip(): DecryptResult {
-                            val line = "Already decrypted, nothing to do."
+                            val line = getString(R.string.error_already_decrypted)
                             addLog(line)
                             LogStream.append(line)
                             publish()
@@ -745,7 +745,7 @@ class DecryptionService : Service() {
                                 } else {
                                     format.extension
                                 }
-                                val line = "Already decrypted; converted to .$ext."
+                                val line = getString(R.string.already_decrypted_converted, ext)
                                 addLog(line)
                                 LogStream.append(line)
                                 publish()

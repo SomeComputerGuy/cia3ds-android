@@ -110,6 +110,7 @@
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
+    <string name="error_could_not_start">Could not start: %1$s</string>
     <string name="error_zip_extract_failed">zip extract failed</string>
     <string name="error_batch_no_files_prepared">no files could be prepared</string>
     <string name="error_service_unavailable">decrypt service unavailable</string>
