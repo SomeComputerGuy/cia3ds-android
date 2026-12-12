@@ -95,9 +95,6 @@ target_include_directories(toolchain_static PUBLIC
     ${MBEDTLS_ROOT}/include
 )
 target_link_libraries(toolchain_static PUBLIC fmt_static mbedtls_static)
-target_compile_definitions(toolchain_static PUBLIC
-    FMT_HEADER_ONLY=0
-)
 
 #-----------------------------------------------------------------------------
 # libbroadon-es (placeholder Dummy.cpp; needed to satisfy ctrtool's include).
