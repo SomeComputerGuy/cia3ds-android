@@ -196,7 +196,8 @@ fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
     val leaf = rawName.substringAfterLast('/').substringAfterLast('\\')
         .filter { it.code >= 0x20 && it.code != 0x7F }
         .takeLastUtf8Bytes(4096)
-    val name = if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf
+    val name = (if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf)
+        .filter { it.code >= 0x20 && it.code != 0x7F }
     if (name.utf8ByteLength() <= 255) return name
     val dot = name.lastIndexOf('.')
     val stem = if (dot > 0) name.substring(0, dot) else name

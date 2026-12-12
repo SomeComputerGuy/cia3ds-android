@@ -218,6 +218,11 @@ class ArchivesTest {
         assertEquals("game.nds", sanitizeArchiveEntryName("ga\u0000me\u001F.nds", "archive"))
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds\u0007", "archive"))
         assertEquals("ab.nds", sanitizeArchiveEntryName("a\u007Fb.nds", "archive"))
+        // The fallback obeys the same contract: a fallback carrying
+        // control characters (an archive display name can) is
+        // filtered before it lands as the entry's name.
+        assertEquals("fallback", sanitizeArchiveEntryName("..", "fall\u0007back"))
+        assertEquals("fallback", sanitizeArchiveEntryName("", "\u0000fallback\u007F"))
     }
 
     @Test
@@ -738,6 +743,18 @@ class ArchivesTest {
         val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = -1L)
         assertEquals(SeekableZipExtract.Copied(300L), result)
         assertTrue(data.contentEquals(copied))
+        // The walk counts past the first file too: index 1 is the
+        // second non-directory entry, past a directory between them.
+        val second = ByteArray(10) { 9 }
+        val mixed = zipBytesOf(
+            "folder/" to ByteArray(0),
+            "game.nds" to data,
+            "other/" to ByteArray(0),
+            "second.nds" to second,
+        )
+        val (secondResult, secondCopied) = extractSeekable(mixed, entryIndex = 1, entrySize = -1L)
+        assertEquals(SeekableZipExtract.Copied(10L), secondResult)
+        assertTrue(second.contentEquals(secondCopied))
     }
 
     @Test
@@ -981,6 +998,28 @@ class ArchivesTest {
             assertEquals(0L, session.stagedBytesForKey("archive"))
             // Idempotent: the pick's later close is a no-op.
             session.close()
+        } finally {
+            stagedFile.delete()
+        }
+    }
+
+    @Test
+    fun sessionStagedBytesAreRecordedAtInstall() {
+        // The length is recorded once when the stage installs (the
+        // staged file never changes size): later reads return the
+        // recording, not a fresh stat of the file.
+        val session = StagedArchiveSession()
+        val stagedFile = stageTempFile(300)
+        try {
+            runBlocking {
+                session.stageForKey("archive") { ArchiveStaging.Staged(stagedFile) }
+            }
+            assertEquals(300L, session.stagedBytesForKey("archive"))
+            stagedFile.writeBytes(ByteArray(10) { 1 })
+            assertEquals(10L, stagedFile.length())
+            assertEquals(300L, session.stagedBytesForKey("archive"))
+            session.close()
+            assertEquals(0L, session.stagedBytesForKey("archive"))
         } finally {
             stagedFile.delete()
         }

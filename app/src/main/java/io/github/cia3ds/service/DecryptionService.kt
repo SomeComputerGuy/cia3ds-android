@@ -318,9 +318,10 @@ class DecryptionService : Service() {
             val thisJob = coroutineContext[Job]!!
             // The job's one staged archive copy: the pick's own
             // session when its items carry one (the stage its scan
-            // and prep already made, deleted here at job end --
-            // the pick's later close on reset is then a no-op),
-            // else a fresh one for this job alone.
+            // and prep already made; the pick dropped its
+            // reference when it handed the session to this job,
+            // so this job owns it and deletes the stage here at
+            // job end), else a fresh one for this job alone.
             val stagedSession = (items.firstNotNullOfOrNull { item ->
                 (item.source as? BatchSource.ArchiveEntry)?.session
             }) ?: StagedArchiveSession()
@@ -350,8 +351,9 @@ class DecryptionService : Service() {
                 LogStream.append(errLine)
                 settleDone(batchLog, failedResults)
                 // The job ends here without running: its staged
-                // copy ends with it (the pick's own close on a
-                // later reset is then a no-op).
+                // copy ends with it (the pick dropped its
+                // reference at hand-off, so nothing else closes
+                // it).
                 stagedSession.close()
                 return@launch
             }
@@ -1369,14 +1371,18 @@ data class BatchItem(
     // item nobody profiled stays NotTried and the service sniffs
     // it once (an archive entry on its extracted temp).
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
-    // A prep-decided failure ("could not identify file type",
-    // "could not create output file"): prep could not hand this
-    // entry a real item -- no output file exists -- so the item
-    // rides along with a null output and this Failure, and the
-    // service records it failed without extracting, charging
-    // space or running the engine. This is what keeps a dropped
-    // entry visible: named in its log section, counted in the
-    // summary, like any other failed item.
+    // A prep-decided failure (its text is the localized prep
+    // string for the cause: R.string.archive_prep_file_type_unknown
+    // when the entry's type stayed unknown,
+    // R.string.archive_prep_output_failed when its output file
+    // could not be created, or the settling extraction's plain
+    // refusal text): prep could not hand this entry a real item
+    // -- no output file exists -- so the item rides along with a
+    // null output and this Failure, and the service records it
+    // failed without extracting, charging space or running the
+    // engine. This is what keeps a dropped entry visible: named
+    // in its log section, counted in the summary, like any other
+    // failed item.
     val prepFailure: DecryptResult.Failure? = null,
     // The staged archive copy's bytes when reading this job's
     // archive needed one at scan/prep time (a pipe-backed 7z),

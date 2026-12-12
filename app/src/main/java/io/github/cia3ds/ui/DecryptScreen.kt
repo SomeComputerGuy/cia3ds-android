@@ -104,7 +104,6 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
-import io.github.cia3ds.service.ArchiveBatchPrep
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchResult
@@ -233,18 +232,40 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // once per job -- the service charges it when the first
     // archive item actually reaches extraction.
     var archiveStagedBytes by mutableStateOf(0L)
-    // The one staged-copy session for this pick, owned here from
-    // its scan through batch prep's settle retry and handed into
-    // its service job on the archive items: one staged copy per
-    // pick, not per phase. Deleted (closed) when the pick is
-    // replaced/cleared (resetForNewInput) -- the job that took it
-    // closes it at job end, and this later close is a no-op -- or
-    // when a new scan supersedes it. Null between picks.
+    // The one staged-copy session for this pick while no job has
+    // taken it, owned here from its scan through batch prep's
+    // settle retry: one staged copy per pick, not per phase.
+    // When a started job takes it (on the archive items it is
+    // handed, single or batch), this reference is dropped (see
+    // dropArchiveSession): the job owns the session from then on
+    // and closes it at job end, so the next use here -- a re-run
+    // of the same pick -- creates a fresh session instead of
+    // reusing the closed one (every stage of which refuses as
+    // unreadable). A session still owned here is closed when the
+    // pick is replaced/cleared (resetForNewInput) or a new scan
+    // supersedes it. Null between picks and after a hand-off.
     private var archiveSession: StagedArchiveSession? = null
     // The pick's staged session, created on first use: the scan
-    // that starts a pick is its first use.
-    private fun archiveSessionOrCreate(): StagedArchiveSession =
+    // that starts a pick is its first use, and after a hand-off
+    // the next use (a re-run of the same pick) creates a fresh
+    // one the same way.
+    internal fun archiveSessionOrCreate(): StagedArchiveSession =
         archiveSession ?: StagedArchiveSession().also { archiveSession = it }
+
+    // Drops this pick's reference to a session a started job took
+    // (on its archive items, which the service reads as the job's
+    // session). The job owns that session from the hand-off and
+    // closes it at job end; keeping the reference here would hand
+    // the closed session to the next run of this pick. Only the
+    // session the job took is dropped -- a different one owned
+    // here now is left alone -- and a dispatch the service
+    // refused never reaches this call, so the session stays owned
+    // here for the retry.
+    internal fun dropArchiveSession(session: StagedArchiveSession?) {
+        if (archiveSession === session) {
+            archiveSession = null
+        }
+    }
 
     // What the space preflights still owe for this pick's stage:
     // nothing while its session already holds the staged copy
@@ -621,8 +642,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         archiveScanJob = null
         // The pick's staged copy ends with the pick: a replaced
         // archive's stage is deleted here, not left for the next
-        // scan's sweep (a job that took the session has already
-        // closed it; close is idempotent).
+        // scan's sweep. A session a job took was already dropped
+        // at hand-off (that job closes it at its end), so this
+        // closes only a session this pick still owned (its scan
+        // or prep made it, but no job started); close is
+        // idempotent.
         archiveSession?.close()
         archiveSession = null
         multiPickScanJob?.cancel()
@@ -850,7 +874,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
                         archiveUri, pickedArchiveName ?: "archive", entry.name, entry.index,
-                        entry.kind, session = archiveSession,
+                        entry.kind, session = archiveSessionOrCreate(),
                     ),
                     output = outUri,
                     displayName = "${pickedArchiveName ?: "archive"} / $entryBase",
@@ -888,6 +912,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             ignoreLowSpace = ignoreLowSpace,
         )) {
             BatchStart.Started -> {
+                // The job took the pick's staged session on its
+                // item and owns it from here (closing it at job
+                // end): drop this pick's reference to it, so the
+                // next run of this pick creates a fresh session
+                // instead of reusing the closed one.
+                dropArchiveSession(
+                    (item.source as? BatchSource.ArchiveEntry)?.session,
+                )
                 singleJob = true
                 isRunning = true
                 percent = 0
@@ -1491,11 +1523,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // clear this scan's spinner either.
         archiveScanJob?.cancel()
         // This pick's one staged session, fresh for the new pick
-        // (resetForNewInput already closed any previous pick's;
-        // the close here covers a scan relaunched without a
-        // reset). The sweep inside the scan job below then takes
-        // whatever a process death left behind.
+        // (resetForNewInput already closed and dropped any
+        // previous pick's; the close+drop here covers a scan
+        // relaunched without a reset). The sweep inside the scan
+        // job below then takes whatever a process death left
+        // behind.
         archiveSession?.close()
+        archiveSession = null
         val session = archiveSessionOrCreate()
         archiveScanJob = viewModelScope.launch {
             try {
@@ -1849,8 +1883,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val capturedGrouped = archiveGrouped
         // The pick's staged session, captured for prep's settle
         // retry (prep does not close a caller session; dispatch
-        // hands it to the service job on the items).
-        val capturedSession = archiveSession
+        // hands it to the service job on the items and drops
+        // this reference when the job starts, so a re-run of
+        // this pick captures a fresh session here instead of
+        // the closed one the last job took). A multi-pick
+        // carries no archive session, so none is created for it.
+        val capturedSession = if (archiveSnapshot != null) {
+            archiveSessionOrCreate()
+        } else {
+            archiveSession
+        }
         // Check the service before preparation: prep creates
         // output files, so it must not run when there is no service
         // to hand the work to. The start button is disabled until
@@ -1894,19 +1936,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             session = capturedSession,
                         )
                     } else {
-                        ArchiveBatchPrep(
-                            buildBatchItemsForDirect(
-                                ctx = appContext,
-                                entries = multiSnapshot ?: emptyList(),
-                                outDir = outDir,
-                                format = capturedFormat,
-                                ndsFormat = capturedNdsFormat,
-                                template = template,
-                            ),
+                        buildBatchItemsForDirect(
+                            ctx = appContext,
+                            entries = multiSnapshot ?: emptyList(),
+                            outDir = outDir,
+                            format = capturedFormat,
+                            ndsFormat = capturedNdsFormat,
+                            template = template,
                         )
                     }
-                } ?: ArchiveBatchPrep(emptyList())
-                val items = prep.items
+                } ?: emptyList()
+                val items = prep
                 // Prep created the (empty) outputs; if it returns into
                 // an already-cancelled job, or the input has since
                 // changed, nothing will dispatch these items, so take
@@ -2004,6 +2044,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             items, format, ndsFormat, isBatch = true,
         )) {
             BatchStart.Started -> {
+                // As at the single dispatch: the job took the
+                // pick's staged session on its items and owns it
+                // from here (closing it at job end), so drop this
+                // pick's reference to it -- the next run of this
+                // pick must create a fresh session, not reuse
+                // the closed one. A multi-pick's items carry no
+                // session, and dropping null is a no-op.
+                dropArchiveSession(
+                    items.firstNotNullOfOrNull { dispatched ->
+                        (dispatched.source as? BatchSource.ArchiveEntry)?.session
+                    },
+                )
                 requestedFormat = format
                 batchJob = true
                 // The new job replaces any finished batch

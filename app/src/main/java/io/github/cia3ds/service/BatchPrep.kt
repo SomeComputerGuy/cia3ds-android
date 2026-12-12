@@ -207,13 +207,6 @@ private fun createBatchOutputFile(
     return outFile
 }
 
-// Batch prep for an archive: the items created, one per entry --
-// entries prep cannot hand over ride along as prep-failure items
-// (see buildBatchItemsForArchive below), never dropped unnamed.
-data class ArchiveBatchPrep(
-    val items: List<BatchItem>,
-)
-
 // Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
 // folder -- except an entry the settled verdict (and, for a
@@ -247,17 +240,48 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     session: StagedArchiveSession? = null,
-): ArchiveBatchPrep {
+): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
     // The pick's one staged copy: the caller's session settles
     // this prep's retries off the same stage its scan made, and
     // rides on the created items into the service job. A
-    // caller-supplied session is not closed here (its owner
-    // deletes it with the pick / at job end); a local one serves
-    // this prep alone and is closed below.
+    // caller-supplied session is not closed here: its caller
+    // hands it to the service job at dispatch (dropping its own
+    // reference then) and the job closes it at job end; a local
+    // one serves this prep alone and is closed below -- and is
+    // never stamped on an item, or the service would take that
+    // closed session as the job's (it takes the first item's) and
+    // every stage would refuse; with no caller session the items
+    // carry null and the service stages its own.
     val ownedSession = session ?: StagedArchiveSession()
+    // The one archive item shape: every archive item carries the
+    // job's one staged-copy charge (the stage this prep's settle
+    // may have made, or the pick scan made before it): the
+    // service charges it on the first archive item that actually
+    // reaches extraction and clears it once its session holds the
+    // stage -- a positional stamp on the first created item would
+    // lose the charge entirely when that item failed its
+    // pre-extract space check before extracting.
+    fun archiveItem(
+        entry: ArchiveEntryInfo,
+        verdict: NdsVerdict,
+        output: Uri?,
+        prepFailure: DecryptResult.Failure? = null,
+    ): BatchItem = BatchItem(
+        source = BatchSource.ArchiveEntry(
+            archiveUri, archiveName, entry.name, entry.index, entry.kind,
+            session = session,
+        ),
+        output = output,
+        displayName = "$archiveName / ${entry.name.substringAfterLast('/')}",
+        inputSizeBytes = entry.size,
+        verdict = verdict,
+        isCia = entry.name.isCiaName(),
+        prepFailure = prepFailure,
+        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+    )
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
             // Reuse an existing grouped folder found in the same
@@ -297,27 +321,18 @@ suspend fun buildBatchItemsForArchive(
                 // every entry is recorded as a prep failure (see
                 // the settle/create failures in the loop below)
                 // instead of the whole batch vanishing here.
-                ?: return ArchiveBatchPrep(
-                    entries.map { entry ->
-                        val entryFileName = entry.name.substringAfterLast('/')
-                        BatchItem(
-                            source = BatchSource.ArchiveEntry(
-                                archiveUri, archiveName, entry.name, entry.index, entry.kind,
-                                session = ownedSession,
+                ?: return entries.map { entry ->
+                    archiveItem(
+                        entry = entry,
+                        verdict = entry.verdict,
+                        output = null,
+                        prepFailure = DecryptResult.Failure(
+                            ctx.getString(
+                                R.string.archive_prep_grouped_folder_failed, archiveBaseName,
                             ),
-                            output = null,
-                            displayName = "$archiveName / $entryFileName",
-                            inputSizeBytes = entry.size,
-                            verdict = entry.verdict,
-                            isCia = entry.name.isCiaName(),
-                            prepFailure = DecryptResult.Failure(
-                                ctx.getString(
-                                    R.string.archive_prep_grouped_folder_failed, archiveBaseName,
-                                ),
-                            ),
-                        )
-                    },
-                )
+                        ),
+                    )
+                }
         } else {
             outDir
         }
@@ -355,25 +370,17 @@ suspend fun buildBatchItemsForArchive(
                 verdict = settled.verdict
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
+                    val failureText = settled.refused?.let { refused ->
+                        archiveRefusalText(
+                            ctx, refused.reason, refused.neededBytes, refused.limitBytes,
+                        )
+                    } ?: ctx.getString(R.string.archive_prep_file_type_unknown)
                     out.add(
-                        BatchItem(
-                            source = BatchSource.ArchiveEntry(
-                                archiveUri, archiveName, entryName, entry.index, entry.kind,
-                                session = ownedSession,
-                            ),
-                            output = null,
-                            displayName = "$archiveName / $entryFileName",
-                            inputSizeBytes = entry.size,
+                        archiveItem(
+                            entry = entry,
                             verdict = verdict,
-                            isCia = entryName.isCiaName(),
-                            prepFailure = DecryptResult.Failure(
-                                settled.refused?.let { refused ->
-                                    archiveRefusalText(
-                                        ctx, refused.reason, refused.neededBytes, refused.limitBytes,
-                                    )
-                                } ?: "could not identify file type",
-                            ),
-                            stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+                            output = null,
+                            prepFailure = DecryptResult.Failure(failureText),
                         ),
                     )
                     continue
@@ -390,20 +397,7 @@ suspend fun buildBatchItemsForArchive(
             // profile) still pays its one extraction in the
             // service, whose sniff decides then.
             if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, null)) {
-                out.add(
-                    BatchItem(
-                        source = BatchSource.ArchiveEntry(
-                            archiveUri, archiveName, entryName, entry.index, entry.kind,
-                            session = ownedSession,
-                        ),
-                        output = null,
-                        displayName = "$archiveName / $entryFileName",
-                        inputSizeBytes = entry.size,
-                        verdict = verdict,
-                        isCia = entryName.isCiaName(),
-                        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
-                    )
-                )
+                out.add(archiveItem(entry = entry, verdict = verdict, output = null))
                 continue
             }
             val createdFile = createBatchOutputFile(
@@ -422,50 +416,20 @@ suspend fun buildBatchItemsForArchive(
                 // drop (see the settle failure above).
                 Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
                 out.add(
-                    BatchItem(
-                        source = BatchSource.ArchiveEntry(
-                            archiveUri, archiveName, entryName, entry.index, entry.kind,
-                            session = ownedSession,
-                        ),
-                        output = null,
-                        displayName = "$archiveName / $entryFileName",
-                        inputSizeBytes = entry.size,
+                    archiveItem(
+                        entry = entry,
                         verdict = verdict,
-                        isCia = entryName.isCiaName(),
+                        output = null,
                         prepFailure = DecryptResult.Failure(
                             ctx.getString(R.string.archive_prep_output_failed),
                         ),
-                        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
                     ),
                 )
                 continue
             }
             val outFile = createdFile
             createdFiles += outFile
-            out.add(
-                BatchItem(
-                    source = BatchSource.ArchiveEntry(
-                        archiveUri, archiveName, entryName, entry.index, entry.kind,
-                        session = ownedSession,
-                    ),
-                    output = outFile.uri,
-                    displayName = "$archiveName / $entryFileName",
-                    inputSizeBytes = entry.size,
-                    verdict = verdict,
-                    isCia = entryName.isCiaName(),
-                    // Every archive item carries the job's one
-                    // staged-copy charge (the stage this prep's
-                    // settle may have just made, or the pick scan
-                    // made before it): the service charges it on
-                    // the first archive item that actually reaches
-                    // extraction and clears it once its session
-                    // holds the stage -- a positional stamp on the
-                    // first created item would lose the charge
-                    // entirely when that item failed its
-                    // pre-extract space check before extracting.
-                    stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
-                )
-            )
+            out.add(archiveItem(entry = entry, verdict = verdict, output = outFile.uri))
         }
         // A grouped folder created here that took no file (every
         // entry unsettled or a decided no-op) must not be left
@@ -473,7 +437,7 @@ suspend fun buildBatchItemsForArchive(
         if (createdFiles.isEmpty()) {
             createdDir?.let { runCatching { it.delete() } }
         }
-        return ArchiveBatchPrep(out)
+        return out
     } catch (t: Throwable) {
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }
@@ -500,6 +464,24 @@ suspend fun buildBatchItemsForDirect(
     ndsFormat: NdsOutputFormat,
     template: String,
 ): List<BatchItem> {
+    // The one direct item shape, the twin of the archive builder's
+    // archiveItem above.
+    fun directItem(
+        entry: MultiPickEntryInfo,
+        verdict: NdsVerdict,
+        output: Uri?,
+        ciaProfile: CiaProfileAttempt,
+        prepFailure: DecryptResult.Failure? = null,
+    ): BatchItem = BatchItem(
+        source = BatchSource.Direct(entry.uri),
+        output = output,
+        displayName = entry.name,
+        inputSizeBytes = entry.size,
+        verdict = verdict,
+        isCia = entry.name.isCiaName(),
+        ciaProfile = ciaProfile,
+        prepFailure = prepFailure,
+    )
     val createdFiles = mutableListOf<DocumentFile>()
     try {
         val out = mutableListOf<BatchItem>()
@@ -530,16 +512,15 @@ suspend fun buildBatchItemsForDirect(
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
                     out.add(
-                        BatchItem(
-                            source = BatchSource.Direct(entry.uri),
-                            output = null,
-                            displayName = entry.name,
-                            inputSizeBytes = entry.size,
+                        directItem(
+                            entry = entry,
                             verdict = verdict,
-                            isCia = entry.name.isCiaName(),
+                            output = null,
                             ciaProfile = entry.ciaProfile,
-                            prepFailure = DecryptResult.Failure("could not identify file type"),
-                        )
+                            prepFailure = DecryptResult.Failure(
+                                ctx.getString(R.string.archive_prep_file_type_unknown),
+                            ),
+                        ),
                     )
                     continue
                 }
@@ -573,15 +554,12 @@ suspend fun buildBatchItemsForDirect(
             val profile = (profileAttempt as? CiaProfileAttempt.Settled)?.profile
             if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
                 out.add(
-                    BatchItem(
-                        source = BatchSource.Direct(entry.uri),
-                        output = null,
-                        displayName = entry.name,
-                        inputSizeBytes = entry.size,
+                    directItem(
+                        entry = entry,
                         verdict = verdict,
-                        isCia = entry.name.isCiaName(),
+                        output = null,
                         ciaProfile = profileAttempt,
-                    )
+                    ),
                 )
                 continue
             }
@@ -601,31 +579,27 @@ suspend fun buildBatchItemsForDirect(
                 // drop (see the settle failure above).
                 Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
                 out.add(
-                    BatchItem(
-                        source = BatchSource.Direct(entry.uri),
-                        output = null,
-                        displayName = entry.name,
-                        inputSizeBytes = entry.size,
+                    directItem(
+                        entry = entry,
                         verdict = verdict,
-                        isCia = entry.name.isCiaName(),
+                        output = null,
                         ciaProfile = profileAttempt,
-                        prepFailure = DecryptResult.Failure("could not create output file"),
-                    )
+                        prepFailure = DecryptResult.Failure(
+                            ctx.getString(R.string.archive_prep_output_failed),
+                        ),
+                    ),
                 )
                 continue
             }
             val outFile = createdFile
             createdFiles += outFile
             out.add(
-                BatchItem(
-                    source = BatchSource.Direct(entry.uri),
-                    output = outFile.uri,
-                    displayName = entry.name,
-                    inputSizeBytes = entry.size,
+                directItem(
+                    entry = entry,
                     verdict = verdict,
-                    isCia = entry.name.isCiaName(),
+                    output = outFile.uri,
                     ciaProfile = profileAttempt,
-                )
+                ),
             )
         }
         return out
