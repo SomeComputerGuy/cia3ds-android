@@ -2753,6 +2753,11 @@ private fun JobActionBar(
             fill = 0f,
             fillColor = scheme.primary,
             label = when {
+                // The output is picked and its space preflight is
+                // still running (canStart already greys the pill
+                // out): say so instead of sitting on the start
+                // label, as the detecting/unsettled labels do.
+                state.checkingSpace -> stringResource(R.string.space_checking)
                 singleDetecting -> stringResource(R.string.nds_format_detecting)
                 singleUnsettled -> stringResource(R.string.nds_format_unsettled)
                 else -> actionLabel
