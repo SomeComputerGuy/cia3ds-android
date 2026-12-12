@@ -157,10 +157,13 @@ private data class BatchSpaceCandidate(
 // multi-pick) or an unsupported name. Carries the Uri like every
 // other tile: display names are not unique across folders, so
 // keying (or removing) by name would collide on two same-named
-// skipped files.
+// skipped files. It also carries the size the scan already queried
+// for it (-1 when the provider reported none), so the Add files
+// duplicate rule covers skipped tiles by name+size like entries.
 data class MultiPickSkippedInfo(
     val uri: Uri,
     val name: String,
+    val size: Long,
     val isZip: Boolean,
 )
 
@@ -224,6 +227,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // input generation is still current), and only this job
     // clears multiPickScanning when it ends.
     private var multiPickScanJob: Job? = null
+    // The in-flight Add files gather (name+size on IO ahead of its
+    // settle scan), kept like the scans so a new input cancels it
+    // outright instead of leaving it querying picked Uris for a
+    // selection already replaced; the generation check at its
+    // landing stays as backstop.
+    private var additionalAcceptJob: Job? = null
+    // The in-flight single-file accept (its name+size gather), kept
+    // so a second pick supersedes a first pick still querying a
+    // slow provider synchronously at entry (see acceptPickedUris)
+    // and a new input cancels it like the scans.
+    private var acceptJob: Job? = null
     // Per-file 3DS preview cache for the multi-pick tiles: a Uri
     // present here (even with a null value) has been fetched once
     // for this selection and is never re-fetched. NDS tiles need
@@ -231,6 +245,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val multiPickPreviews = mutableStateMapOf<Uri, GamePreview?>()
     val multiPickPreviewLoading = mutableStateMapOf<Uri, Boolean>()
     private val multiPickPreviewSemaphore = Semaphore(3)
+    // The in-flight preview fetches, by Uri, kept like the scans so
+    // a new input (or a tile's removal) cancels them outright:
+    // queued fetches must not keep opening discarded files (a
+    // preview can even run a CDN seed lookup) while blocking the
+    // new input's fetches on the semaphore. The generation and
+    // entry checks at each landing stay as backstop.
+    private val multiPickPreviewJobs = mutableMapOf<Uri, Job>()
     var format by mutableStateOf(OutputFormat.Cia)
     var ndsFormat by mutableStateOf(NdsOutputFormat.Nds)
     // The 3DS format the current/last job was launched with:
@@ -509,8 +530,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // at least one Success (a single job's result, or any batch
     // item's): the left panel's bottom button then offers Clear all
     // instead of adding more files. An AlreadyDecrypted skip is not
-    // a success, and a cancelled batch carries no per-item results
-    // here, so it reads as none either. Cleared with the finished
+    // a success. A cancelled batch carries the results it finished
+    // before the cut (BatchState.Cancelled), so a batch stopped by
+    // the user or cut by the foreground time limit after some items
+    // succeeded reads as a success here too, and one stopped before
+    // any item finished reads as none. Cleared with the finished
     // display itself (resetRuntime, via every new input): a new
     // pick or a new run returns the button to its normal state.
     fun hasSuccessfulRun(): Boolean =
@@ -543,6 +567,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         zipScanJob = null
         multiPickScanJob?.cancel()
         multiPickScanJob = null
+        additionalAcceptJob?.cancel()
+        additionalAcceptJob = null
+        acceptJob?.cancel()
+        acceptJob = null
+        multiPickPreviewJobs.values.forEach { it.cancel() }
+        multiPickPreviewJobs.clear()
         singleFileUri = null
         singleFileName = null
         singleFileSize = -1L
@@ -877,6 +907,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // spent on superseded inputs.
     fun acceptPickedUris(uris: List<Uri>, unsupportedErrorRes: Int) {
         if (uris.isEmpty()) return
+        // Supersede a prior in-flight single-file accept
+        // synchronously at entry, before any IO: while its query
+        // runs nothing is installed yet (the input mode still
+        // reads as the old input), so a second pick must win even
+        // when the first pick's slow provider answers during the
+        // second pick's query. Cancelling the tracked job here --
+        // not bumping inputGeneration, which would strand the
+        // current input's sniff with previewLoading stuck true --
+        // makes the stale delivery drop itself; the generation
+        // check below stays as backstop for an input change.
+        acceptJob?.cancel()
+        acceptJob = null
         val acceptGeneration = inputGeneration
         if (uris.size > 1) {
             resetForNewInput()
@@ -885,7 +927,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             return
         }
         val uri = uris.single()
-        viewModelScope.launch {
+        acceptJob = viewModelScope.launch {
             val (name, size) = withContext(Dispatchers.IO) {
                 // One provider query for name+size (see
                 // queryPickedNameAndSize): DocumentFile.name and
@@ -946,15 +988,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // starting one would cancel the running scan and its files
         // would never land, and the duplicate check below cannot
         // see files still being scanned. The Add files button is
-        // disabled in both windows; this guard is the same rule at
-        // the state layer, for a picker result already in flight
-        // when the window opened. A fresh pick still replaces the
-        // input through resetForNewInput, which cancels a running
-        // scan deliberately.
-        if (multiPickScanning || additionalAccepting) return
+        // disabled in both windows; this guard mirrors the full
+        // entry rule at the state layer (the input-switch
+        // predicate plus both scan windows plus a single file's
+        // still-running sniff), for a picker result already in
+        // flight when the window opened. A fresh pick still
+        // replaces the input through resetForNewInput, which
+        // cancels a running scan deliberately.
+        if (isRunning || jobRunning || preparingBatch || checkingSpace ||
+            multiPickScanning || additionalAccepting ||
+            (inputMode == InputMode.SingleFile && previewLoading)
+        ) return
         additionalAccepting = true
         val acceptGeneration = inputGeneration
-        viewModelScope.launch {
+        additionalAcceptJob = viewModelScope.launch {
             // Name+size first, on IO (see acceptPickedUris): the
             // duplicate check below needs both, and no provider
             // work may sit on the picker callback.
@@ -984,14 +1031,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         existingUris += entry.uri
                         if (entry.size >= 0L) existingNameSizes += entry.name to entry.size
                     }
-                    multiPickSkipped.forEach { existingUris += it.uri }
+                    multiPickSkipped.forEach { skipped ->
+                        existingUris += skipped.uri
+                        if (skipped.size >= 0L) {
+                            existingNameSizes += skipped.name to skipped.size
+                        }
+                    }
                 }
                 else -> {
                     additionalAccepting = false
                     return@launch
                 }
             }
-            val fresh = mutableListOf<Uri>()
+            // The gathered triples ride on to the scan below, so
+            // each appended file is provider-queried once (here, for
+            // the duplicate decision) and the tile names/sizes are
+            // the very readings that decision was made on.
+            val fresh = mutableListOf<Triple<Uri, String, Long>>()
             val duplicateNames = mutableListOf<String>()
             for ((uri, name, size) in picked) {
                 val duplicate = uri in existingUris ||
@@ -999,7 +1055,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 if (duplicate) {
                     duplicateNames += name
                 } else {
-                    fresh += uri
+                    fresh += Triple(uri, name, size)
                     existingUris += uri
                     if (size >= 0L) existingNameSizes += name to size
                 }
@@ -1034,22 +1090,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             // like a multi-pick removed down to one entry does
             // the other way (afterMultiPickRemoval). Its sniff,
             // if still running, is superseded by the scan's. The
-            // fetched preview's profile rides on the entry as a
-            // settled attempt, exactly as the single-file item
-            // carries it: prep then decides from it instead of
-            // sniffing the same uri again.
+            // cached preview rides in multiPickPreviews below,
+            // which startBatch reads -- the entry itself is built
+            // with the default NotTried, as the scan builds them.
             if (inputMode == InputMode.SingleFile) {
                 val uri = singleFileUri
                 if (uri != null) {
                     singleSniffJob?.cancel()
                     singleSniffJob = null
-                    val carriedProfile = gamePreview?.let {
-                        CiaProfileAttempt.Settled(it.toCiaProfile())
-                    } ?: CiaProfileAttempt.NotTried
                     multiPickEntries = listOf(
                         MultiPickEntryInfo(
                             uri, singleFileName ?: "", singleFileSize, ndsVerdict,
-                            carriedProfile,
                         ),
                     )
                     if (singlePreviewFetched) {
@@ -1065,9 +1116,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             // The scan owns the running flag from here on:
             // startMultiPickScan sets multiPickScanning in the same
             // synchronous handover, so the button stays disabled
-            // across the gather-to-scan seam.
+            // across the gather-to-scan seam. The gathered triples
+            // go with it: the scan does not re-query these files.
             additionalAccepting = false
-            startMultiPickScan(fresh)
+            startMultiPickScan(preGathered = fresh)
         }
     }
 
@@ -1277,7 +1329,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     val candProfile = cand.uri?.let { multiPickPreviews[it] }
                         ?.toCiaProfile()
                     if (alreadyDecryptedNoOp(
-                            cand.verdict, cand.name, format, ndsFormat, candProfile,
+                            cand.verdict, cand.name,
+                            capturedFormat, capturedNdsFormat, candProfile,
                         )
                     ) {
                         continue
@@ -1364,12 +1417,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // startZipScan. Name and size are gathered on IO alongside the
     // sniff of each supported file -- the picker callback must not
     // block the main thread on a provider query per picked file.
-    // The pick is split by those names, entries and skipped land
-    // together (appended to any already listed, for files added to
-    // an existing selection), and a failed sniff leaves the entry
-    // Unknown for batch prep's retry. A size the provider did not
-    // report lands as -1 (unknown), never a measured-looking 0.
-    fun startMultiPickScan(uris: List<Uri>) {
+    // An append hands in the triples its gather already queried
+    // (preGathered) and the scan does not re-query them; a fresh
+    // pick passes its Uris and the scan queries them here, exactly
+    // as before. The pick is split by those names, entries and
+    // skipped land together (appended to any already listed, for
+    // files added to an existing selection), and a failed sniff
+    // leaves the entry Unknown for batch prep's retry. A size the
+    // provider did not report lands as -1 (unknown), never a
+    // measured-looking 0.
+    fun startMultiPickScan(
+        uris: List<Uri> = emptyList(),
+        preGathered: List<Triple<Uri, String, Long>>? = null,
+    ) {
         val scanGeneration = inputGeneration
         // A scan still running for an earlier pick (or an earlier
         // append) is superseded: cancel it so the two never race
@@ -1383,8 +1443,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             try {
                 val (entries, skipped) = withContext(Dispatchers.IO) {
                     // One provider query per Uri for name+size (see
-                    // queryPickedNameAndSize), not one per property.
-                    val picked = uris.map { uri ->
+                    // queryPickedNameAndSize), not one per property
+                    // -- unless the gather already queried them
+                    // (an append's preGathered triples).
+                    val picked = preGathered ?: uris.map { uri ->
                         val (name, size) = queryPickedNameAndSize(appContext, uri)
                         Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                     }
@@ -1404,6 +1466,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             MultiPickSkippedInfo(
                                 picked[index].first,
                                 picked[index].second,
+                                picked[index].third,
                                 isZip = index in split.skippedZipIndices.toSet(),
                             )
                         }
@@ -1414,13 +1477,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // pick's lists are empty, so this is the same
                     // publish): existing entries keep their
                     // settled verdicts and tiles, only the newly
-                    // scanned files join them.
-                    val knownUris = multiPickEntries.map { it.uri }.toSet() +
-                        multiPickSkipped.map { it.uri }
-                    multiPickEntries = multiPickEntries +
-                        entries.filter { it.uri !in knownUris }
-                    multiPickSkipped = multiPickSkipped +
-                        skipped.filter { it.uri !in knownUris }
+                    // scanned files join them. No known-Uri filter
+                    // is needed at this seam: the gather already
+                    // dropped duplicates against the listed files
+                    // (the single dedupe), and the identity check
+                    // above lets only this, the latest scan land.
+                    multiPickEntries = multiPickEntries + entries
+                    multiPickSkipped = multiPickSkipped + skipped
                 }
             } catch (t: CancellationException) {
                 throw t
@@ -1443,8 +1506,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // three at a time. Each settled 3DS entry is fetched once per
     // selection (see multiPickPreviews); a null result is cached
     // too, so a file with no preview is not re-read on every
-    // recomposition. A fetch landing after its entry was removed
-    // or the input changed is dropped, never cached.
+    // recomposition. The fetches are tracked in
+    // multiPickPreviewJobs like the scans: a new input
+    // (resetForNewInput) or the entry's own removal cancels them,
+    // so queued fetches never open discarded files or hold the
+    // semaphore ahead of the new input's fetches. A fetch landing
+    // after its entry was removed or the input changed is dropped,
+    // never cached (the generation/entry checks stay as backstop).
     fun loadMultiPickPreviews() {
         if (inputMode != InputMode.MultiPick) return
         val loadGeneration = inputGeneration
@@ -1456,7 +1524,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         pending.forEach { entry ->
             multiPickPreviewLoading[entry.uri] = true
-            viewModelScope.launch {
+            var previewJob: Job? = null
+            previewJob = viewModelScope.launch {
                 try {
                     val preview = multiPickPreviewSemaphore.withPermit {
                         runCatchingCancellable { Cia3ds.get(appCtx).preview(entry.uri) }
@@ -1476,8 +1545,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     if (inputGeneration == loadGeneration) {
                         multiPickPreviewLoading.remove(entry.uri)
                     }
+                    if (multiPickPreviewJobs[entry.uri] === previewJob) {
+                        multiPickPreviewJobs.remove(entry.uri)
+                    }
                 }
             }
+            multiPickPreviewJobs[entry.uri] = previewJob
         }
     }
 
@@ -1495,6 +1568,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (multiPickEntries.none { it.uri == entry.uri }) {
             multiPickPreviews.remove(entry.uri)
             multiPickPreviewLoading.remove(entry.uri)
+            multiPickPreviewJobs.remove(entry.uri)?.cancel()
         }
         afterMultiPickRemoval()
     }
@@ -1849,11 +1923,15 @@ fun DecryptScreen(state: DecryptUiState) {
     // never this root, and so never the input tiles below.
     ServiceMirror(service, state)
 
-    // While a job runs (single, batch or batch prep) the input cannot
-    // change: the pickers are disabled on this predicate, and an
-    // incoming VIEW intent waits pending on it (see the effect at
-    // the bottom of this composable).
-    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch || state.checkingSpace
+    // While a job runs (single, batch or batch prep), a space
+    // check runs, or an Add files gather is still collecting its
+    // picks ahead of the append scan, the input cannot change:
+    // the pickers are disabled on this predicate, the start pill
+    // gates on the gather too (canStart), and an incoming VIEW
+    // intent waits pending on it (see the effect at the bottom of
+    // this composable).
+    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch ||
+        state.checkingSpace || state.additionalAccepting
 
     var pendingLowSpace by state::pendingLowSpace
 
@@ -2092,6 +2170,7 @@ fun DecryptScreen(state: DecryptUiState) {
             !jobRunning &&
             !zipScanning &&
             !multiPickScanning &&
+            !state.additionalAccepting &&
             !batchNoSettled &&
             when (inputMode) {
                 InputMode.SingleFile -> singleFileUri != null
@@ -2236,10 +2315,17 @@ fun DecryptScreen(state: DecryptUiState) {
                 // close the list. Each group's row appears only
                 // with its group, and each tile's X removes just
                 // that file. Tiles exist only once the settle
-                // scan has published its entries (scanning clears
-                // in the same step), so there is no tile to remove
-                // while the scan runs.
-                val tileClearEnabled = !inputSwitchDisabled
+                // scan has published its entries, so a fresh pick
+                // has no tile while its scan runs -- but an append
+                // scan (and the gather ahead of it) runs beside the
+                // tiles already listed, so the tile X is disabled
+                // while either window runs, exactly like the Add
+                // files button: removing down to one entry or none
+                // in that window would resetForNewInput and silently
+                // cancel the append. The gather window is already
+                // in inputSwitchDisabled; the scan window joins it
+                // here.
+                val tileClearEnabled = !inputSwitchDisabled && !multiPickScanning
                 val threeDsEntries = multiPickEntries.filter {
                     it.verdict == NdsVerdict.NotNds
                 }
@@ -2689,13 +2775,16 @@ fun DecryptScreen(state: DecryptUiState) {
         if (service == null || !state.serviceMirrorSettled) return@LaunchedEffect
         // Same gate as the pickers, re-read live at execution
         // time rather than trusting the composition-captured
-        // inputSwitchDisabled: while a job runs (or a space check
-        // runs), an incoming file must not reset the UI (that
-        // would orphan the job, which resetRuntime cannot
-        // cancel). Leave it pending -- this effect re-runs when
-        // the job ends and consumes it then; clearing it here
+        // inputSwitchDisabled: while a job runs, a space check
+        // runs, or an Add files gather is collecting its picks, an
+        // incoming file must not reset the UI (that would orphan
+        // the job, which resetRuntime cannot cancel, or cancel the
+        // gather's append). Leave it pending -- this effect re-runs
+        // when the job ends and consumes it then; clearing it here
         // would drop the open silently.
-        if (state.isRunning || state.jobRunning || state.preparingBatch || state.checkingSpace) {
+        if (state.isRunning || state.jobRunning || state.preparingBatch ||
+            state.checkingSpace || state.additionalAccepting
+        ) {
             return@LaunchedEffect
         }
         // Forward only: the name lookup and install run on
@@ -2860,7 +2949,12 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 if (bs.isBatch) {
                     if (!state.batchJob) return@LaunchedEffect
                     state.batchCancelled = true
-                    state.finishedBatchResults = null
+                    // Keep the results the run finished before the
+                    // cut: hasSuccessfulRun decides Clear all from
+                    // them, so a stopped batch with a success offers
+                    // it like a finished one. The pill below still
+                    // reads cancelled (batchCancelled wins there).
+                    state.finishedBatchResults = bs.results
                     state.cancelReason = bs.reason
                     state.isRunning = false
                     return@LaunchedEffect
@@ -2926,7 +3020,9 @@ private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
 // DecryptUiState mirrors, so a progress tick recomposes this bar
 // alone. A finished batch (finishedBatchResults) shows its
 // summary bar instead of re-arming the start button for the same
-// input; resetForNewInput clearing the mirror is what re-arms it.
+// input, and a cancelled batch shows its cancelled pill over the
+// results it finished before the cut; resetForNewInput clearing
+// the mirror is what re-arms it.
 @Composable
 private fun JobActionBar(
     state: DecryptUiState,
@@ -2991,17 +3087,11 @@ private fun JobActionBar(
             onClick = onStopTap,
             onClickLabel = stopLabel,
         )
-        state.finishedBatchResults != null -> {
-            val results = state.finishedBatchResults!!
-            val ok = results.count { it.result is DecryptResult.Success }
-            val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
-            val failed = results.count { it.result is DecryptResult.Failure }
-            ProgressPillState(
-                fill = 1f,
-                fillColor = if (failed > 0) scheme.error else scheme.primary,
-                label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
-            )
-        }
+        // Checked before the finished-summary pill: a cancelled
+        // batch mirrors the results it finished before the cut
+        // (for the Clear all decision), but its pill still reads
+        // cancelled (or the foreground time limit), never a done
+        // summary over the items that never ran.
         state.batchCancelled -> ProgressPillState(
             1f,
             if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
@@ -3017,6 +3107,17 @@ private fun JobActionBar(
                 },
             ),
         )
+        state.finishedBatchResults != null -> {
+            val results = state.finishedBatchResults!!
+            val ok = results.count { it.result is DecryptResult.Success }
+            val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
+            val failed = results.count { it.result is DecryptResult.Failure }
+            ProgressPillState(
+                fill = 1f,
+                fillColor = if (failed > 0) scheme.error else scheme.primary,
+                label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
+            )
+        }
         // Ownership, not the input's isBatch, gates the finished
         // single pills: a 1-item batch's mirrors are batch-owned
         // (finishedBatchResults above), never lastResult.
@@ -3059,10 +3160,12 @@ private fun JobActionBar(
                 state.checkingSpace -> stringResource(R.string.space_checking)
                 singleDetecting -> stringResource(R.string.nds_format_detecting)
                 singleUnsettled -> stringResource(R.string.nds_format_unsettled)
-                // No tile exists while the multi-pick settle scan
-                // runs (its entries land together at the end), so
-                // the bar states the scan here instead of above an
-                // empty list.
+                // The multi-pick settle scan's progress is stated
+                // here: on a fresh pick no tile exists yet while it
+                // runs (its entries land together at the end), and
+                // on an append the tiles already listed stay beside
+                // it -- either way the bar says the scan is running
+                // instead of offering a start over it.
                 state.multiPickScanning -> stringResource(R.string.zip_scanning)
                 else -> actionLabel
             },
@@ -3233,7 +3336,6 @@ private fun GamePreviewCard(
             null
         },
         loading = loading,
-        scanning = loading,
         clear = clear,
     )
 }
