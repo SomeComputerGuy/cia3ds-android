@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Log
 import io.github.cia3ds.jni.NdsVerdict
+import java.util.Locale
 
 sealed interface SpaceCheckResult {
     data class Ok(val available: Long, val needed: Long) : SpaceCheckResult
@@ -158,55 +159,60 @@ private fun fsidOf(path: String): Long? =
 // where bytes move: a zip extraction writes its temp into the
 // cache volume, each finished item's output shrinks the
 // destination, and each item's temp deletion frees cache again.
-// refreshed() re-reads both: the cache side is a local path, so
+// refreshed(uri) re-reads both: the cache side is a local path, so
 // its StatFs is a plain local read; the destination side is a SAF
 // uri (no trustworthy local path exists for one -- a document id
 // is not a filesystem path), so refreshed(uri) re-opens the uri
 // it is handed read-only and StatFs'es the fd through
 // /proc/self/fd, exactly as the initial resolution did. The
 // caller hands it the current item's output uri -- a document
-// prep created and nothing has deleted yet -- never just the
-// stored resolution uri: a failed, skipped or cancelled item's
-// output is taken back (deleted), so re-opening the first item's
-// output would fail at every later refresh and the stale
-// destination snapshot would silently survive the batch. A
-// caller with no current output passes null and refreshed()
-// falls back to the stored uri; a side whose open fails keeps
-// the snapshot it had. The service refreshes after an extract
-// and at each item boundary, so later items gate on the free
-// space the earlier ones left, never on the batch-start snapshot.
+// prep created and nothing has deleted yet -- never a stored
+// resolution uri: a failed, skipped or cancelled item's output is
+// taken back (deleted), so re-opening an earlier item's output
+// would fail and the stale destination snapshot would silently
+// survive the batch. A refresh that changed only the cache side
+// (a zip extraction wrote only its temp there; the destination
+// snapshot cannot have moved) uses refreshedCache() instead of
+// re-opening the destination at all. The service refreshes the
+// cache side after an extract and both sides at an item's first
+// space check, so later items gate on the free space the earlier
+// ones left, never on the batch-start snapshot.
 class SpaceVolumes internal constructor(
     private val cacheVolume: SpaceVolume?,
     private val destVolume: SpaceVolume?,
     private val cachePath: String? = null,
     private val destCtx: Context? = null,
-    private val destUri: Uri? = null,
 ) {
-    // A copy of these volumes with free space re-read: cache from
-    // its path, destination by re-opening destinationUri
-    // read-only and StatFs'ing the fd (null falls back to the
-    // stored uri). The copy stores the uri used, so a later null
-    // refresh falls back to the most recent document handed in.
-    // A side that no longer resolves keeps the snapshot it had.
-    fun refreshed(destinationUri: Uri?): SpaceVolumes {
-        val freshCache = if (cacheVolume == null || cachePath == null) {
+    // The cache side of these volumes with its free space re-read
+    // from its path; the snapshot it had when the path no longer
+    // resolves.
+    private fun refreshedCacheVolume(): SpaceVolume? =
+        if (cacheVolume == null || cachePath == null) {
             cacheVolume
         } else {
             runCatching { StatFs(cachePath).availableBytes }.getOrNull()
                 ?.let { cacheVolume.copy(availableBytes = it) } ?: cacheVolume
         }
-        val ctx = destCtx
-        val uri = destinationUri ?: destUri
-        val freshDest = if (ctx == null || uri == null) {
-            destVolume
-        } else {
-            val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }
+
+    // A copy of these volumes with free space re-read: cache from
+    // its path, destination by re-opening destinationUri read-only
+    // and StatFs'ing the fd. A side that no longer resolves keeps
+    // the snapshot it had.
+    fun refreshed(destinationUri: Uri): SpaceVolumes {
+        val freshDest = destCtx?.let { ctx ->
+            val pfd = runCatching { ctx.contentResolver.openFileDescriptor(destinationUri, "r") }
                 .onFailure { Log.w(TAG, "refreshed() destination fd open failed", it) }
                 .getOrNull()
-            pfd?.use { volumeFromFd(it) } ?: destVolume
-        }
-        return SpaceVolumes(freshCache, freshDest, cachePath, destCtx, uri)
+            pfd?.use { volumeFromFd(it) }
+        } ?: destVolume
+        return SpaceVolumes(refreshedCacheVolume(), freshDest, cachePath, destCtx)
     }
+
+    // A copy of these volumes with only the cache side re-read:
+    // the destination snapshot is handed back untouched (see the
+    // class comment).
+    fun refreshedCache(): SpaceVolumes =
+        SpaceVolumes(refreshedCacheVolume(), destVolume, cachePath, destCtx)
 
     fun checkFreeSpace(
         cacheNeededBytes: Long,
@@ -264,12 +270,12 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     // The destination side resolves through an fd on the uri
     // itself, StatFs'ed through /proc/self/fd: a SAF uri's document
     // id is not a filesystem path, so no local-path guess can name
-    // its volume. The uri (and the application context, to re-open
-    // uris) ride on SpaceVolumes: the uri is refreshed()'s
-    // fallback when a caller has no current output document to
-    // hand it -- the service hands the current item's output on
-    // every refresh that has one, because this resolution uri
-    // (the first item's output) may already have been taken back.
+    // its volume. The application context rides on SpaceVolumes
+    // so refreshed() can re-open uris; the uri itself is not
+    // stored -- every refresh hands in the current item's output,
+    // because this resolution uri (the first item's output) may
+    // already have been taken back by the time a later item
+    // refreshes.
     val appCtx = ctx.applicationContext
     val destVolume = destinationUri?.let { uri ->
         val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "r") }
@@ -278,7 +284,7 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
         pfd.use { volumeFromFd(it) }
     }
 
-    return SpaceVolumes(cacheVolume, destVolume, ctx.cacheDir.path, appCtx, destinationUri)
+    return SpaceVolumes(cacheVolume, destVolume, ctx.cacheDir.path, appCtx)
 }
 
 private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
@@ -322,5 +328,5 @@ fun formatBytes(bytes: Long): String {
         v /= 1024.0
         i++
     }
-    return if (i == 0) "${bytes} B" else String.format("%.1f %s", v, units[i])
+    return if (i == 0) "${bytes} B" else String.format(Locale.US, "%.1f %s", v, units[i])
 }

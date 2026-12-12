@@ -7,7 +7,9 @@ import java.io.PrintWriter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
@@ -66,13 +68,18 @@ object LogStream {
     // lines (start time, free RAM/storage) are computed once per
     // job, so the in-app log and the saved log file start with
     // identical lines instead of two readings taken moments apart.
-    @Synchronized
+    // Queued UI lines are drained before the truncate below, so a
+    // line queued for the previous job lands in that job's log,
+    // never under this job's header (see appendUiLine).
     fun start(ctx: Context, header: List<String>) {
-        runCatching { writer?.flush(); writer?.close() }
-        val f = file(ctx)
-        runCatching { f.parentFile?.mkdirs() }
-        writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
-        header.forEach { line -> this.append(line) }
+        drainUiLines()
+        synchronized(this) {
+            runCatching { writer?.flush(); writer?.close() }
+            val f = file(ctx)
+            runCatching { f.parentFile?.mkdirs() }
+            writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
+            header.forEach { line -> this.append(line) }
+        }
     }
 
     @Synchronized
@@ -102,9 +109,28 @@ object LogStream {
     // above -- calls keep their order, a second identical refusal
     // written after the first, never raced past it -- and the
     // queued write then takes the same synchronized paths as a
-    // direct call did.
+    // direct call did. The queued write decides writer-vs-file
+    // when it runs, against the job live at that moment; start
+    // and stop drain the queue before they truncate or close, so
+    // every line queued before a job boundary has run -- against
+    // the job it was queued for -- before the boundary moves the
+    // file under it. (A line queued while a boundary's drain is
+    // already running races that boundary, as any line written
+    // concurrently with a job switch does.)
     fun appendUiLine(ctx: Context, line: String) {
         uiLineScope.launch { writeUiLine(ctx, line) }
+    }
+
+    // Waits until every UI line queued so far has run: a barrier
+    // task behind them on the serial dispatcher completes only
+    // after each preceding write. Deliberately run outside the
+    // LogStream lock the queued writes take -- holding it here
+    // would deadlock the drain against the writes it waits for.
+    // Callers (start/stop) run on the service's IO threads, never
+    // on the UI-line dispatcher itself.
+    private fun drainUiLines() {
+        val barrier = uiLineScope.async { }
+        runBlocking { barrier.await() }
     }
 
     @Synchronized
@@ -124,9 +150,15 @@ object LogStream {
         }
     }
 
-    @Synchronized
+    // Queued UI lines are drained before the close below, so a
+    // line queued for this job lands in its log file rather than
+    // taking the append-to-file branch after the writer is gone
+    // (see appendUiLine).
     fun stop() {
-        runCatching { writer?.flush(); writer?.close() }
-        writer = null
+        drainUiLines()
+        synchronized(this) {
+            runCatching { writer?.flush(); writer?.close() }
+            writer = null
+        }
     }
 }
