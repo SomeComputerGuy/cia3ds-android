@@ -37,3 +37,42 @@ disable the limiter") for liblzma >= 5. The definition now
 expands to the app's limit, so .xz/.lzma streams (and tar.xz)
 report LZMA_MEMLIMIT_ERROR past it instead of allocating the
 declared dictionary.
+
+## Entry names without iconv or a locale (archive_string.c)
+
+This build has no iconv and the app never calls setlocale (the
+"bionic" C library has no usable UTF-8 locale to switch to
+either), so converting a name into the process locale fails for
+every non-ASCII name and upstream discards it: 7z and RAR4-Unicode
+names arrive as UTF-16, tar pax and RAR4 hdrcharset names as
+UTF-8, and archive_core reads names back with
+`archive_entry_pathname_utf8`. In
+`archive_mstring_copy_mbs_len_l()` (non-Windows branch), after the
+locale conversion, a UTF-8 form is now also kept whenever the
+source charset is UTF-16BE/LE or UTF-8, using libarchive's own
+built-in UTF-16/UTF-8-to-UTF-8 converter
+(`archive_string_append_unicode` with a flag-adjusted copy of the
+conversion object): no iconv, no locale. Keeping that form makes
+the copy a success, so the readers do not fall back or warn.
+Names in other charsets keep upstream behaviour.
+`archive_entry_pathname()` (archive_entry.c) also falls back to
+the UTF-8 form whenever the locale conversion fails, instead of
+only when errno is EILSEQ: the best-effort conversion above
+substitutes '?' without necessarily setting EILSEQ, and tar's
+header reader uses `archive_entry_pathname()` to decide whether
+a pax name is already set -- missing it made the ustar header
+overwrite the pax name with the locale-mangled one.
+
+## Empty-block bid behind a filter (archive_read_support_format_tar.c)
+
+Upstream's tar bidder claims any all-zero 512-byte block (an
+end-of-archive mark) with bid 10, outbidding the raw format's 1.
+Behind a compression filter that block is ambiguous: an empty
+tar.gz and a compressed raw stream of zeros (a hostile
+multi-gigabyte run of zeros) look identical there, and bidding
+tar makes the stream read back as an empty archive. In
+`archive_read_format_tar_bid()` the null-block bid is now 0 when
+a compression filter is present (`archive_filter_count > 1`), so
+the raw format behind the filter wins and the caller counts the
+stream against its entry-size cap. An unfiltered all-zero block
+still bids as tar.

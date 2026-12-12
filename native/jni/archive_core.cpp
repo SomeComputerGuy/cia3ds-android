@@ -382,8 +382,11 @@ bool entry_is_encrypted(struct archive_entry *entry) {
 
 std::string entry_name(struct archive_entry *entry, bool rawFormat) {
     if (rawFormat) return std::string();
+    /* pathname_utf8 is null (or empty) when libarchive could not
+     * convert the name into the process locale; the raw pathname
+     * bytes are then the best name there is (tar stores raw bytes). */
     const char *utf8 = archive_entry_pathname_utf8(entry);
-    if (utf8 != nullptr) return std::string(utf8);
+    if (utf8 != nullptr && utf8[0] != '\0') return std::string(utf8);
     const char *raw = archive_entry_pathname(entry);
     return raw != nullptr ? std::string(raw) : std::string();
 }
@@ -466,6 +469,29 @@ bool prepare_open(int fd, bool seekable, OpenedArchive &opened, Outcome &out) {
     return true;
 }
 
+/* The format libarchive bid, remembered across headers (it is
+ * already known when the first header read reports end-of-archive,
+ * which is the empty-archive case). */
+void capture_format(OpenedArchive &opened, std::string &format) {
+    const char *fmt = archive_format_name(opened.a);
+    if (fmt != nullptr) format = fmt;
+}
+
+/* The bid both scan and extract accept, checked as soon as a
+ * header names the format: raw is a plain file unless a compression
+ * filter sits behind it, and the zip reader is never registered
+ * here, so a zip bids as raw with no filter and is refused the
+ * same way. On refusal returns false with out.status set. */
+template <typename Outcome>
+bool check_bid(OpenedArchive &opened, const std::string &format,
+               Outcome &out) {
+    if (format == "raw" && archive_filter_count(opened.a) <= 1) {
+        out.status = ArchiveStatus::NOT_ARCHIVE;
+        return false;
+    }
+    return true;
+}
+
 bool fd_seekable(int fd) {
     struct stat st;
     return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) != 0;
@@ -497,14 +523,14 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
+        capture_format(opened, out.format);
         if (r == ARCHIVE_EOF) break;
         if (r == ARCHIVE_RETRY) continue;
-        const char *fmt = archive_format_name(opened.a);
-        if (fmt != nullptr) out.format = fmt;
         if (r < ARCHIVE_WARN) {
             finish_into(opened, out);
             return out;
         }
+        if (!check_bid(opened, out.format, out)) return out;
         if (entry == nullptr) continue;
         if (!entry_is_counted(entry)) continue;
         if (entry_is_encrypted(entry)) {
@@ -529,10 +555,16 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
             return out;
         }
         int wantPrefix = cb.prefixBytesFor(info.name);
-        if (wantPrefix > 0) {
-            info.hasPrefix = true;
-            info.prefix.reserve((size_t)std::min<int64_t>(wantPrefix, 1 << 20));
-            bool counting = !sizeSet;
+        if (wantPrefix < 0) wantPrefix = 0;
+        /* A raw entry has no header size, so it is counted by
+         * reading through whether or not a prefix was asked for:
+         * the entry-size cap must bind on counted sizes too, not
+         * only on names a prefix policy happens to keep. */
+        bool counting = !sizeSet;
+        if (wantPrefix > 0) info.hasPrefix = true;
+        if (wantPrefix > 0 || (counting && rawFormat)) {
+            info.prefix.reserve(
+                (size_t)std::min<int64_t>(std::max(wantPrefix, 0), 1 << 20));
             uint64_t counted = 0;
             for (;;) {
                 la_ssize_t n = archive_read_data(
@@ -561,11 +593,9 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
         entries.push_back(std::move(info));
     }
 
-    /* Raw with no compression filter behind it is any plain file. */
-    if (out.format == "raw" && archive_filter_count(opened.a) <= 1) {
-        out.status = ArchiveStatus::NOT_ARCHIVE;
-        return out;
-    }
+    /* No format ever named (and so no entries): not an archive. An
+     * empty archive with a named format legitimately reaches here
+     * with 0 entries and scans OK. */
     if (out.format.empty() && entries.empty()) {
         out.status = ArchiveStatus::NOT_ARCHIVE;
         return out;
@@ -596,12 +626,17 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
 
     int64_t index = 0;
     bool found = false;
+    bool declaredSet = false;
+    int64_t declared = -1;
+    std::string format;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
+        capture_format(opened, format);
         if (r == ARCHIVE_EOF) break;
         if (r == ARCHIVE_RETRY) continue;
         if (r < ARCHIVE_WARN) { finish_into(opened, out); return out; }
+        if (!check_bid(opened, format, out)) return out;
         if (entry == nullptr || !entry_is_counted(entry)) continue;
         if (entry_is_encrypted(entry)) {
             out.status = ArchiveStatus::ENCRYPTED; out.message = "encrypted entry";
@@ -609,6 +644,8 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         }
         if (index++ != entryIndex) continue;
         found = true;
+        declared = (int64_t)archive_entry_size(entry);
+        declaredSet = archive_entry_size_is_set(entry) != 0 && declared >= 0;
         break;
     }
     if (!found) {
@@ -640,6 +677,14 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than expected";
             out.bytes = copyOut.copied; return out;
         }
+        /* The header's own size binds even when the caller passes
+         * none: a stream cut mid-entry can end without a libarchive
+         * error, and short data is corrupt data. */
+        if (declaredSet &&
+            copyOut.copied + (uint64_t)n > (uint64_t)declared) {
+            out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than declared";
+            out.bytes = copyOut.copied; return out;
+        }
         if (!copy_file_detail::write_all(outFd, chunk.data(), (size_t)n,
                                          copyOut)) {
             out.status = ArchiveStatus::IO_ERROR; out.bytes = copyOut.copied; return out;
@@ -660,6 +705,10 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
     out.bytes = copyOut.copied;
     if (expectedSize >= 0 && copyOut.copied != (uint64_t)expectedSize) {
         out.status = ArchiveStatus::CORRUPT; out.message = "entry shorter than expected";
+        return out;
+    }
+    if (declaredSet && copyOut.copied != (uint64_t)declared) {
+        out.status = ArchiveStatus::CORRUPT; out.message = "entry shorter than declared";
         return out;
     }
     out.status = ArchiveStatus::OK;
