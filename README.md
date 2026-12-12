@@ -23,23 +23,30 @@ games) that installs in any 3DS emulator that accepts plaintext content
 (Citra, Lime3DS, [Azahar][azahar]). For NDS/DSi files the output is decrypted,
 saved as `.nds` or `.dsi` (your choice in the app, `.nds` by default),
 for emulators (melonDS, DeSmuME, NooDS), flashcarts, and TWiLight
-Menu++. Decrypted DSi images keep the original RSA signature, so they
-are emulator/editing images, not for signature-checking hardware paths.
+Menu++. When a DSi game is decrypted, its "modcrypted" header flag is
+cleared and the header checksum fixed, so emulators that key off that
+flag do not scramble the decrypted areas again. Decrypted DSi images
+keep the original RSA signature, so they are emulator/editing images,
+not for signature-checking hardware paths.
 
 ## Screenshots
 
 | Start | 3DS game |
 | :---: | :---: |
-| ![Decrypt screen, nothing picked](docs/screenshots/idle-v1.0.18.png) | ![3DS CIA with .cia/.cci/.3ds output options](docs/screenshots/3ds-v1.0.17.png) |
+| ![Decrypt screen, nothing picked](docs/screenshots/idle-v1.1.0.png) | ![3DS game with .cia/.cci/.3ds output choices](docs/screenshots/3ds-v1.1.0.png) |
 | **DS/DSi game** | **Done** |
-| ![DSi-enhanced cart with .nds/.dsi/Trimmed output options](docs/screenshots/nds-v1.0.17.png) | ![DSi-enhanced cart decrypted, share button ready](docs/screenshots/done-v1.0.17.png) |
+| ![DS/DSi game with .nds/.dsi choices and the Trim checkbox](docs/screenshots/nds-v1.1.0.png) | ![Finished decrypt, Done in the bottom bar](docs/screenshots/done-v1.1.0.png) |
 
 ## Status
 
-Stable and feature-complete. The full pipeline (ctrtool extract, NCCH-flags
-patch, makerom rebuild) works for `.cia`, `.3ds`, and `.cci` input across game, DLC,
-update, and system titles. DSiWare `.cia` files and `.nds`/`.dsi`/`.srl` input
-go through the DS/DSi path and come out as decrypted `.nds` or `.dsi`. New features land occasionally; see the
+Version 1.1.0. Stable and feature-complete. The full pipeline (ctrtool
+extract, NCCH-flags patch, makerom rebuild) works for `.cia`, `.3ds`, and
+`.cci` input across game, DLC, update, and system titles. DSiWare `.cia`
+files and `.nds`/`.dsi`/`.srl` input go through the DS/DSi path and come
+out as decrypted `.nds` or `.dsi`. An archive holding one or more of
+those files (`.zip`, `.7z`, `.rar`, a `.tar` or compressed tar, or a
+single compressed file) can be picked instead; see Usage below. New
+features land occasionally; see the
 [releases](https://github.com/SomeComputerGuy/cia3dsnds-android/releases) for what's
 changed.
 
@@ -69,23 +76,52 @@ with `adb install` or transfer to the device manually.
 
 ## Usage
 
-The **Decrypt** screen handles one file or many. **Settings** and **About**
-open from the icons at the top right (on a narrow screen, from the ⋮ menu
-there).
+The **Decrypt** screen handles one file or many. **Settings**, **Log**
+(writing or copying the job log) and **About** open from the icons at
+the top right; on a narrow phone they are all in the ⋮ menu there.
+**Settings** holds the appearance (System/Light/Dark) and the output
+filename template (`{name}` and `{format}`; default `{name}-decrypted`).
+When nothing is picked yet, a one-line hint under *Choose a file* says
+what can be picked, and the ? next to it opens the *Accepted Formats:*
+list. Pick messages (a refused file, an archive problem) show at the
+bottom of the left panel. The log stays pinned to its newest line
+while a job runs; scroll up and it stays where you left it.
 
 ### Single file
 
 1. Tap *Choose a file* and pick the file (or an archive, see below).
+   Opening a supported file from another app lands on the same screen.
+   A file that is not a supported game or archive is refused at the
+   bottom of the left panel ("That isn't a supported game or
+   archive.").
 2. Pick the output format. For 3DS files: `.cia`, `.cci`, or `.3ds` (the
-   latter two only apply to game titles; DLC, updates, and system titles
-   fall back to `.cia` automatically with a warning). For NDS/DSi files:
-   pick `.nds` or `.dsi` (the extension is your choice, `.nds` by
-   default) and optionally trim; the output is always decrypted.
+   latter two only apply to game titles; other titles fall back to
+   `.cia` automatically with a warning). For NDS/DSi files: pick
+   `.nds` or `.dsi` (the extension is your choice, `.nds` by default;
+   the two are the same file with a different extension) and tick
+   *Trim* to cut the output down to the used size (saved untrimmed,
+   with a warning, if the header's used size is not usable). The
+   output is decrypted.
+   - An already-decrypted file is not decrypted again. Picking the
+     type it already is skips it ("Already decrypted, nothing to
+     do."), unless a trimmed output was picked and trimming is
+     possible; picking another type converts it (for example `.3ds`
+     to `.cia`, or `.nds` to `.dsi`).
+   - A DS-mode dump of a DSi-enhanced game (the DSi part is not in
+     the file) is processed as an NDS game; the log notes the missing
+     DSi area. There is no DSi area in it to decrypt.
 3. Tap *Decrypt and save* (*Trim and save* for a trimmed NDS/DSi
    output) in the bar at the bottom of the screen, choose a
    destination filename, and watch that bar fill while the job runs.
    While it runs the bar says *Tap to stop*; tapping it asks you to
-   confirm before the job is stopped.
+   confirm, and the bar then shows *Stopping…* until the job has
+   really stopped.
+
+Some 3DS titles need a per-title seed to decrypt. The app uses its
+bundled seed list first; only a title that is not in it is looked up
+online, and only while you are online. The log says where the seed
+came from, and if the lookup server cannot be reached the app stops
+trying for a few minutes instead of waiting on every file.
 
 ### Multiple files
 
@@ -107,20 +143,27 @@ there).
      becomes *Clear all* instead; it empties the list, succeeded
      and failed files alike. This includes a run that was stopped
      after some files succeeded.
-   - An archive picked among several is skipped and listed, not
-     expanded; pick an archive on its own to convert the files inside
-     it. Files that are not one of the types above are likewise
-     listed as skipped.
    - A pick can mix 3DS and NDS/DSi files: each file is handled with
      its own family's selected output format, and both selectors are
      shown when the pick holds both.
+   - Each file has its own tile (3DS games first, then NDS/DSi
+     games); remove a file with its tile's X. Removing files down
+     to one (with nothing skipped) returns to the single-file screen.
+   - A file that is not a supported game or archive gets a tile with
+     a red X ("Not a supported game or archive"); a file whose type
+     could not be identified yet also shows the red X. An archive
+     picked among several is listed as skipped (with its archive
+     icon) instead; pick an archive on its own to convert the files
+     inside it.
 2. Pick the output format, as for a single file.
 3. Tap *Decrypt all* (*Trim all*, or *Process all* for a mixed pick,
    when NDS/DSi trimming is on) in the bar at the bottom of the
    screen and pick an output folder. Outputs go directly into the
    folder you pick; there is no *No folder*/*Grouped* choice for
    loose files (that choice is for an archive, below). If two files would
-   get the same output name, later ones get ` (2)`, ` (3)`, ...
+   get the same output name, later ones get ` (2)`, ` (3)`, ... The log
+   has a section per file and ends with a *Done: n ok / n skipped /
+   n failed* summary giving the reason each file failed.
 
 #### An archive file
 
@@ -130,9 +173,18 @@ there).
    or `.tgz`), and a single compressed file (`.gz`, `.bz2`, `.xz`,
    `.zst`, or `.lzma`, e.g. a compressed ROM). Encrypted
    (password-protected) and multi-part archives are not supported;
-   extract or join them first.
-   - If the archive has one entry inside, it acts like a single file (save-as).
-   - If it has multiple entries, the app switches to batch mode.
+   extract or join them first, as the message at the bottom of the
+   left panel says. An archive that needs too much memory to unpack
+   (its compression dictionary is too large for this device) is
+   refused the same way; re-pack it with a smaller dictionary.
+   - The archive's tile shows an icon for the archive type. Files
+     inside that are not games are skipped and named in the log; on
+     the archive tile they are also counted beside the files inside.
+   - If the archive holds one game inside (other files may be
+     skipped), it acts like a single file (save-as); a single-game
+     DS/DSi archive's tile shows the game's icon with a small
+     archive badge.
+   - If it has multiple games, the app switches to batch mode.
    - An archive can mix 3DS and NDS/DSi entries: each entry is handled with its
      own family's selected output format, and both selectors are shown when
      an archive holds both.
@@ -144,7 +196,12 @@ there).
    screen and pick an output folder. If two entries would get the
    same output name, later ones get ` (2)`, ` (3)`, ...
 
-Batch jobs run in a foreground service so they survive backgrounding. Archive
+Jobs run in a foreground service so they survive backgrounding. In a
+batch, each output file is created only when that file's turn comes
+and, where the storage allows renaming, is written under a temporary
+`.part` name until it is finished and renamed into place; a `.part`
+file left behind (for example after the app is force-stopped) is an
+unfinished output, not a finished decrypt. Archive
 entries are extracted lazily, one at a time, so cache pressure stays low
 even for large archives — with one exception: an archive picked from a
 place that can only hand it over as a stream (for example a cloud
