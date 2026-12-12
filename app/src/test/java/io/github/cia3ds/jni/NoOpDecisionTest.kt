@@ -62,11 +62,23 @@ class NoOpDecisionTest {
         assertFalse(ndsNoOp(ndsInfo(secure = NdsAreaState.Encrypted), "game.nds"))
         assertFalse(ndsNoOp(ndsInfo(secure = NdsAreaState.Unknown), "game.nds"))
         // No decryptable area at all is not an already-decrypted
-        // finding.
+        // finding -- for a DSi ROM either: no secure area and no
+        // modcrypt areas is treated like homebrew.
         assertFalse(
             ndsNoOp(
                 ndsInfo(secure = NdsAreaState.None, modcrypt = NdsAreaState.None),
                 "game.nds",
+            )
+        )
+        assertFalse(
+            ndsNoOp(
+                ndsInfo(
+                    secure = NdsAreaState.None,
+                    modcrypt = NdsAreaState.None,
+                    family = NdsFamily.DsiOnly,
+                ),
+                "game.dsi",
+                NdsOutputFormat.Dsi,
             )
         )
     }

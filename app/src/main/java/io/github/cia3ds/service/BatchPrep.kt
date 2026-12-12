@@ -52,7 +52,10 @@ data class MultiPickEntryInfo(
 // sitting in that folder (a multi-picked source, with a template
 // like "{name}") or a previous run's good output: the name is
 // skipped, never deleted. The chosen name is recorded in
-// usedOutNames. Pure, so the clash rules are unit-testable.
+// usedOutNames. Reserving a name creates nothing: the service
+// creates the file at the item's start, so no assigned name exists
+// in the folder while prep runs. Pure, so the clash rules are
+// unit-testable.
 internal fun resolveBatchOutputName(
     candidate: String,
     usedOutNames: MutableSet<String>,
@@ -105,22 +108,20 @@ internal fun findGroupedFolderChild(
     }
 
 // The tree uri behind a tree (or tree-child document) uri, and the
-// document id a child-documents uri needs for it: the segment after
-// "document" when there is one, else the tree root's own id (a tree
-// uri carries no "document" segment, and its root id is its document
-// id). Null when the uri is not a tree uri at all.
-private fun treePartsOf(uri: Uri): Pair<Uri, String>? {
+// document id a child-documents uri needs for it: a tree-child
+// document uri's own document id, else (a plain tree uri carries
+// only its root) the tree root's id. Null when the uri is not a
+// tree uri at all.
+private fun treePartsOf(ctx: Context, uri: Uri): Pair<Uri, String>? {
+    if (!DocumentsContract.isTreeUri(uri)) return null
     val authority = uri.authority ?: return null
-    val segments = uri.pathSegments
-    val treePos = segments.indexOf("tree")
-    if (treePos < 0) return null
-    val treeId = segments.getOrNull(treePos + 1) ?: return null
-    val docPos = segments.lastIndexOf("document")
-    val documentId = if (docPos >= 0) {
-        segments.getOrNull(docPos + 1) ?: return null
-    } else {
-        treeId
-    }
+    val treeId = DocumentsContract.getTreeDocumentId(uri)
+    val documentId =
+        if (DocumentsContract.isDocumentUri(ctx, uri)) {
+            DocumentsContract.getDocumentId(uri)
+        } else {
+            treeId
+        }
     return DocumentsContract.buildTreeDocumentUri(authority, treeId) to documentId
 }
 
@@ -132,7 +133,7 @@ private fun treePartsOf(uri: Uri): Pair<Uri, String>? {
 // Null when targetDir is not a tree document (or the query fails);
 // callers fall back to DocumentFile then.
 private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChild>? {
-    val (treeUri, parentId) = treePartsOf(targetDir.uri) ?: return null
+    val (treeUri, parentId) = treePartsOf(ctx, targetDir.uri) ?: return null
     val childrenUri =
         DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
     val projection = arrayOf(
@@ -165,7 +166,8 @@ private fun listChildren(ctx: Context, targetDir: DocumentFile): List<ListedChil
 
 // The names already in the output folder (lowercased), listed once
 // per prep and reused for every item. A listing failure reads as an
-// empty folder; createFile's own uniquifying is the backstop then.
+// empty folder; the service's createFile at the item's start (its
+// own uniquifying) is the backstop then.
 private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
     listChildren(ctx, targetDir)?.mapNotNull { child ->
         child.name.lowercase(Locale.ROOT)
@@ -177,15 +179,18 @@ private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
 // multi-pick builders: name from the settled verdict's family,
 // de-duplicated within the batch and against the folder's existing
 // names (lowercased) so a later item never reuses an earlier item's
-// output and prep never takes a name already in the folder, then
-// create the file and hand it back. Existing files are never
-// deleted at prep: a same-named file may be a picked source (the
-// service still has to read it) or a good output from an earlier
-// run. The provider may still uniquify the created file's name;
-// the returned file's uri is the authoritative output. Null when
-// the file cannot be created.
-private fun createBatchOutputFile(
-    targetDir: DocumentFile,
+// reserved name and prep never takes a name already in the folder,
+// then reserve the name and hand it back. Nothing is created here:
+// a reserved name exists only in usedOutNames until the service
+// creates the file at the item's start, so prep stopping early
+// (cancel, process death) leaves no output behind at all. The
+// folder check refuses a name a picked input sitting in that
+// folder (a multi-picked source, with a template like "{name}")
+// or a previous run's good output already holds: the reserved
+// name skips it instead. The provider may still uniquify the
+// file the service eventually creates; the created file's uri is
+// the authoritative output then.
+private fun reserveBatchOutputName(
     baseName: String,
     verdictIsNds: Boolean,
     format: OutputFormat,
@@ -193,41 +198,42 @@ private fun createBatchOutputFile(
     template: String,
     usedOutNames: MutableSet<String>,
     existingOutNames: Set<String>,
-): DocumentFile? {
+): String {
     val candidate = if (verdictIsNds) {
         applyTemplate(template, baseName, ndsFormat)
     } else {
         applyTemplate(template, baseName, format)
     }
-    val outName = resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
-    val outFile = targetDir.createFile("application/octet-stream", outName) ?: return null
-    // The provider may have uniquified the name past our candidate;
-    // record the name it actually took so a later item cannot reuse it.
-    outFile.name?.lowercase(Locale.ROOT)?.let { usedOutNames.add(it) }
-    return outFile
+    return resolveBatchOutputName(candidate, usedOutNames, existingOutNames)
 }
 
 // Batch prep for a picked archive or a multi-pick of direct files:
-// creates the (still empty) output file per entry in the chosen
-// folder -- except an entry the settled verdict (and, for a
-// direct file, its sniffed 3DS profile) already decides is an
-// already-decrypted no-op, which gets no file and a null
-// output -- named from the entry's settled verdict, and hands
-// the service one BatchItem per entry. The service later
-// extracts each archive entry (extractArchiveEntryToTemp, the same
-// extraction the settling sniff uses) and dispatches on the
+// reserves the output name per entry in the chosen folder -- except
+// an entry the settled verdict (and, for a direct file, its sniffed
+// 3DS profile) already decides is an already-decrypted no-op, which
+// reserves no name and gets a null output -- named from the entry's
+// settled verdict, and hands the service one BatchItem per entry.
+// Prep creates no output file: the service creates each real item's
+// output at the item's start (as "<name>.part" where the provider
+// supports rename, renamed to the reserved name on success; the
+// reserved name itself otherwise), so a process death mid-batch
+// leaves at most the one in-progress output -- a ".part" that does
+// not look finished -- instead of one empty, finished-sounding
+// file per entry, and a re-run still reserves the same names
+// instead of landing real outputs as "(2)" copies. The service
+// later extracts each archive entry (extractArchiveEntryToTemp, the
+// same extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
 // authoritatively only for a prefix-settled verdict. An entry
-// prep cannot hand over -- its type never settled, its output
-// file could not be created -- rides along with a null output
-// and a prepFailure instead, and the service records it failed
-// without running: no entry drops out of the batch unnamed.
+// prep cannot hand over -- its type never settled -- rides along
+// with a null output and a prepFailure instead, and the service
+// records it failed without running: no entry drops out of the
+// batch unnamed.
 //
-// Created outputs are tracked and deleted again when prep stops
-// early (cancel at the loop's ensureActive, losing the scope, or any
-// failure): an empty file under a finished-sounding name must not be
-// left in the user's folder looking like a real decrypt. A grouped
-// subdirectory created here is deleted too once empty.
+// A grouped subdirectory created here is deleted again when prep
+// stops early (cancel at the loop's ensureActive, losing the
+// scope, or any failure), or when it ends up reserving nothing
+// (every entry unsettled or a decided no-op).
 
 suspend fun buildBatchItemsForArchive(
     ctx: Context,
@@ -242,7 +248,6 @@ suspend fun buildBatchItemsForArchive(
     session: StagedArchiveSession? = null,
 ): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
-    val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
     // The pick's one staged copy: the caller's session settles
     // this prep's retries off the same stage its scan made, and
@@ -268,6 +273,8 @@ suspend fun buildBatchItemsForArchive(
         entry: ArchiveEntryInfo,
         verdict: NdsVerdict,
         output: Uri?,
+        outputName: String? = null,
+        outputDirUri: Uri? = null,
         prepFailure: DecryptResult.Failure? = null,
     ): BatchItem = BatchItem(
         source = BatchSource.ArchiveEntry(
@@ -275,10 +282,13 @@ suspend fun buildBatchItemsForArchive(
             session = session,
         ),
         output = output,
+        outputName = outputName,
+        outputDirUri = outputDirUri,
         displayName = "$archiveName / ${entry.name.substringAfterLast('/')}",
         inputSizeBytes = entry.size,
         verdict = verdict,
         isCia = entry.name.isCiaName(),
+        inputName = entry.name,
         prepFailure = prepFailure,
         stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
     )
@@ -292,7 +302,7 @@ suspend fun buildBatchItemsForArchive(
             val existingDir = children
                 ?.let { findGroupedFolderChild(it, archiveBaseName) }
                 ?.let { child ->
-                    val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
+                    val (treeUri, _) = treePartsOf(ctx, outDir.uri) ?: return@let null
                     val childUri =
                         DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
                     // fromTreeUri, not fromSingleUri: a single-uri
@@ -358,7 +368,7 @@ suspend fun buildBatchItemsForArchive(
             // (settleTried/settleRefused), so prep records the
             // failure from there. Only an entry no settle stamped
             // is settled here first, by sniffing its extracted
-            // entry, so the created file's extension always matches
+            // entry, so the reserved name's extension always matches
             // the family the service will dispatch. An entry whose
             // settling extraction refused (or whose sniff fails) gets no
             // output under a guessed name: it rides along as a
@@ -415,8 +425,7 @@ suspend fun buildBatchItemsForArchive(
                 out.add(archiveItem(entry = entry, verdict = verdict, output = null))
                 continue
             }
-            val createdFile = createBatchOutputFile(
-                targetDir = targetDir,
+            val reservedName = reserveBatchOutputName(
                 baseName = baseName,
                 verdictIsNds = verdict is NdsVerdict.Nds,
                 format = format,
@@ -425,36 +434,25 @@ suspend fun buildBatchItemsForArchive(
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
             )
-            if (createdFile == null) {
-                // No output file could be created: same prep-failure
-                // ride-along as an unsettled entry, never a silent
-                // drop (see the settle failure above).
-                Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
-                out.add(
-                    archiveItem(
-                        entry = entry,
-                        verdict = verdict,
-                        output = null,
-                        prepFailure = DecryptResult.Failure(
-                            ctx.getString(R.string.archive_prep_output_failed),
-                        ),
-                    ),
-                )
-                continue
-            }
-            val outFile = createdFile
-            createdFiles += outFile
-            out.add(archiveItem(entry = entry, verdict = verdict, output = outFile.uri))
+            out.add(
+                archiveItem(
+                    entry = entry,
+                    verdict = verdict,
+                    output = null,
+                    outputName = reservedName,
+                    outputDirUri = targetDir.uri,
+                ),
+            )
         }
-        // A grouped folder created here that took no file (every
-        // entry unsettled or a decided no-op) must not be left
-        // empty in the destination: nothing was written into it.
-        if (createdFiles.isEmpty()) {
+        // A grouped folder created here that reserved no name
+        // (every entry unsettled or a decided no-op) must not be
+        // left empty in the destination: nothing was written
+        // into it.
+        if (out.none { it.outputName != null }) {
             createdDir?.let { runCatching { it.delete() } }
         }
         return out
     } catch (t: Throwable) {
-        createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }
         throw t
     } finally {
@@ -485,149 +483,134 @@ suspend fun buildBatchItemsForDirect(
         entry: MultiPickEntryInfo,
         verdict: NdsVerdict,
         output: Uri?,
+        outputName: String? = null,
+        outputDirUri: Uri? = null,
         ciaProfile: CiaProfileAttempt,
         prepFailure: DecryptResult.Failure? = null,
     ): BatchItem = BatchItem(
         source = BatchSource.Direct(entry.uri),
         output = output,
+        outputName = outputName,
+        outputDirUri = outputDirUri,
         displayName = entry.name,
         inputSizeBytes = entry.size,
         verdict = verdict,
         isCia = entry.name.isCiaName(),
+        inputName = entry.name,
         ciaProfile = ciaProfile,
         prepFailure = prepFailure,
     )
-    val createdFiles = mutableListOf<DocumentFile>()
-    try {
-        val out = mutableListOf<BatchItem>()
-        val usedOutNames = mutableSetOf<String>()
-        // Listed once for the whole prep: a picked source sitting in
-        // this folder is an existing name here, so its name is
-        // refused as an output (uniquified) instead of deleted.
-        val existingOutNames = listedOutNames(ctx, outDir)
-        for (entry in entries) {
-            currentCoroutineContext().ensureActive()
-            val baseName = entry.name.substringBeforeLast('.')
-            var verdict = entry.verdict
+    val out = mutableListOf<BatchItem>()
+    val usedOutNames = mutableSetOf<String>()
+    // Listed once for the whole prep: a picked source sitting in
+    // this folder is an existing name here, so its name is
+    // refused as an output (uniquified) instead of deleted.
+    val existingOutNames = listedOutNames(ctx, outDir)
+    for (entry in entries) {
+        currentCoroutineContext().ensureActive()
+        val baseName = entry.name.substringBeforeLast('.')
+        var verdict = entry.verdict
+        if (verdict == NdsVerdict.Unknown) {
+            verdict = try {
+                when (val sniff = Cia3ds.get(ctx).ndsInfo(entry.uri)) {
+                    is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                    NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                    is NdsSniffResult.Failed -> NdsVerdict.Unknown
+                }
+            } catch (t: Throwable) {
+                // ndsInfo already folds its own failures into Failed
+                // and lets CancellationException through; this catch
+                // is the engine load (Cia3ds.get) failing before the
+                // sniff could run.
+                if (t is CancellationException) throw t
+                NdsVerdict.Unknown
+            }
             if (verdict == NdsVerdict.Unknown) {
-                verdict = try {
-                    when (val sniff = Cia3ds.get(ctx).ndsInfo(entry.uri)) {
-                        is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-                        NdsSniffResult.NotNds -> NdsVerdict.NotNds
-                        is NdsSniffResult.Failed -> NdsVerdict.Unknown
-                    }
-                } catch (t: Throwable) {
-                    // ndsInfo already folds its own failures into Failed
-                    // and lets CancellationException through; this catch
-                    // is the engine load (Cia3ds.get) failing before the
-                    // sniff could run.
-                    if (t is CancellationException) throw t
-                    NdsVerdict.Unknown
-                }
-                if (verdict == NdsVerdict.Unknown) {
-                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
-                    out.add(
-                        directItem(
-                            entry = entry,
-                            verdict = verdict,
-                            output = null,
-                            ciaProfile = entry.ciaProfile,
-                            prepFailure = DecryptResult.Failure(
-                                ctx.getString(R.string.archive_prep_file_type_unknown),
-                            ),
-                        ),
-                    )
-                    continue
-                }
-            }
-            // The direct twin of the archive prep decision: an
-            // already-decrypted no-op gets no output file. An NDS
-            // verdict decides from its carried info; a 3DS verdict
-            // needs the header-only profile. A profile the tile
-            // preview already settled rides on the entry and is
-            // used as handed; otherwise it is sniffed here (preads
-            // only -- a pipe input settles null and keeps its
-            // output file). Either way the settled attempt --
-            // null included -- rides on the BatchItem, so the
-            // service decides from it and never sniffs this uri a
-            // second time.
-            val profileAttempt = if (verdict == NdsVerdict.NotNds) {
-                when (val carried = entry.ciaProfile) {
-                    is CiaProfileAttempt.Settled -> carried
-                    CiaProfileAttempt.NotTried -> CiaProfileAttempt.Settled(
-                        try {
-                            Cia3ds.get(ctx).ciaProfile(entry.uri)
-                        } catch (t: Throwable) {
-                            if (t is CancellationException) throw t
-                            null
-                        }
-                    )
-                }
-            } else {
-                entry.ciaProfile
-            }
-            val profile = (profileAttempt as? CiaProfileAttempt.Settled)?.profile
-            if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
+                Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
                 out.add(
                     directItem(
                         entry = entry,
                         verdict = verdict,
                         output = null,
-                        ciaProfile = profileAttempt,
-                    ),
-                )
-                continue
-            }
-            val createdFile = createBatchOutputFile(
-                targetDir = outDir,
-                baseName = baseName,
-                verdictIsNds = verdict is NdsVerdict.Nds,
-                format = format,
-                ndsFormat = ndsFormat,
-                template = template,
-                usedOutNames = usedOutNames,
-                existingOutNames = existingOutNames,
-            )
-            if (createdFile == null) {
-                // No output file could be created: same prep-failure
-                // ride-along as an unsettled entry, never a silent
-                // drop (see the settle failure above).
-                Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
-                out.add(
-                    directItem(
-                        entry = entry,
-                        verdict = verdict,
-                        output = null,
-                        ciaProfile = profileAttempt,
+                        ciaProfile = entry.ciaProfile,
                         prepFailure = DecryptResult.Failure(
-                            ctx.getString(R.string.archive_prep_output_failed),
+                            ctx.getString(R.string.archive_prep_file_type_unknown),
                         ),
                     ),
                 )
                 continue
             }
-            val outFile = createdFile
-            createdFiles += outFile
+        }
+        // The direct twin of the archive prep decision: an
+        // already-decrypted no-op reserves no output name. An NDS
+        // verdict decides from its carried info; a 3DS verdict
+        // needs the header-only profile. A profile the tile
+        // preview already settled rides on the entry and is
+        // used as handed; otherwise it is sniffed here (preads
+        // only -- a pipe input settles null and keeps its
+        // reserved name). Either way the settled attempt --
+        // null included -- rides on the BatchItem, so the
+        // service decides from it and never sniffs this uri a
+        // second time.
+        val profileAttempt = if (verdict == NdsVerdict.NotNds) {
+            when (val carried = entry.ciaProfile) {
+                is CiaProfileAttempt.Settled -> carried
+                CiaProfileAttempt.NotTried -> CiaProfileAttempt.Settled(
+                    try {
+                        Cia3ds.get(ctx).ciaProfile(entry.uri)
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        null
+                    }
+                )
+            }
+        } else {
+            entry.ciaProfile
+        }
+        val profile = (profileAttempt as? CiaProfileAttempt.Settled)?.profile
+        if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
             out.add(
                 directItem(
                     entry = entry,
                     verdict = verdict,
-                    output = outFile.uri,
+                    output = null,
                     ciaProfile = profileAttempt,
                 ),
             )
+            continue
         }
-        return out
-    } catch (t: Throwable) {
-        createdFiles.forEach { runCatching { it.delete() } }
-        throw t
+        val reservedName = reserveBatchOutputName(
+            baseName = baseName,
+            verdictIsNds = verdict is NdsVerdict.Nds,
+            format = format,
+            ndsFormat = ndsFormat,
+            template = template,
+            usedOutNames = usedOutNames,
+            existingOutNames = existingOutNames,
+        )
+        out.add(
+            directItem(
+                entry = entry,
+                verdict = verdict,
+                output = null,
+                outputName = reservedName,
+                outputDirUri = outDir.uri,
+                ciaProfile = profileAttempt,
+            ),
+        )
     }
+    return out
 }
 
-// Deletes the outputs prep created for items that will not be
+// Deletes the pre-created outputs of items that will not be
 // dispatched (prep superseded by a newer input, or the foreground
-// service refusing to start). Runs on the caller; DocumentFile
-// deletes are binder calls, so callers dispatch it on IO.
+// service refusing to start). A deferred batch item created
+// nothing yet -- prep reserves names only, and the service
+// creates each output at its item's start -- so for batch items
+// this takes nothing back; a single-file item's picker-created
+// output is the file still taken back here. Runs on the caller;
+// DocumentFile deletes are binder calls, so callers dispatch it
+// on IO.
 fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     items.forEach { item ->
         // A decided no-op item has no output to take back.
@@ -637,12 +620,13 @@ fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     }
 }
 
-// Whether an item's prep-created output must be taken back: every
-// result that is not Success wrote nothing usable into it -- either
-// the empty file prep created, or the partial data an engine
-// Failure ("rwt" open) left behind. AlreadyDecrypted takes its
-// empty output back the same way. Pure, so the policy is
-// unit-testable.
+// Whether an item's output must be taken back: every result that
+// is not Success wrote nothing usable into it -- either an
+// unfinished ".part" (or, on a provider without rename, the
+// truncated final-name file created directly), or the partial
+// data an engine Failure ("rwt" open) left behind.
+// AlreadyDecrypted takes its output back the same way. Pure, so
+// the policy is unit-testable.
 internal fun shouldDeleteBatchOutput(result: DecryptResult): Boolean =
     result !is DecryptResult.Success
 
