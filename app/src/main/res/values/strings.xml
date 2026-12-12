@@ -89,7 +89,7 @@
     <string name="about_blurb">Open-source on-device decryptor for Nintendo 3DS .cia/.3ds/.cci and Nintendo DS/DSi .nds/.dsi/.srl files.</string>
     <string name="about_attribution">Built on ctrtool and makerom by 3DSGuy/Project_CTR (MIT). seeddb.bin generated with SEEDconv by d0k3. Original Windows tool by matiffeder; redux by xxmichibxx.</string>
     <string name="about_license_title">License</string>
-    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. cia3ds-android\'s own code remains under the MIT License. The full texts are shown below.</string>
+    <string name="about_license_summary">The combined app is distributed under the GNU General Public License v3 (GPL-3.0): the vendored ndstool code is GPL-3.0 and the vendored libblz code is GPL-3.0-or-later. Upstream cia3ds-android\'s original code remains under the MIT License. This fork\'s additions (the NDS/DSi code and any other code new in this fork) are under GPL-3.0. The full texts are shown below.</string>
     <string name="about_license_show">Show license details</string>
     <string name="about_license_hide">Hide license details</string>
     <string name="about_license_gpl">GNU General Public License v3 (GPL-3.0)</string>

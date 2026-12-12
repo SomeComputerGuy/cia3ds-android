@@ -37,5 +37,7 @@ implementation above. The SHA1-HMAC key and construction used for
 modcrypt state detection are taken from devkitPro ndstool
 (source/ndscreate.cpp, GPL-3.0), the same project as the vendored
 secure-area crypto above. The combined app is therefore distributed
-under GPL-3.0 (see COPYING), while cia3ds-android's own code remains
-MIT under LICENSE.
+under GPL-3.0 (see COPYING). Upstream cia3ds-android's original code
+remains under the MIT License (see LICENSE). This fork's additions
+(the NDS/DSi code and any other code new in this fork) are under
+GPL-3.0.

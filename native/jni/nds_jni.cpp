@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* JNI surface for NDS/DSi ROMs. The actual transforms live in
  * patch/nds_core.cpp; this file is
  * the staging/progress/log plumbing around them, mirroring

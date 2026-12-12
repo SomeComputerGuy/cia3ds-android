@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+
 /* Shared NDS/DSi core: header sniffing plus the in-place secure-area
  * decrypt, modcrypt and trim transforms on a staged ROM copy. The
  * secure-area Blowfish work is the vendored devkitPro ndstool code
