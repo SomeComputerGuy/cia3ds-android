@@ -208,6 +208,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
     var multiPickScanFailed by mutableStateOf(false)
+    // The in-flight multi-pick settle scan, if any: a new scan (a
+    // fresh pick, or more files added to the current input)
+    // cancels it, so two scans never race to publish entries. A
+    // scan publishes only while it is still this job (and its
+    // input generation is still current), and only this job
+    // clears multiPickScanning when it ends.
+    private var multiPickScanJob: Job? = null
     // Per-file 3DS preview cache for the multi-pick tiles: a Uri
     // present here (even with a null value) has been fetched once
     // for this selection and is never re-fetched. NDS tiles need
@@ -469,6 +476,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // True once the last finished job on the current input produced
+    // at least one Success (a single job's result, or any batch
+    // item's): the left panel's bottom button then offers Clear all
+    // instead of adding more files. An AlreadyDecrypted skip is not
+    // a success, and a cancelled batch carries no per-item results
+    // here, so it reads as none either. Cleared with the finished
+    // display itself (resetRuntime, via every new input): a new
+    // pick or a new run returns the button to its normal state.
+    fun hasSuccessfulRun(): Boolean =
+        lastResult is DecryptResult.Success ||
+            finishedBatchResults?.any { it.result is DecryptResult.Success } == true
+
     fun resetRuntime() {
         isRunning = false
         singleJob = false
@@ -491,6 +510,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        multiPickScanJob?.cancel()
+        multiPickScanJob = null
         singleFileUri = null
         singleFileName = null
         singleFileSize = -1L
@@ -851,6 +872,123 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // More files picked onto the current input through the left
+    // panel's Add files button: the picked files are appended to
+    // the current single/multi-pick selection instead of replacing
+    // it. Existing entries keep their settled verdicts, previews
+    // and tiles -- only the new files are named and sniffed, by
+    // the same multi-pick settle scan a fresh multi-pick runs. A
+    // file already in the selection (the same Uri, or the same
+    // display name and size -- an unknown size never matches) is
+    // not added twice, including a file picked twice in one go;
+    // the skipped names are said once in the log. A pick that
+    // adds nothing changes nothing else. A finished job's result
+    // still showing is cleared exactly as a new pick clears it
+    // (resetRuntime) the moment a pick actually adds a file --
+    // and only then. A .zip picked here is not opened: the scan
+    // lists it as skipped, exactly like a .zip in a multi-pick.
+    // Generation-guarded against an input change while the IO
+    // gather runs, like acceptPickedUris.
+    fun acceptAdditionalUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (inputMode != InputMode.SingleFile && inputMode != InputMode.MultiPick) return
+        val acceptGeneration = inputGeneration
+        viewModelScope.launch {
+            // Name+size first, on IO (see acceptPickedUris): the
+            // duplicate check below needs both, and no provider
+            // work may sit on the picker callback.
+            val picked = withContext(Dispatchers.IO) {
+                uris.map { uri ->
+                    val (name, size) = queryPickedNameAndSize(appContext, uri)
+                    Triple(uri, name ?: uri.lastPathSegment ?: "", size)
+                }
+            }
+            if (inputGeneration != acceptGeneration) return@launch
+            val existingUris = mutableSetOf<Uri>()
+            val existingNameSizes = mutableSetOf<Pair<String, Long>>()
+            when (inputMode) {
+                InputMode.SingleFile -> {
+                    singleFileUri?.let { existingUris += it }
+                    val name = singleFileName
+                    if (name != null && singleFileSize >= 0L) {
+                        existingNameSizes += name to singleFileSize
+                    }
+                }
+                InputMode.MultiPick -> {
+                    multiPickEntries.forEach { entry ->
+                        existingUris += entry.uri
+                        if (entry.size >= 0L) existingNameSizes += entry.name to entry.size
+                    }
+                    multiPickSkipped.forEach { existingUris += it.uri }
+                }
+                else -> return@launch
+            }
+            val fresh = mutableListOf<Uri>()
+            val duplicateNames = mutableListOf<String>()
+            for ((uri, name, size) in picked) {
+                val duplicate = uri in existingUris ||
+                    (size >= 0L && (name to size) in existingNameSizes)
+                if (duplicate) {
+                    duplicateNames += name
+                } else {
+                    fresh += uri
+                    existingUris += uri
+                    if (size >= 0L) existingNameSizes += name to size
+                }
+            }
+            if (fresh.isEmpty()) {
+                appendLogLine(
+                    appContext.getString(
+                        R.string.already_in_list, duplicateNames.joinToString(", "),
+                    ),
+                    scrollToEnd = true,
+                )
+                return@launch
+            }
+            // A pick that adds files clears a finished job's
+            // display exactly as a new pick does, and drops any
+            // stale error over the old tile. The input itself is
+            // kept: entries, skipped tiles and cached previews
+            // all survive (only resetForNewInput drops them).
+            resetRuntime()
+            singleFileError = null
+            if (duplicateNames.isNotEmpty()) {
+                appendLogLine(
+                    appContext.getString(
+                        R.string.already_in_list, duplicateNames.joinToString(", "),
+                    ),
+                    scrollToEnd = true,
+                )
+            }
+            // A single file grows into a multi-pick carrying its
+            // settled verdict, size and cached preview across,
+            // like a multi-pick removed down to one entry does
+            // the other way (afterMultiPickRemoval). Its sniff,
+            // if still running, is superseded by the scan's.
+            if (inputMode == InputMode.SingleFile) {
+                val uri = singleFileUri
+                if (uri != null) {
+                    singleSniffJob?.cancel()
+                    singleSniffJob = null
+                    multiPickEntries = listOf(
+                        MultiPickEntryInfo(
+                            uri, singleFileName ?: "", singleFileSize, ndsVerdict,
+                        ),
+                    )
+                    if (singlePreviewFetched) {
+                        multiPickPreviews[uri] = gamePreview
+                    }
+                    singleFileUri = null
+                    singleFileName = null
+                    singleFileSize = -1L
+                    previewLoading = false
+                }
+            }
+            inputMode = InputMode.MultiPick
+            startMultiPickScan(fresh)
+        }
+    }
+
     // The single-file sniff + 3DS preview, in viewModelScope like
     // the zip/multi scans: launched once per install (and again on
     // the failed-sniff retry), it survives the screen leaving
@@ -1146,13 +1284,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // sniff of each supported file -- the picker callback must not
     // block the main thread on a provider query per picked file.
     // The pick is split by those names, entries and skipped land
-    // together, and a failed sniff leaves the entry Unknown for
-    // batch prep's retry. A size the provider did not report lands
-    // as -1 (unknown), never a measured-looking 0.
+    // together (appended to any already listed, for files added to
+    // an existing selection), and a failed sniff leaves the entry
+    // Unknown for batch prep's retry. A size the provider did not
+    // report lands as -1 (unknown), never a measured-looking 0.
     fun startMultiPickScan(uris: List<Uri>) {
         val scanGeneration = inputGeneration
+        // A scan still running for an earlier pick (or an earlier
+        // append) is superseded: cancel it so the two never race
+        // to publish, and the identity checks below keep a
+        // cancelled scan from clearing the new scan's running
+        // flag or landing its failure.
+        multiPickScanJob?.cancel()
         multiPickScanning = true
-        viewModelScope.launch {
+        var scanJob: Job? = null
+        scanJob = viewModelScope.launch {
             try {
                 val (entries, skipped) = withContext(Dispatchers.IO) {
                     // One provider query per Uri for name+size (see
@@ -1182,23 +1328,33 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         }
                     supported to skippedList
                 }
-                if (inputGeneration == scanGeneration) {
-                    multiPickEntries = entries
-                    multiPickSkipped = skipped
+                if (inputGeneration == scanGeneration && multiPickScanJob === scanJob) {
+                    // Append onto what is already listed (a fresh
+                    // pick's lists are empty, so this is the same
+                    // publish): existing entries keep their
+                    // settled verdicts and tiles, only the newly
+                    // scanned files join them.
+                    val knownUris = multiPickEntries.map { it.uri }.toSet() +
+                        multiPickSkipped.map { it.uri }
+                    multiPickEntries = multiPickEntries +
+                        entries.filter { it.uri !in knownUris }
+                    multiPickSkipped = multiPickSkipped +
+                        skipped.filter { it.uri !in knownUris }
                 }
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
                 Log.e(TAG, "multi-pick settle scan failed", t)
-                if (inputGeneration == scanGeneration) {
+                if (inputGeneration == scanGeneration && multiPickScanJob === scanJob) {
                     multiPickScanFailed = true
                 }
             } finally {
-                if (inputGeneration == scanGeneration) {
+                if (inputGeneration == scanGeneration && multiPickScanJob === scanJob) {
                     multiPickScanning = false
                 }
             }
         }
+        multiPickScanJob = scanJob
     }
 
     // Fetch the 3DS previews the multi-pick tiles show, through the
@@ -1649,6 +1805,15 @@ fun DecryptScreen(state: DecryptUiState) {
         state.acceptPickedUris(uris, R.string.single_pick_rejected_other)
     }
 
+    // The left panel's Add files button (see controlsCard): the
+    // same picker, appending to the current selection instead of
+    // replacing it (see acceptAdditionalUris).
+    val pickAdditionalFiles = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        state.acceptAdditionalUris(uris)
+    }
+
     // The job notification is the only progress display while the
     // app is in the background, so ask for notification permission
     // (Android 13+) at the moment a job is about to start. The
@@ -1756,6 +1921,22 @@ fun DecryptScreen(state: DecryptUiState) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
         val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
+        val launchAdditionalPicker: () -> Unit = { pickAdditionalFiles.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
+        // The left panel's bottom button (see controlsCard): shown
+        // whenever a picked file's tile is showing -- a single file
+        // or a multi-pick selection, never a zip (remove the zip to
+        // pick other files, as today) and never while no input is
+        // loaded (the pick button shows then). It follows the same
+        // disabled predicate as the pickers, and stays disabled
+        // while a scan/sniff for the showing input is still running.
+        val showInputButton = when (inputMode) {
+            InputMode.SingleFile -> singleFileUri != null
+            InputMode.MultiPick -> multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
+            else -> false
+        }
+        val inputButtonShowsClearAll = showInputButton && state.hasSuccessfulRun()
+        val inputButtonEnabled = !inputSwitchDisabled && !multiPickScanning &&
+            !(inputMode == InputMode.SingleFile && previewLoading)
         val entryVerdicts = when (inputMode) {
             InputMode.Zip -> zipEntries.map { it.verdict }
             InputMode.MultiPick -> multiPickEntries.map { it.verdict }
@@ -2183,11 +2364,51 @@ fun DecryptScreen(state: DecryptUiState) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(8.dp)
-                        .verticalScroll(state.controlsScrollState),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        .padding(8.dp),
                 ) {
-                    controlsContent()
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(state.controlsScrollState),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        controlsContent()
+                    }
+                    if (showInputButton) {
+                        // The input's bottom button, pinned under
+                        // the scrolling tiles so it stays reachable
+                        // however long the selection is: Add files
+                        // appends to the selection showing above;
+                        // once a run on this input succeeded it is
+                        // Clear all instead, removing every tile
+                        // (succeeded and failed alike) exactly as
+                        // removing the last input does today.
+                        OutlinedButton(
+                            enabled = inputButtonEnabled,
+                            onClick = {
+                                if (inputButtonShowsClearAll) {
+                                    resetForNewInput()
+                                    state.inputMode = InputMode.None
+                                } else {
+                                    launchAdditionalPicker()
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (inputButtonShowsClearAll) {
+                                        R.string.clear_all
+                                    } else {
+                                        R.string.add_files
+                                    },
+                                ),
+                            )
+                        }
+                    }
                 }
             }
         }
