@@ -332,14 +332,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // panel's composition so the reading position survives
     // navigation away and layout switches (see LogPanel).
     val logListState = LazyListState()
-    val logPreviousSize = mutableStateOf(0)
+    val logFollowing = mutableStateOf(true)
     // The controls card's scroll state, held here for the same
     // reason as the log's above: a composition-local one resets
     // on every Settings/About round-trip and on the portrait/
     // landscape branch switch, both of which uncompose the card.
     val controlsScrollState = ScrollState(0)
 
-    // Every cleared log starts again from the session header.
+    // Every cleared log starts again from the session header,
+    // following the new tail.
     fun resetLog() {
         logLines.clear()
         logLines.addAll(SessionInfo.header())
@@ -347,6 +348,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         mirroredSingleLog = null
         singleLogSeen = 0
         singleLogSeenEvictions = 0
+        logFollowing.value = true
     }
 
     // Drop the batch mirror (lines and finished outcome) without
@@ -371,9 +373,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun replaceLogBody(lines: List<String>) {
         val headerSize = logLines.size - mirroredLogSize
         if (logLines.drop(headerSize) == lines) return
+        val shrank = headerSize + lines.size < logLines.size
         while (logLines.size > headerSize) logLines.removeAt(logLines.lastIndex)
         logLines.addAll(lines)
         mirroredLogSize = lines.size
+        // A shrank body leaves no position to keep: follow its end.
+        if (shrank) logFollowing.value = true
     }
 
     // Append whatever the service's BatchLog has gained since the
@@ -381,6 +386,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // ticks were missed while this screen was away. A different
     // BatchLog instance is a new job, replacing the old display.
     fun catchUpBatchLog(log: BatchLog) {
+        val sizeBefore = batchLogLines.size
         if (mirroredBatchLog !== log) {
             mirroredBatchLog = log
             batchLogLines.clear()
@@ -400,6 +406,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
         batchLogSeen = read.cursor
         batchLogSeenEvictions = read.evictions
+        // A shrank mirror leaves no position to keep: follow its end.
+        if (batchLogLines.size < sizeBefore) logFollowing.value = true
     }
 
     // The single-view twin: append the running item's body lines
@@ -442,9 +450,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // scrollToEnd is for messages that happen before any job
     // starts (a refusal, a failed preparation): no panel tick
     // follows them, and a reader scrolled up in an earlier log
-    // would never see them appended under the panel's pin-only-
-    // at-the-bottom rule, so the panel is scrolled to the new
-    // last line explicitly.
+    // would never see them appended while not following, so
+    // following is switched on and the panel scrolls to the new
+    // last line (on return, if it is not composed just now).
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
@@ -463,9 +471,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             -1
         }
         if (scrollToEnd && appendedIndex >= 0) {
-            viewModelScope.launch {
-                runCatching { logListState.scrollToItem(appendedIndex) }
-            }
+            logFollowing.value = true
         }
     }
 
@@ -476,7 +482,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         jobRunning = false
         runningBatch = null
         clearBatchMirror()
-        logPreviousSize.value = 0
         requestedFormat = OutputFormat.Cia
         preparingBatch = false
         runningJob?.cancel()
@@ -1542,7 +1547,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // display at once, not when its first log
                 // line lands.
                 clearBatchMirror()
-                logPreviousSize.value = 0
+                logFollowing.value = true
             }
             BatchStart.Busy -> {
                 // No user-facing message, as at the single
@@ -2594,7 +2599,7 @@ private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
     LogPanel(
         lines = lines,
         listState = state.logListState,
-        previousSize = state.logPreviousSize,
+        following = state.logFollowing,
         modifier = modifier,
     )
 }
