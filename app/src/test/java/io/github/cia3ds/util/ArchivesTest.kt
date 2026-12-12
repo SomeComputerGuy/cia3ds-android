@@ -224,6 +224,29 @@ class ArchivesTest {
         assertEquals("game.nds", sanitizeArchiveEntryName("game.nds", "archive"))
     }
 
+    @Test
+    fun sanitizeCapsHostileLongNamesInOnePass() {
+        // A crafted tens-of-KiB name still caps at 255 UTF-8 bytes,
+        // extension kept, whatever the stem is made of.
+        val ascii = sanitizeArchiveEntryName("a".repeat(60_000) + ".nds", "archive")
+        assertEquals(255, ascii.toByteArray(Charsets.UTF_8).size)
+        assertTrue(ascii.endsWith(".nds"))
+        // Surrogate-pair characters are dropped whole, never split.
+        val emoji = sanitizeArchiveEntryName("🎮".repeat(2_000) + ".cia", "archive")
+        assertTrue(emoji.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(emoji.endsWith(".cia"))
+        assertEquals(emoji, String(emoji.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+        // An absurd extension leaves no room for a stem: the whole
+        // name caps at 255 bytes instead.
+        val absurdExt = sanitizeArchiveEntryName("a." + "x".repeat(60_000), "archive")
+        assertTrue(absurdExt.toByteArray(Charsets.UTF_8).size <= 255)
+        // A long path prefix does not change the leaf.
+        assertEquals(
+            "game.nds",
+            sanitizeArchiveEntryName("x".repeat(60_000) + "/game.nds", "archive"),
+        )
+    }
+
     // --- refusal mapping from every native status ---
 
     @Test
@@ -397,6 +420,7 @@ class ArchivesTest {
         fallbackBase: String = "archive",
         maxEntries: Int = MAX_ARCHIVE_ENTRIES,
         prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
+        maxEntryBytes: Long = MAX_ARCHIVE_ENTRY_BYTES,
     ): List<ArchiveEntryInfo> {
         val file = File.createTempFile("arc-zip-test", ".zip")
         try {
@@ -412,7 +436,9 @@ class ArchivesTest {
                 throw e
             }
             return zip.use {
-                runBlocking { scanSeekableZipEntries(it, fallbackBase, maxEntries, prefixBudgetBytes) }
+                runBlocking {
+                    scanSeekableZipEntries(it, fallbackBase, maxEntries, prefixBudgetBytes, maxEntryBytes)
+                }
             }
         } finally {
             file.delete()
@@ -544,6 +570,136 @@ class ArchivesTest {
             assertEquals(400L, entries[1].size)
             assertNull(entries[1].prefix)
         }
+    }
+
+    @Test
+    fun entrySizeCapRefusesTooLargeEntriesInBothScans() {
+        val bytes = plainZipBytes(dataSize = 300)
+        // One byte past the cap refuses whole-archive, both scans.
+        try {
+            runBlocking {
+                scanZipEntries(ByteArrayInputStream(bytes), maxEntryBytes = 299L)
+            }
+            fail("streaming scan past the entry cap must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.EntryTooLarge, e.refusal)
+        }
+        try {
+            scanSeekable(bytes, maxEntryBytes = 299L)
+            fail("seekable scan past the entry cap must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.EntryTooLarge, e.refusal)
+        }
+        // Exactly at the cap scans fine in both.
+        assertEquals(
+            300L,
+            runBlocking {
+                scanZipEntries(ByteArrayInputStream(bytes), maxEntryBytes = 300L)
+            }.single().size,
+        )
+        assertEquals(300L, scanSeekable(bytes, maxEntryBytes = 300L).single().size)
+    }
+
+    @Test
+    fun seekableOverBudgetEntryStillProbesForEncryption() {
+        // With no prefix budget at all, a .cia entry takes the
+        // probe branch: an encrypted entry must still refuse the
+        // whole archive there, not read as a prefix-less entry.
+        val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
+            "encrypted zip fixture missing"
+        }.readBytes()
+        try {
+            scanSeekable(bytes, prefixBudgetBytes = 0)
+            fail("encrypted zip must refuse even over the prefix budget")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.Encrypted, e.refusal)
+        }
+        // Same through a hand-patched encryption flag on a plain
+        // entry the budget cannot retain a prefix for.
+        val flagged = plainZipBytes(entryName = "game.cia", dataSize = 400)
+        patchZipEncryptionFlag(flagged)
+        try {
+            scanSeekable(flagged, prefixBudgetBytes = 0)
+            fail("flagged-encrypted entry must refuse even over the prefix budget")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.Encrypted, e.refusal)
+        }
+    }
+
+    @Test
+    fun boundedCopyStopsPastItsLimitBeforeWriting() {
+        val data = ByteArray(300) { (it % 251).toByte() }
+        // Past the limit: stops, and the crossing chunk is not
+        // written at all.
+        val out = ByteArrayOutputStream()
+        try {
+            runBlocking {
+                ByteArrayInputStream(data).copyToCancellable(out, limitBytes = 10L)
+            }
+            fail("copy past its limit must stop")
+        } catch (e: ZipCopyLimitExceeded) {
+            assertEquals(0, out.size())
+        }
+        // Exactly at the limit copies whole and reports the count.
+        val whole = ByteArrayOutputStream()
+        val copied = runBlocking {
+            ByteArrayInputStream(data).copyToCancellable(whole, limitBytes = 300L)
+        }
+        assertEquals(300L, copied)
+        assertTrue(data.contentEquals(whole.toByteArray()))
+    }
+
+    @Test
+    fun streamingExtractIsBoundedByItsLimit() {
+        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
+        val out = ByteArrayOutputStream()
+        try {
+            runBlocking {
+                extractZipEntry(ByteArrayInputStream(bytes), 0, out, limitBytes = 10L)
+            }
+            fail("streaming extract past its limit must stop")
+        } catch (e: ZipCopyLimitExceeded) {
+            assertEquals(0, out.size())
+        }
+        // Within the limit the entry copies whole; a missing index
+        // reads -1, as before.
+        val whole = ByteArrayOutputStream()
+        assertEquals(
+            300L,
+            runBlocking {
+                extractZipEntry(ByteArrayInputStream(bytes), 0, whole, limitBytes = 300L)
+            },
+        )
+        assertEquals(300, whole.size())
+        assertEquals(
+            -1L,
+            runBlocking {
+                extractZipEntry(ByteArrayInputStream(bytes), 5, ByteArrayOutputStream())
+            },
+        )
+    }
+
+    private fun patchZipEncryptionFlag(bytes: ByteArray) {
+        fun u16(offset: Int, value: Int) {
+            bytes[offset] = value.toByte()
+            bytes[offset + 1] = (value ushr 8).toByte()
+        }
+        fun u16At(offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+        // Local header: general-purpose flag at offset 6, bit 0 set.
+        u16(6, u16At(6) or 0x0001)
+        // Central directory header (PK\x01\x02): flag at offset 8.
+        var i = 0
+        while (i + 4 <= bytes.size) {
+            if (bytes[i] == 0x50.toByte() && bytes[i + 1] == 0x4B.toByte() &&
+                bytes[i + 2] == 0x01.toByte() && bytes[i + 3] == 0x02.toByte()
+            ) {
+                u16(i + 8, u16At(i + 8) or 0x0001)
+                return
+            }
+            i++
+        }
+        fail("central directory not found")
     }
 
     private fun patchZipMethod(bytes: ByteArray, method: Int) {

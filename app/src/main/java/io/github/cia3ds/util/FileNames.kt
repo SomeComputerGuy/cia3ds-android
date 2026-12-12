@@ -99,6 +99,83 @@ fun rawArchiveEntryName(archiveName: String): String {
     return base.ifBlank { "archive" }
 }
 
+// The UTF-8 byte length of this string, counted per character
+// (a surrogate pair is one 4-byte character): one forward walk, so
+// sizing a hostile name costs a single pass however long it is.
+private fun String.utf8ByteLength(): Int {
+    var total = 0
+    var i = 0
+    while (i < length) {
+        val c = this[i]
+        when {
+            c.isHighSurrogate() && i + 1 < length && this[i + 1].isLowSurrogate() -> {
+                total += 4
+                i += 2
+            }
+            c.code < 0x80 -> {
+                total += 1
+                i += 1
+            }
+            c.code < 0x800 -> {
+                total += 2
+                i += 1
+            }
+            else -> {
+                total += 3
+                i += 1
+            }
+        }
+    }
+    return total
+}
+
+// The longest prefix of this string fitting maxBytes of UTF-8,
+// whole characters only: one forward walk that stops where the
+// budget runs out, however long the string is.
+private fun String.takeUtf8Bytes(maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var total = 0
+    var i = 0
+    while (i < length) {
+        val c = this[i]
+        val pair = c.isHighSurrogate() && i + 1 < length && this[i + 1].isLowSurrogate()
+        val bytes = when {
+            pair -> 4
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            else -> 3
+        }
+        if (total + bytes > maxBytes) break
+        total += bytes
+        i += if (pair) 2 else 1
+    }
+    return if (i == length) this else substring(0, i)
+}
+
+// The longest suffix of this string fitting maxBytes of UTF-8,
+// whole characters only: one backward walk. The entry-name cap
+// takes the leaf's tail, so the extension the name checks read
+// survives a stem far past the cap.
+private fun String.takeLastUtf8Bytes(maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    var total = 0
+    var i = length
+    while (i > 0) {
+        val pair = i >= 2 && this[i - 2].isHighSurrogate() && this[i - 1].isLowSurrogate()
+        val c = if (pair) this[i - 2] else this[i - 1]
+        val bytes = when {
+            pair -> 4
+            c.code < 0x80 -> 1
+            c.code < 0x800 -> 2
+            else -> 3
+        }
+        if (total + bytes > maxBytes) break
+        total += bytes
+        i -= if (pair) 2 else 1
+    }
+    return if (i == 0) this else substring(i)
+}
+
 // The one entry-name sanitiser: an archive entry's path is never
 // used as a path, only its last segment is ever shown or named
 // from (split on both '/' and '\\', so a Windows-made entry path
@@ -107,32 +184,27 @@ fun rawArchiveEntryName(archiveName: String): String {
 // fallbackBase (the archive's own base name), and the result is
 // capped at 255 UTF-8 bytes including the extension -- stem
 // characters come off the front of the stem, never splitting a
-// multi-byte character or the extension the name checks read.
+// multi-byte character or the extension the name checks read. The
+// leaf is first capped at its last 4096 UTF-8 bytes (the native
+// core's entry-name cap, archive_core.cpp), so a crafted entry name
+// of tens of KiB costs one short pass here, never a quadratic
+// re-encode per dropped character off the 255-byte cap loop.
 fun sanitizeArchiveEntryName(rawName: String, fallbackBase: String): String {
     val leaf = rawName.substringAfterLast('/').substringAfterLast('\\')
         .filter { it.code >= 0x20 && it.code != 0x7F }
+        .takeLastUtf8Bytes(4096)
     val name = if (leaf.isBlank() || leaf == "." || leaf == "..") fallbackBase else leaf
-    if (name.toByteArray(Charsets.UTF_8).size <= 255) return name
+    if (name.utf8ByteLength() <= 255) return name
     val dot = name.lastIndexOf('.')
     val stem = if (dot > 0) name.substring(0, dot) else name
     val ext = if (dot > 0) name.substring(dot) else ""
-    val extBytes = ext.toByteArray(Charsets.UTF_8).size
+    val extBytes = ext.utf8ByteLength()
     if (extBytes >= 255) {
         // No room for any stem beside an absurd extension: cap the
-        // whole name by characters (never bytes mid-character).
-        var capped = name
-        while (capped.toByteArray(Charsets.UTF_8).size > 255) {
-            capped = capped.dropLast(1)
-        }
-        return capped.ifBlank { "archive" }
+        // whole name at 255 bytes, whole characters only.
+        return name.takeUtf8Bytes(255).ifBlank { "archive" }
     }
-    var kept = stem
-    while (kept.isNotEmpty() &&
-        kept.toByteArray(Charsets.UTF_8).size + extBytes > 255
-    ) {
-        kept = kept.dropLast(1)
-    }
-    return (kept + ext).ifBlank { "archive" }
+    return (stem.takeUtf8Bytes(255 - extBytes) + ext).ifBlank { "archive" }
 }
 
 // How one picked file is treated: an archive name becomes the
