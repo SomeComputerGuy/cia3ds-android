@@ -612,6 +612,11 @@ internal sealed interface ArchiveStaging {
 class StagedArchiveSession {
     private val byUri = ConcurrentHashMap<String, ArchiveStaging>()
 
+    // Each staged file's length, recorded once when its stage is
+    // installed (a staged copy never changes size): stagedBytesFor
+    // reads this instead of statting the same file once per item.
+    private val stagedBytesByUri = ConcurrentHashMap<String, Long>()
+
     // Guards only closed + install/snapshot below, held for map
     // operations alone -- never across a staging copy.
     private val installLock = Any()
@@ -639,7 +644,11 @@ class StagedArchiveSession {
         var winner: ArchiveStaging? = null
         synchronized(installLock) {
             if (!closed) {
-                winner = byUri.putIfAbsent(key, fresh) ?: fresh
+                val existing = byUri.putIfAbsent(key, fresh)
+                winner = existing ?: fresh
+                if (existing == null && fresh is ArchiveStaging.Staged) {
+                    stagedBytesByUri[key] = fresh.file.length()
+                }
             }
         }
         val installed = winner
@@ -668,7 +677,7 @@ class StagedArchiveSession {
     internal fun stagedBytesFor(uri: Uri): Long = stagedBytesForKey(uri.toString())
 
     internal fun stagedBytesForKey(key: String): Long =
-        (byUri[key] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
+        stagedBytesByUri[key] ?: 0L
 
     // The staged files this session currently holds, for a sweep
     // that must spare a live stage (the service job's start sweep
@@ -684,6 +693,7 @@ class StagedArchiveSession {
                 closed = true
                 snapshot = byUri.values.toList()
                 byUri.clear()
+                stagedBytesByUri.clear()
             }
         }
         snapshot.forEach { staging ->

@@ -73,6 +73,7 @@
     <string name="archive_refused_unreadable">Could not read this archive file.</string>
     <string name="archive_refused_not_enough_space">Not enough free space in the cache to unpack this archive. Free space, or pick the archive from device storage.</string>
     <string name="archive_prep_output_failed">Output could not be created.</string>
+    <string name="archive_prep_file_type_unknown">Could not identify the file type.</string>
     <string name="archive_prep_grouped_folder_failed">Could not create the grouped output folder \'%1$s\'. Choose \'No folder\' for Archive output and try again.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_trim_all">Trim all</string>

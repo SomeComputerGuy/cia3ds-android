@@ -422,8 +422,24 @@ internal suspend fun extractSeekableZipEntry(
     entrySize: Long,
     out: OutputStream,
 ): SeekableZipExtract {
-    val entry = zip.entries().toList().filter { !it.isDirectory }.getOrNull(entryIndex)
-        ?: return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
+    // Walk the enumeration counting non-directory entries up to
+    // entryIndex instead of materializing the whole central
+    // directory into a list per item.
+    var seen = 0
+    var entry: ZipEntry? = null
+    val enumeration = zip.entries()
+    while (enumeration.hasMoreElements()) {
+        val candidate = enumeration.nextElement()
+        if (candidate.isDirectory) continue
+        if (seen == entryIndex) {
+            entry = candidate
+            break
+        }
+        seen++
+    }
+    if (entry == null) {
+        return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
+    }
     val knownSize = if (entrySize >= 0) entrySize else entry.size
     return try {
         val copied = zip.getInputStream(entry).use {
