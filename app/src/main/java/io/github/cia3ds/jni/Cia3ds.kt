@@ -918,14 +918,17 @@ data class NdsInfo(
     // Every area the sniff can judge is already decrypted (or has
     // no area to decrypt) and at least one area actually is
     // decrypted: the secure area is decrypted or absent, and a
-    // DSi family's modcrypt areas are decrypted or absent. An
-    // unknown anywhere applicable is no finding of decrypted, and
-    // a ROM with no decryptable area at all (homebrew) does not
-    // count either.
+    // DSi family's modcrypt areas are absent. Modcrypt Decrypted
+    // does not count as done: that state exists only with header
+    // 0x1C bit1 still set over plain areas, which bit-keyed
+    // readers would re-encrypt; opsFor requests the modcrypt op
+    // for it so the flag gets cleared (the output then re-sniffs
+    // modcrypt None, which does count). An unknown anywhere
+    // applicable is no finding of decrypted, and a ROM with no
+    // decryptable area at all (homebrew) does not count either.
     val alreadyDecrypted: Boolean
         get() = (secure == NdsAreaState.Decrypted || secure == NdsAreaState.None) &&
-            (!family.isDsi || modcrypt == NdsAreaState.Decrypted ||
-                modcrypt == NdsAreaState.None) &&
+            (!family.isDsi || modcrypt == NdsAreaState.None) &&
             (secure == NdsAreaState.Decrypted || modcrypt == NdsAreaState.Decrypted)
 
     companion object {
@@ -943,11 +946,12 @@ data class NdsInfo(
             // provisional defaults (none / not-checked), not
             // findings, so report them unknown instead of a real
             // "no secure area". A DS-mode dump (dsi_area_missing=1)
-            // likewise had no modcrypt detect run -- its areas are
-            // not in the file -- so its modcrypt is unknown too,
-            // never the checked "none".
+            // keeps its native verdict as-is: not-checked when its
+            // header describes areas this file does not hold (the
+            // fromNative default below maps it to Unknown), or the
+            // checked none when the header alone proves there are
+            // no areas.
             val truncated = kv["truncated"] == "1"
-            val dsiAreaMissing = kv["dsi_area_missing"] == "1"
             return NdsInfo(
                 family = family,
                 title = kv["title"] ?: "",
@@ -956,7 +960,7 @@ data class NdsInfo(
                 bannerTitle = kv["banner_title"] ?: "",
                 secure = if (truncated) NdsAreaState.Unknown
                     else NdsAreaState.fromNative(kv["secure"] ?: ""),
-                modcrypt = if (truncated || dsiAreaMissing) NdsAreaState.Unknown
+                modcrypt = if (truncated) NdsAreaState.Unknown
                     else NdsAreaState.fromNative(kv["modcrypt"] ?: ""),
                 trimAvailable = kv["trim_available"] == "1",
                 isTwlCia = kv["container"] == "twl-cia",
@@ -984,9 +988,14 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         if (info.secure != NdsAreaState.None && info.secure != NdsAreaState.Decrypted) {
             ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
-        // Encrypted only: an unknown state cannot be verified from
-        // the header digests, so its areas must not be toggled.
-        if (info.family.isDsi && info.modcrypt == NdsAreaState.Encrypted) {
+        // Encrypted needs the area XOR; Decrypted (plain areas with
+        // 0x1C bit1 still set) needs only the header-flag clear the
+        // native side runs for that state. An unknown state cannot
+        // be verified from the header digests, so its areas must
+        // not be toggled.
+        if (info.family.isDsi &&
+            (info.modcrypt == NdsAreaState.Encrypted ||
+                info.modcrypt == NdsAreaState.Decrypted)) {
             ops = ops or Cia3ds.NDS_OP_MODCRYPT_DECRYPT
         }
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM
