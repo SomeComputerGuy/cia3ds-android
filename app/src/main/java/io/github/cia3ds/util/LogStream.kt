@@ -4,9 +4,20 @@ import android.content.Context
 import java.io.File
 import java.io.FileWriter
 import java.io.PrintWriter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
+
+    // The serial dispatcher UI log lines are written on:
+    // parallelism 1, so queued lines land in call order, one at a
+    // time. The scope is this object's own and never cancelled: a
+    // process-lifetime singleton's queued lines outlive any
+    // ViewModel or prep coroutine that queued them.
+    private val uiLineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     fun file(ctx: Context): File {
         val dir = ctx.cacheDir.resolve("decrypt-logs").apply { mkdirs() }
@@ -82,9 +93,22 @@ object LogStream {
     // when there is one, else the previous process's), so the
     // saved log contains it without displacing the previous
     // job's text. The next job's start truncates current.log as
-    // always, taking the panel reset with it.
-    @Synchronized
+    // always, taking the panel reset with it. The write itself
+    // never runs on the caller's thread: UI lines arrive on the
+    // main thread (appendLogLine), and with no writer open the
+    // append path is file I/O (readableFile's stat calls, mkdirs,
+    // open/write/close), which the service side only ever does on
+    // IO. So the line is queued onto the one serial dispatcher
+    // above -- calls keep their order, a second identical refusal
+    // written after the first, never raced past it -- and the
+    // queued write then takes the same synchronized paths as a
+    // direct call did.
     fun appendUiLine(ctx: Context, line: String) {
+        uiLineScope.launch { writeUiLine(ctx, line) }
+    }
+
+    @Synchronized
+    private fun writeUiLine(ctx: Context, line: String) {
         val w = writer
         if (w != null) {
             runCatching {
