@@ -207,13 +207,6 @@ private fun createBatchOutputFile(
     return outFile
 }
 
-// Batch prep for an archive: the items created, one per entry --
-// entries prep cannot hand over ride along as prep-failure items
-// (see buildBatchItemsForArchive below), never dropped unnamed.
-data class ArchiveBatchPrep(
-    val items: List<BatchItem>,
-)
-
 // Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
 // folder -- except an entry the settled verdict (and, for a
@@ -247,7 +240,7 @@ suspend fun buildBatchItemsForArchive(
     archiveGrouped: Boolean,
     template: String,
     session: StagedArchiveSession? = null,
-): ArchiveBatchPrep {
+): List<BatchItem> {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
@@ -327,20 +320,18 @@ suspend fun buildBatchItemsForArchive(
                 // every entry is recorded as a prep failure (see
                 // the settle/create failures in the loop below)
                 // instead of the whole batch vanishing here.
-                ?: return ArchiveBatchPrep(
-                    entries.map { entry ->
-                        archiveItem(
-                            entry = entry,
-                            verdict = entry.verdict,
-                            output = null,
-                            prepFailure = DecryptResult.Failure(
-                                ctx.getString(
-                                    R.string.archive_prep_grouped_folder_failed, archiveBaseName,
-                                ),
+                ?: return entries.map { entry ->
+                    archiveItem(
+                        entry = entry,
+                        verdict = entry.verdict,
+                        output = null,
+                        prepFailure = DecryptResult.Failure(
+                            ctx.getString(
+                                R.string.archive_prep_grouped_folder_failed, archiveBaseName,
                             ),
-                        )
-                    },
-                )
+                        ),
+                    )
+                }
         } else {
             outDir
         }
@@ -445,7 +436,7 @@ suspend fun buildBatchItemsForArchive(
         if (createdFiles.isEmpty()) {
             createdDir?.let { runCatching { it.delete() } }
         }
-        return ArchiveBatchPrep(out)
+        return out
     } catch (t: Throwable) {
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }

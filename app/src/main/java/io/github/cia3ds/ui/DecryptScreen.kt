@@ -104,7 +104,6 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
-import io.github.cia3ds.service.ArchiveBatchPrep
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchLog
 import io.github.cia3ds.service.BatchResult
@@ -1894,19 +1893,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             session = capturedSession,
                         )
                     } else {
-                        ArchiveBatchPrep(
-                            buildBatchItemsForDirect(
-                                ctx = appContext,
-                                entries = multiSnapshot ?: emptyList(),
-                                outDir = outDir,
-                                format = capturedFormat,
-                                ndsFormat = capturedNdsFormat,
-                                template = template,
-                            ),
+                        buildBatchItemsForDirect(
+                            ctx = appContext,
+                            entries = multiSnapshot ?: emptyList(),
+                            outDir = outDir,
+                            format = capturedFormat,
+                            ndsFormat = capturedNdsFormat,
+                            template = template,
                         )
                     }
-                } ?: ArchiveBatchPrep(emptyList())
-                val items = prep.items
+                } ?: emptyList()
+                val items = prep
                 // Prep created the (empty) outputs; if it returns into
                 // an already-cancelled job, or the input has since
                 // changed, nothing will dispatch these items, so take

@@ -1369,14 +1369,18 @@ data class BatchItem(
     // item nobody profiled stays NotTried and the service sniffs
     // it once (an archive entry on its extracted temp).
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
-    // A prep-decided failure ("could not identify file type",
-    // "could not create output file"): prep could not hand this
-    // entry a real item -- no output file exists -- so the item
-    // rides along with a null output and this Failure, and the
-    // service records it failed without extracting, charging
-    // space or running the engine. This is what keeps a dropped
-    // entry visible: named in its log section, counted in the
-    // summary, like any other failed item.
+    // A prep-decided failure (its text is the localized prep
+    // string for the cause: R.string.archive_prep_file_type_unknown
+    // when the entry's type stayed unknown,
+    // R.string.archive_prep_output_failed when its output file
+    // could not be created, or the settling extraction's plain
+    // refusal text): prep could not hand this entry a real item
+    // -- no output file exists -- so the item rides along with a
+    // null output and this Failure, and the service records it
+    // failed without extracting, charging space or running the
+    // engine. This is what keeps a dropped entry visible: named
+    // in its log section, counted in the summary, like any other
+    // failed item.
     val prepFailure: DecryptResult.Failure? = null,
     // The staged archive copy's bytes when reading this job's
     // archive needed one at scan/prep time (a pipe-backed 7z),
