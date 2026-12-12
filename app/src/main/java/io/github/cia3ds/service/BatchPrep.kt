@@ -224,11 +224,16 @@ fun skippedArchiveEntryText(ctx: Context, skipped: SkippedArchiveEntry): String 
     skipped.plainReason
         ?: archiveRefusalText(ctx, skipped.reason, skipped.neededBytes, skipped.limitBytes)
 
-// Batch prep for an archive: the items created, and the entries
-// skipped with their reasons (see SkippedArchiveEntry).
+// Batch prep for an archive: the items created, the entries
+// skipped with their reasons (see SkippedArchiveEntry), and a
+// batch-level failure reason when prep stopped before any entry
+// was reached (the grouped output folder could not be created):
+// no entry was skipped, but nothing was prepared either, so the
+// caller needs the plain reason instead of an empty result.
 data class ArchiveBatchPrep(
     val items: List<BatchItem>,
     val skipped: List<SkippedArchiveEntry>,
+    val failureReason: String? = null,
 )
 
 // Batch prep for a picked archive or a multi-pick of direct files:
@@ -306,7 +311,13 @@ suspend fun buildBatchItemsForArchive(
                 }
             foundDir
                 ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
-                ?: return ArchiveBatchPrep(emptyList(), emptyList())
+                ?: return ArchiveBatchPrep(
+                    emptyList(),
+                    emptyList(),
+                    failureReason = ctx.getString(
+                        R.string.archive_prep_grouped_folder_failed, archiveBaseName,
+                    ),
+                )
         } else {
             outDir
         }

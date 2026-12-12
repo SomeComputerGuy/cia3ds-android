@@ -225,6 +225,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // so a skipped entry is visible news, not a silent drop.
     // Cleared with every new input and replaced by every prep.
     var archivePrepSkipped by mutableStateOf<List<SkippedArchiveEntry>>(emptyList())
+    // Why the last batch prep failed before reaching any entry
+    // (see ArchiveBatchPrep.failureReason: the grouped output
+    // folder could not be created), shown on the archive tile so
+    // the user knows what to change (flat output) instead of
+    // being left with the generic no-files log line.
+    // Cleared with every new input and replaced by every prep.
+    var archivePrepFailure by mutableStateOf<String?>(null)
     // The staged-archive copy the scan needed to read this archive
     // (a pipe-backed 7z), 0 when it needed none: the single/batch
     // space charges ride it on the cache side (see SpaceCheck),
@@ -569,6 +576,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         archiveScanRefusal = null
         archiveEntryRefusalText = null
         archivePrepSkipped = emptyList()
+        archivePrepFailure = null
         archiveStagedBytes = 0L
         multiPickEntries = emptyList()
         multiPickSkipped = emptyList()
@@ -1608,6 +1616,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // plain reasons (archivePrepSkipped), whether or not
                 // the rest of the batch dispatches.
                 archivePrepSkipped = prep.skipped
+                archivePrepFailure = prep.failureReason
                 if (prep.skipped.isNotEmpty()) {
                     // One count line plus the first few entries,
                     // not a log line per skipped entry: a hostile
@@ -1628,7 +1637,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // has not started yet; this log line is the
                     // visible channel for a preparation failure.
                     appendLogLine(
-                        appContext.getString(
+                        prep.failureReason ?: appContext.getString(
                             R.string.error_generic,
                             appContext.getString(R.string.error_batch_no_files_prepared),
                         ),
@@ -1758,6 +1767,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var archiveScanRefusal by state::archiveScanRefusal
     var archiveEntryRefusalText by state::archiveEntryRefusalText
     var archivePrepSkipped by state::archivePrepSkipped
+    var archivePrepFailure by state::archivePrepFailure
     var multiPickEntries by state::multiPickEntries
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
@@ -1970,10 +1980,15 @@ fun DecryptScreen(state: DecryptUiState) {
         // neither format row applies to it: without this the
         // non-batch default below showed the 3DS row (and the tile
         // its "0 files inside" subtitle) under the refusal text.
+        // A completed scan with no supported entries is the same
+        // state -- same tile, same nothing-to-convert text -- so
+        // it earns the same bare tile and no rows either.
         val archiveRefused = inputMode == InputMode.Archive && archiveScanRefusal != null
-        val showNdsRow = if (archiveRefused) false else if (isBatch) batchHasNds else state.isNds()
+        val archiveEmpty = inputMode == InputMode.Archive && !archiveScanning &&
+            archiveScanRefusal == null && archiveEntryCount == 0
+        val showNdsRow = if (archiveRefused || archiveEmpty) false else if (isBatch) batchHasNds else state.isNds()
         val showThreeDsRow =
-            if (archiveRefused) false else if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
+            if (archiveRefused || archiveEmpty) false else if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
@@ -2133,7 +2148,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     title = pickedArchiveName ?: "?",
                     subtitle = when {
                         archiveScanning -> stringResource(R.string.archive_scanning)
-                        archiveRefused -> ""
+                        archiveRefused || archiveEmpty -> ""
                         else -> pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
                     icon = null,
@@ -2142,6 +2157,13 @@ fun DecryptScreen(state: DecryptUiState) {
                     clear = clear,
                 )
                 MetadataLine(metadata)
+                archivePrepFailure?.let { failure ->
+                    Text(
+                        failure,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 if (archivePrepSkipped.isNotEmpty()) {
                     // The first few skipped entries plus one
                     // "+N more" line: a hostile archive can skip

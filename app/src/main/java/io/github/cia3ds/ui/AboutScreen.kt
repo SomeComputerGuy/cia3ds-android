@@ -180,25 +180,11 @@ fun AboutScreen() {
                     val thirdPartyTexts = thirdPartyLicenseTexts.value
                     for ((titleRes, _) in thirdPartyLicenseAssets) {
                         key(titleRes) {
-                            val boxScroll = rememberScrollState()
-                            Text(
-                                stringResource(titleRes),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
+                            val text = thirdPartyTexts?.get(titleRes)
+                            LicenseBox(
+                                labelRes = titleRes,
+                                text = if (thirdPartyTexts != null) text ?: loadFailed else "",
                             )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(240.dp)
-                                    .verticalScroll(boxScroll),
-                            ) {
-                                val text = thirdPartyTexts?.get(titleRes)
-                                Text(
-                                    text ?: if (thirdPartyTexts != null) loadFailed else "",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
                         }
                     }
                 }
