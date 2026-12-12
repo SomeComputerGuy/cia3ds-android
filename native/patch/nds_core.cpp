@@ -309,10 +309,11 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     if (wants & NDS_SNIFF_WANT_MODCRYPT) {
         if (out.dsi_area_missing) {
             /* DS-mode dump: the modcrypt areas lie in the DSi area this
-             * file does not hold, so there is no state to detect -- and
-             * no modcrypt op can run on it. Report the checked NONE a
-             * ROM with no areas in this file reports. */
-            out.modcrypt = NDS_MODCRYPT_STATE_NONE;
+             * file does not hold, so no detect ran and there is no
+             * state to report. Leave modcrypt at its UNCHECKED default
+             * (not NONE, which means a checked "no areas"); the
+             * dsi_area_missing=1 info line tells callers why. */
+            out.modcrypt = NDS_MODCRYPT_STATE_UNCHECKED;
         } else if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
             /* Checked: a non-DSi ROM, or a DSi one with no areas. */
             out.modcrypt = NDS_MODCRYPT_STATE_NONE;
@@ -435,6 +436,10 @@ std::string nds_format_info(const NdsInfo &info) {
     /* Only truncated ROMs carry the key, so a complete ROM's info
      * text is unchanged. */
     if (info.truncated) out += "\ntruncated=1";
+    /* Likewise only a DS-mode dump carries this key, so info
+     * consumers can tell its not-checked modcrypt from a ROM whose
+     * detect found no areas. */
+    if (info.dsi_area_missing) out += "\ndsi_area_missing=1";
     return out;
 }
 
@@ -522,9 +527,10 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) && info.dsi_area_missing) {
         /* A DS-mode dump holds no DSi area, so the modcrypt areas are
-         * not in this file to toggle (the sniff reported NONE for
-         * exactly that reason): 21, like the other op-not-applicable
-         * refusals here, rather than the not-checked refusal below. */
+         * not in this file to toggle (the sniff left the state
+         * UNCHECKED for exactly that reason): 21, like the other
+         * op-not-applicable refusals here, rather than the not-checked
+         * refusal below. */
         emit("ERR: DSi area missing (DS-mode dump); the modcrypt areas "
              "are not in this file");
         return 21;
