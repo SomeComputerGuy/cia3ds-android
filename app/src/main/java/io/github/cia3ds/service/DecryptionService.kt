@@ -61,14 +61,16 @@ class DecryptionService : Service() {
     // before the job is signalled: the completion paths publish
     // it on BatchState.Cancelled so the UI can tell a user stop
     // from the Android 15 foreground-time-limit stop instead of
-    // reporting both as "cancelled by user". Reset per job in
-    // startBatch.
+    // reporting both as "cancelled by user". Reset in startBatch
+    // only once a start is accepted (after the Busy guards), so a
+    // refused start cannot overwrite the reason of a job that is
+    // still stopping.
     @Volatile private var cancelReason: CancelReason = CancelReason.User
     // True from cancel() until this job settles: published on
     // BatchState.Running so the bottom bar shows "Stopping…" (and
     // stops offering Stop) while the job waits for the native
-    // call it cancelled to actually return. Reset per job in
-    // startBatch, on the same terms as cancelReason.
+    // call it cancelled to actually return. Reset in startBatch
+    // on the same terms as cancelReason.
     @Volatile private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
@@ -115,13 +117,14 @@ class DecryptionService : Service() {
     // foreground, then stop being a started service. The
     // foreground itself stops here, at once, within the system's
     // deadline: only the published Cancelled state waits -- the
-    // job's cancel path awaits the native call's return before
-    // publishing it, which may reasonably take longer than the
-    // deadline the foreground stop has to meet.
+    // job's collect does not return until the native call it
+    // cancelled has returned, which may reasonably take longer
+    // than the deadline the foreground stop has to meet. The
+    // time-limit line itself is written by that cancel path (to
+    // both logs); this timeout writes none.
     override fun onTimeout(startId: Int, type: Int) {
         super.onTimeout(startId, type)
         android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
-        LogStream.append("${getString(R.string.error_fg_limit)} Cancelling job.")
         cancel(CancelReason.ForegroundTimeLimit)
         stopForegroundCompat()
         stopSelf(startId)
@@ -174,7 +177,6 @@ class DecryptionService : Service() {
         isBatch: Boolean,
         ignoreLowSpace: Boolean = false,
     ): BatchStart {
-        cancelReason = CancelReason.User
         // The single view's format/trim fallback notices, per
         // item, shared by every settle summary below: a batch
         // success saved as .cia instead of the requested rebuild
@@ -231,24 +233,19 @@ class DecryptionService : Service() {
             if (notify) postDoneNotification(results)
             stopSelf()
         }
-        // Refuse while a batch collector has not finished (batchJob
-        // is non-null from launch until its finally clears it: a
+        // Refuse while a batch job has not finished (batchJob is
+        // non-null from launch until its finally clears it: a
         // cancelled job is no longer active but still owns the
-        // state, log and foreground cleanup) and while the engine's
-        // native call is still finishing after its collector
-        // completed (see the finally at the end of the job): a
+        // state, log and foreground cleanup, and its collect only
+        // returns once its native call has really returned). A
         // second loop started then would share the log, the state
-        // flow and the work directory with the finishing call. The
-        // native-busy refusal stops the foreground and itself: no
-        // collector owns them then (onStartCommand, which runs
-        // after this call, sees no job and cleans up its own start
-        // the same way). The running-job refusal must not stop
-        // either: the job owns them and will. Both refusals are an
-        // internal safety net only: the job now stays Running
-        // until its native call has really returned, so the UI
-        // offers no start that could trip either guard, and
-        // neither carries a user-facing message -- the one log
-        // line below is their only trace.
+        // flow and the work directory with the settling job. The
+        // refusal must not stop the foreground or the service:
+        // the job owns them and will. This is an internal safety
+        // net only: a stopping job stays Running(stopping=true)
+        // until its collect returns, so the UI offers no start
+        // that could trip it, and it carries no user-facing
+        // message -- the one log line below is its only trace.
         fun stillStopping() {
             val line = getString(R.string.service_still_stopping)
             _batchLog.value?.append(line)
@@ -256,12 +253,6 @@ class DecryptionService : Service() {
         }
         if (batchJob != null) {
             stillStopping()
-            return BatchStart.Busy
-        }
-        if (runCatching { Cia3ds.get(this).isNativeBusy }.getOrDefault(false)) {
-            stillStopping()
-            stopForegroundCompat()
-            stopSelf()
             return BatchStart.Busy
         }
         try {
@@ -284,11 +275,13 @@ class DecryptionService : Service() {
             settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
             return BatchStart.StartFailed
         }
-        // This job starts (the Busy guards above refused nothing):
-        // clear the previous job's stopping mark here, not at
-        // entry, so a refused start cannot clear it under the
-        // job that is still stopping.
+        // This job starts (the Busy guard above refused nothing):
+        // clear the previous job's stopping mark and cancel reason
+        // here, not at entry, so a refused start cannot clear the
+        // mark -- or overwrite a foreground-time-limit reason --
+        // under the job that is still stopping.
         stopping = false
+        cancelReason = CancelReason.User
         // Hold the CPU for the job: a foreground service alone does
         // not stop the device suspending with the screen off, which
         // would freeze a long batch mid-item. Released when the job
@@ -841,21 +834,14 @@ class DecryptionService : Service() {
                 }
                 settleDone(batchLog, results.toList())
             } catch (e: CancellationException) {
-                // This collector finished the moment it was
-                // cancelled, but the NonCancellable producer thread
-                // may still be inside its native call: the job must
-                // not read as over (Cancelled published, outputs
-                // taken back, log file stopped) until that call has
-                // really returned. The wait is NonCancellable --
-                // this coroutine is already cancelled -- and only
-                // ever waits on the finishing call: nativeCancel
-                // was signalled by cancel() before this job was
-                // cancelled, so the call is winding down, and the
-                // mutex it holds is released only when it returns.
-                // Until it does, the state stays the Running this
-                // cancel published with stopping=true, so the bar
-                // shows "Stopping…" and offers no start.
-                withContext(NonCancellable) { engine.awaitNativeIdle() }
+                // collect only returns (by throwing) once the
+                // engine flow's producer has finished, and the
+                // producer waits inside its NonCancellable native
+                // call until that call has returned: by here the
+                // native call is done. Until this catch ran, the
+                // state stayed the Running this cancel published
+                // with stopping=true, so the bar showed
+                // "Stopping…" and offered no start.
                 // Take back the current item's and every unreached
                 // item's prep-created output: the current item may
                 // hold only the empty prep file (or partial engine
@@ -886,10 +872,6 @@ class DecryptionService : Service() {
                 // from this SupervisorJob launch (no exception
                 // handler) kills the process.
                 android.util.Log.e(TAG, "batch stopped unexpectedly", t)
-                // As in the cancel path above: settle (take-backs
-                // and the published Done) only once no native call
-                // is still finishing beside this collector.
-                engine.awaitNativeIdle()
                 val failure = DecryptResult.Failure(t.message ?: "unexpected error")
                 val cutOff = unfinishedItems(items, results.size)
                 cutOff.forEach { deleteOutput(it) }
@@ -901,17 +883,13 @@ class DecryptionService : Service() {
                 LogStream.append(errLine)
                 settleDone(batchLog, finalResults)
             } finally {
-                // batchJob is cleared only when this collector
-                // finishes, and startBatch also refuses while the
-                // engine is busy: cancelling completes this
-                // collector while the native call may still be
-                // finishing on the producer thread, and a new loop
-                // must not start beside it over the same work
-                // directory, log and global native cancel flag.
-                // Cleared last, after stopSelf: clearing first
-                // would let a new batch take the field in the
-                // window before this stopSelf lands, and be
-                // killed by it.
+                // batchJob is cleared only when this job finishes:
+                // a new loop must not start beside it over the same
+                // work directory, log and global native cancel flag
+                // while this job is still settling. Cleared last,
+                // after stopSelf: clearing first would let a new
+                // batch take the field in the window before this
+                // stopSelf lands, and be killed by it.
                 if (batchJob === thisJob) {
                     stopSelf()
                     batchJob = null
@@ -999,11 +977,11 @@ class DecryptionService : Service() {
         // reads it when it publishes BatchState.Cancelled.
         cancelReason = reason
         // The job stays published as Running from here until its
-        // native call has really returned (its cancel path awaits
-        // that before publishing Cancelled), so mark it stopping
-        // now: the bar flips to "Stopping…" at once and Stop is
-        // no longer offered, instead of the job reading as over
-        // while the engine still works.
+        // native call has really returned (its collect does not
+        // return until then), so mark it stopping now: the bar
+        // flips to "Stopping…" at once and Stop is no longer
+        // offered, instead of the job reading as over while the
+        // engine still works.
         stopping = true
         (_state.value as? BatchState.Running)?.let {
             _state.value = it.copy(stopping = true)
@@ -1154,11 +1132,11 @@ class DecryptionService : Service() {
 
 // The outcome of DecryptionService.startBatch, handed back to the
 // binder caller. Started: the job owns these items from here.
-// Busy: a previous job (or its finishing native call) still owns
-// the service, so nothing was started. StartFailed: the service
-// could not enter the foreground; it publishes the failed Done
-// itself. On either refusal the caller still owns the
-// prep-created outputs and must take them back and say so.
+// Busy: a previous job still owns the service, so nothing was
+// started. StartFailed: the service could not enter the
+// foreground; it publishes the failed Done itself. On either
+// refusal the caller still owns the prep-created outputs and
+// must take them back and say so.
 enum class BatchStart {
     Started,
     Busy,
@@ -1253,8 +1231,8 @@ sealed interface BatchState {
         // True between cancel() and this job's terminal publish:
         // the native call it stopped is still returning, so the
         // job is still Running -- its bar shows "Stopping…" and
-        // offers neither Stop nor a new start -- even though the
-        // collector itself has been cancelled.
+        // offers neither Stop nor a new start -- until its
+        // collect returns and the terminal state is published.
         val stopping: Boolean = false,
     ) : BatchState
     data class Done(

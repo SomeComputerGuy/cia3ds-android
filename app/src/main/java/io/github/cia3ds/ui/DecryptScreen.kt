@@ -710,12 +710,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             deleteOutputAsync(outUri)
             return
         }
-        // The service refuses while a previous job (or its
-        // finishing native call) still owns it. Only a Started
-        // result may set the optimistic running mirror: on a
-        // refusal no state publish ever arrives to correct it, so
-        // the pill would sit in a phantom Running with the
-        // pickers disabled and nothing to stop.
+        // The service refuses while a previous job still owns it.
+        // Only a Started result may set the optimistic running
+        // mirror: on a refusal no state publish ever arrives to
+        // correct it, so the pill would sit in a phantom Running
+        // with the pickers disabled and nothing to stop.
         when (val startResult = boundService.startBatch(
             listOf(item), format, ndsFormat,
             isBatch = false,
@@ -731,10 +730,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 requestedFormat = format
             }
             BatchStart.Busy -> {
-                // No user-facing message: the service keeps the
-                // job Running until its native call has really
-                // returned, so this guard is a safety net that
-                // leaves only its own log line in the service.
+                // No user-facing message: a stopping job stays
+                // Running(stopping=true) until its collect returns,
+                // so this guard is a safety net that leaves only
+                // its own log line in the service.
                 lastResult = null
                 item.output?.let { deleteOutputAsync(it) }
             }
@@ -1547,7 +1546,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             BatchStart.Busy -> {
                 // No user-facing message, as at the single
                 // dispatch: the service safety net's own log line
-                // is the only trace.
+                // is the only trace, and a stopping job stays
+                // Running(stopping=true) until its collect returns.
                 deleteOutputsAsync(items)
             }
             BatchStart.StartFailed -> {
