@@ -245,7 +245,12 @@ struct WorkGuard {
      * would erase the caller's live work dir at helper exit) and a
      * move would leave the source naming the same dir; every caller
      * is a fixed-scope local, so both are deleted, like Argv's and
-     * StdoutCapture's. */
+     * StdoutCapture's. A default-constructed guard names nothing --
+     * the destructor skips an empty p -- so a caller that sets the
+     * dir up only conditionally (the preview's pwork, created only
+     * when the ctrtool icon run happens) declares it up front and
+     * assigns p once, like FdGuard's fd. */
+    WorkGuard() = default;
     explicit WorkGuard(const std::string &path) : p(path) {}
     WorkGuard(const WorkGuard &) = delete;
     WorkGuard &operator=(const WorkGuard &) = delete;
