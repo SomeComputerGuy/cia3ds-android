@@ -14,7 +14,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 // The one archive abstraction: every picked archive -- zip today,
 // the libarchive formats beside it -- is scanned, settled and
@@ -579,19 +582,84 @@ internal sealed interface ArchiveStaging {
 // has closed it, and resets after that must stay harmless). With
 // no session the readers stage for the one call and delete in
 // their own finally, as before.
+//
+// The session is shared between threads by design -- the UI reads
+// stagedBytesFor on the main thread (space preflight), close()
+// runs there (pick reset / scan relaunch) and on the service
+// thread (job end), while stageFor copies on IO coroutines -- so
+// the map is a ConcurrentHashMap and the copy itself runs outside
+// any lock (it can take minutes on a whole archive; holding one
+// across it would block the main-thread reads). Install is
+// putIfAbsent after the copy: the loser of a concurrent stage
+// deletes its duplicate and returns the winner. close() sets the
+// closed flag and snapshots+clears the map under a short lock
+// that only serialises the flag with install/snapshot (never the
+// copy); a stageFor that finishes copying after close() sees the
+// flag, deletes its own copy and refuses instead of resurrecting
+// an entry no map owns. A closed session refuses every later stage
+// as Unreadable without copying again: its pick is over, and the
+// caller reports the same unreadable archive a failed stage does
+// instead of reading a stage file close() already deleted.
 class StagedArchiveSession {
-    private val byUri = mutableMapOf<String, ArchiveStaging>()
+    private val byUri = ConcurrentHashMap<String, ArchiveStaging>()
+
+    // Guards only closed + install/snapshot below, held for map
+    // operations alone -- never across a staging copy.
+    private val installLock = Any()
+
+    @Volatile
+    private var closed = false
 
     internal suspend fun stageFor(ctx: Context, uri: Uri): ArchiveStaging =
-        byUri.getOrPut(uri.toString()) { stageArchiveToCache(ctx, uri) }
+        stageForKey(uri.toString()) { stageArchiveToCache(ctx, uri) }
+
+    // stageFor's shape over a bare key and stager, so the
+    // close-vs-late-stage and duplicate-stage races are unit
+    // testable without a Context: one shared outcome per key (a
+    // refusal memoizes with its copy), the copy computed outside
+    // any lock and installed with putIfAbsent (the loser deletes
+    // its duplicate stage), and a closed session refusing a late
+    // stage after deleting the copy it just made.
+    internal suspend fun stageForKey(
+        key: String,
+        stager: suspend () -> ArchiveStaging,
+    ): ArchiveStaging {
+        if (closed) return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
+        byUri[key]?.let { return it }
+        val fresh = stager()
+        var winner: ArchiveStaging? = null
+        synchronized(installLock) {
+            if (!closed) {
+                winner = byUri.putIfAbsent(key, fresh) ?: fresh
+            }
+        }
+        val installed = winner
+        if (installed == null || closed) {
+            // Closed while the copy ran (or just after we installed
+            // it, before close()'s snapshot): our copy is the
+            // session's to delete no longer -- close() owns any
+            // winner another thread installed; ours is deleted
+            // here, whoever else may also delete it.
+            if (fresh is ArchiveStaging.Staged) {
+                runCatching { fresh.file.delete() }
+            }
+            return ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
+        }
+        if (installed !== fresh && fresh is ArchiveStaging.Staged) {
+            runCatching { fresh.file.delete() }
+        }
+        return installed
+    }
 
     // The staged copy's length for this uri, 0 when this session
     // holds none for it (never staged, staging refused, or already
     // closed): the service's cue that the job's stage does not
     // exist yet and still has to be charged for, and batch prep's
     // anticipatory charge for a stage the settle retry just made.
-    internal fun stagedBytesFor(uri: Uri): Long =
-        (byUri[uri.toString()] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
+    internal fun stagedBytesFor(uri: Uri): Long = stagedBytesForKey(uri.toString())
+
+    internal fun stagedBytesForKey(key: String): Long =
+        (byUri[key] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
 
     // The staged files this session currently holds, for a sweep
     // that must spare a live stage (the service job's start sweep
@@ -601,12 +669,19 @@ class StagedArchiveSession {
         byUri.values.filterIsInstance<ArchiveStaging.Staged>().map { it.file }.toSet()
 
     internal fun close() {
-        byUri.values.forEach { staging ->
+        var snapshot: List<ArchiveStaging> = emptyList()
+        synchronized(installLock) {
+            if (!closed) {
+                closed = true
+                snapshot = byUri.values.toList()
+                byUri.clear()
+            }
+        }
+        snapshot.forEach { staging ->
             if (staging is ArchiveStaging.Staged) {
                 runCatching { staging.file.delete() }
             }
         }
-        byUri.clear()
     }
 }
 
@@ -629,6 +704,48 @@ internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
     }
 }
 
+// A bounded staging copy stopped past its cap -- the chunk that
+// crossed it unwritten, or a write that filled the volume anyway
+// (the ENOSPC mapping in copyArchiveStage folds both into this
+// stop). The caller refuses NotEnoughSpace for it either way.
+internal class ArchiveStageCapExceeded : Exception("archive staging exceeds its space cap")
+
+// Copies input to out in chunks under capBytes, checking for
+// cancellation between chunks (a pipe-backed archive can copy for
+// minutes; the caller's job owns the cancel). Stops with
+// ArchiveStageCapExceeded before writing a chunk that would take
+// the total past capBytes -- a write past the free space measured
+// at the start fails ENOSPC inside write itself, before any
+// post-write check could run -- and likewise when a write fails
+// ENOSPC anyway (the volume shrank after the measurement). Every
+// other failure propagates as itself, CancellationException
+// included; the caller deletes the partial stage and picks the
+// refusal. Returns the bytes copied. The stream half of
+// stageArchiveToCache, split out so the cap behaviour is unit
+// testable without a Context.
+internal suspend fun copyArchiveStage(
+    input: InputStream,
+    out: OutputStream,
+    capBytes: Long,
+): Long {
+    val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+    var written = 0L
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val read = input.read(buf)
+        if (read <= 0) break
+        if (written + read > capBytes) throw ArchiveStageCapExceeded()
+        try {
+            out.write(buf, 0, read)
+        } catch (t: Throwable) {
+            if (isNoSpaceError(t)) throw ArchiveStageCapExceeded()
+            throw t
+        }
+        written += read
+    }
+    return written
+}
+
 // A pipe-backed archive a reader can only serve with seek (7z) is
 // staged to one cache file for the duration of the single call that
 // asked: copied under ARCHIVE_TMP_DIR_NAME and deleted by the
@@ -639,9 +756,9 @@ internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
 // and a copy that does not fit refuses NotEnoughSpace instead of
 // reading as a generic unreadable archive. The cap is checked
 // before each chunk is written (a chunk crossing it would fail
-// ENOSPC inside the write instead), and an ENOSPC write anyway
-// (the volume shrank after the measurement) maps to the same
-// refusal. CancellationException
+// ENOSPC inside the write instead, copyArchiveStage), and an
+// ENOSPC write anyway (the volume shrank after the measurement)
+// maps to the same refusal. CancellationException
 // propagates (and the partial stage is deleted first).
 internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
@@ -661,31 +778,17 @@ internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging
             ?: throw IOException("could not open archive: $uri")
         input.use { stream ->
             stage.outputStream().use { out ->
-                val buf = ByteArray(DEFAULT_BUFFER_SIZE)
-                var written = 0L
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read = stream.read(buf)
-                    if (read <= 0) break
-                    // Refuse before writing a chunk that would
-                    // cross the cap: a write past the free space
-                    // measured at the start fails ENOSPC inside
-                    // write itself, before any post-write check
-                    // could run -- and read as Unreadable.
-                    if (written + read > capBytes) {
-                        runCatching { stage.delete() }
-                        Log.w(
-                            TAG,
-                            "archive staging refused: needs more than $capBytes free bytes in cache",
-                        )
-                        return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
-                    }
-                    out.write(buf, 0, read)
-                    written += read
-                }
+                copyArchiveStage(stream, out, capBytes)
             }
         }
         ArchiveStaging.Staged(stage)
+    } catch (t: ArchiveStageCapExceeded) {
+        runCatching { stage.delete() }
+        Log.w(
+            TAG,
+            "archive staging refused: needs more than $capBytes free bytes in cache",
+        )
+        ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     } catch (t: CancellationException) {
         runCatching { stage.delete() }
         throw t

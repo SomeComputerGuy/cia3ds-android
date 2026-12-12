@@ -1,6 +1,9 @@
 package io.github.cia3ds.util
 
 import io.github.cia3ds.jni.ArchiveStatus
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -11,6 +14,13 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -677,6 +687,301 @@ class ArchivesTest {
                 extractZipEntry(ByteArrayInputStream(bytes), 5, ByteArrayOutputStream())
             },
         )
+    }
+
+    // --- the seekable extract over an open ZipFile: known-size
+    // selection, the limit-vs-Damaged refusal split, short data ---
+
+    private fun extractSeekable(
+        bytes: ByteArray,
+        entryIndex: Int,
+        entrySize: Long,
+    ): Pair<SeekableZipExtract, ByteArray> {
+        val file = File.createTempFile("arc-zip-extract", ".zip")
+        try {
+            file.writeBytes(bytes)
+            ZipFile(file).use { zip ->
+                val out = ByteArrayOutputStream()
+                val result = runBlocking {
+                    extractSeekableZipEntry(zip, entryIndex, entrySize, out)
+                }
+                return result to out.toByteArray()
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun seekableExtractCopiesWholeAtTheKnownSize() {
+        val data = ByteArray(300) { (it % 251).toByte() }
+        val bytes = zipBytesOf("game.nds" to data)
+        // Scanned size at the limit: copies whole, bytes intact.
+        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 300L)
+        assertEquals(SeekableZipExtract.Copied(300L), result)
+        assertTrue(data.contentEquals(copied))
+        // No scanned size: the central-directory size bounds it.
+        val (cenResult, cenCopied) = extractSeekable(bytes, entryIndex = 0, entrySize = -1L)
+        assertEquals(SeekableZipExtract.Copied(300L), cenResult)
+        assertTrue(data.contentEquals(cenCopied))
+    }
+
+    @Test
+    fun seekableExtractCountsEntriesSkippingDirectories() {
+        // Index identity is scan order over non-directory entries,
+        // the seekable scan's counting: a folder entry ahead of the
+        // file does not shift its index.
+        val data = ByteArray(300) { (it % 251).toByte() }
+        val bytes = zipBytesOf("folder/" to ByteArray(0), "game.nds" to data)
+        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = -1L)
+        assertEquals(SeekableZipExtract.Copied(300L), result)
+        assertTrue(data.contentEquals(copied))
+    }
+
+    @Test
+    fun seekableExtractRefusesDamagedWhenTheEntryOutgrowsItsSize() {
+        // The scanned size is the central-directory size the scan
+        // stamped on the entry: data past it disagrees with its
+        // header, so the refusal is Damaged, and the crossing
+        // chunk is never written.
+        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
+        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 10L)
+        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Damaged), result)
+        assertEquals(0, copied.size)
+    }
+
+    @Test
+    fun seekableExtractRefusesDamagedWhenDataFallsShortOfItsSize() {
+        // Known size past the data: the copy ends short, Damaged
+        // (the caller deletes the partial temp it wrote into).
+        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
+        val (result, copied) = extractSeekable(bytes, entryIndex = 0, entrySize = 400L)
+        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Damaged), result)
+        assertEquals(300, copied.size)
+    }
+
+    @Test
+    fun seekableExtractMissingIndexRefusesUnreadable() {
+        val bytes = zipBytesOf("game.nds" to ByteArray(300) { 7 })
+        val (result, _) = extractSeekable(bytes, entryIndex = 5, entrySize = -1L)
+        assertEquals(SeekableZipExtract.Refused(ArchiveRefusal.Unreadable), result)
+    }
+
+    // --- the capped staging copy loop over streams ---
+
+    // An input that hands out at most maxPerRead bytes per call, so
+    // a multi-chunk copy's crossing chunk is observable.
+    private class ChunkedInputStream(
+        data: ByteArray,
+        private val maxPerRead: Int,
+    ) : InputStream() {
+        private val delegate = ByteArrayInputStream(data)
+
+        override fun read(): Int = delegate.read()
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            delegate.read(b, off, minOf(len, maxPerRead))
+    }
+
+    private class FailingOutputStream(private val failure: IOException) : OutputStream() {
+        override fun write(b: Int) {
+            throw failure
+        }
+
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            throw failure
+        }
+    }
+
+    @Test
+    fun stagingCopyCopiesWholeAtTheCap() {
+        val data = ByteArray(300) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        val copied = runBlocking {
+            copyArchiveStage(ChunkedInputStream(data, 100), out, capBytes = 300L)
+        }
+        assertEquals(300L, copied)
+        assertTrue(data.contentEquals(out.toByteArray()))
+    }
+
+    @Test
+    fun stagingCopyRefusesPastTheCapWithoutWritingTheCrossingChunk() {
+        // 100-byte chunks under a 250 cap: two chunks land, the
+        // third would cross it and is refused unwritten.
+        val data = ByteArray(300) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        try {
+            runBlocking {
+                copyArchiveStage(ChunkedInputStream(data, 100), out, capBytes = 250L)
+            }
+            fail("staging copy past its cap must stop")
+        } catch (e: ArchiveStageCapExceeded) {
+            assertEquals(200, out.size())
+        }
+    }
+
+    @Test
+    fun stagingCopyMapsAFullVolumeWriteToTheCapStop() {
+        // A write failing ENOSPC (the volume shrank after the cap
+        // was measured) stops the same way the cap does; any other
+        // write failure propagates as itself.
+        val data = ByteArray(300)
+        try {
+            runBlocking {
+                copyArchiveStage(
+                    ByteArrayInputStream(data),
+                    FailingOutputStream(IOException("write failed: ENOSPC")),
+                    capBytes = Long.MAX_VALUE,
+                )
+            }
+            fail("ENOSPC staging write must stop as cap-exceeded")
+        } catch (e: ArchiveStageCapExceeded) {
+            // The refusal the caller reports for it: NotEnoughSpace.
+        }
+        try {
+            runBlocking {
+                copyArchiveStage(
+                    ByteArrayInputStream(data),
+                    FailingOutputStream(IOException("boom")),
+                    capBytes = Long.MAX_VALUE,
+                )
+            }
+            fail("generic staging write failure must propagate")
+        } catch (e: IOException) {
+            assertEquals("boom", e.message)
+        }
+    }
+
+    // --- StagedArchiveSession: close racing a stage, duplicate
+    // stages, memoized refusals, read-after-close ---
+
+    private fun stageTempFile(bytes: Int): File =
+        File.createTempFile("arc-stage-test", ".stage").apply {
+            writeBytes(ByteArray(bytes) { 1 })
+        }
+
+    @Test
+    fun sessionCloseDuringStageDeletesTheLateStageAndRefuses() {
+        val session = StagedArchiveSession()
+        val stagedFile = stageTempFile(300)
+        try {
+            runBlocking {
+                val entered = CountDownLatch(1)
+                val gate = CompletableDeferred<Unit>()
+                val pending = async(Dispatchers.Default) {
+                    session.stageForKey("archive") {
+                        entered.countDown()
+                        gate.await()
+                        ArchiveStaging.Staged(stagedFile)
+                    }
+                }
+                // The copy is in flight (outside any lock) when
+                // close() runs: its snapshot cannot hold the late
+                // file, so the late stage must delete its own.
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                session.close()
+                gate.complete(Unit)
+                assertEquals(
+                    ArchiveStaging.Refused(ArchiveRefusal.Unreadable),
+                    pending.await(),
+                )
+                assertFalse("late stage file must be deleted", stagedFile.exists())
+                assertEquals(0L, session.stagedBytesForKey("archive"))
+                assertTrue(session.stagedFiles().isEmpty())
+            }
+        } finally {
+            stagedFile.delete()
+        }
+    }
+
+    @Test
+    fun sessionStageAfterCloseRefusesWithoutCopying() {
+        val session = StagedArchiveSession()
+        session.close()
+        var copies = 0
+        val result = runBlocking {
+            session.stageForKey("archive") {
+                copies++
+                ArchiveStaging.Staged(stageTempFile(1))
+            }
+        }
+        assertEquals(ArchiveStaging.Refused(ArchiveRefusal.Unreadable), result)
+        assertEquals(0, copies)
+    }
+
+    @Test
+    fun sessionConcurrentStagesShareOneCopyAndDeleteTheLoser() {
+        val session = StagedArchiveSession()
+        val files = Collections.synchronizedList(mutableListOf<File>())
+        try {
+            runBlocking {
+                val entered = CountDownLatch(2)
+                val gate = CompletableDeferred<Unit>()
+                val stager: suspend () -> ArchiveStaging = {
+                    val file = stageTempFile(300)
+                    files.add(file)
+                    entered.countDown()
+                    gate.await()
+                    ArchiveStaging.Staged(file)
+                }
+                val first = async(Dispatchers.Default) { session.stageForKey("archive", stager) }
+                val second = async(Dispatchers.Default) { session.stageForKey("archive", stager) }
+                assertTrue(entered.await(10, TimeUnit.SECONDS))
+                gate.complete(Unit)
+                val firstResult = first.await()
+                val secondResult = second.await()
+                // Both callers read the one installed winner; the
+                // loser's duplicate copy is deleted.
+                assertEquals(firstResult, secondResult)
+                val winner = (firstResult as ArchiveStaging.Staged).file
+                assertTrue(winner.exists())
+                assertEquals(2, files.size)
+                assertEquals(1, files.count { it.exists() })
+                assertEquals(300L, session.stagedBytesForKey("archive"))
+                session.close()
+                assertFalse(winner.exists())
+            }
+        } finally {
+            files.forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun sessionMemoizesAStageRefusalPerUri() {
+        val session = StagedArchiveSession()
+        val copies = AtomicInteger(0)
+        val stager: suspend () -> ArchiveStaging = {
+            copies.incrementAndGet()
+            ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
+        }
+        val first = runBlocking { session.stageForKey("archive", stager) }
+        val second = runBlocking { session.stageForKey("archive", stager) }
+        assertEquals(ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace), first)
+        assertEquals(first, second)
+        // A dozen entries never re-copy (or re-refuse) the archive.
+        assertEquals(1, copies.get())
+        assertEquals(0L, session.stagedBytesForKey("archive"))
+    }
+
+    @Test
+    fun sessionCloseDeletesTheStageAndStaysClosed() {
+        val session = StagedArchiveSession()
+        val stagedFile = stageTempFile(300)
+        try {
+            val staged = runBlocking {
+                session.stageForKey("archive") { ArchiveStaging.Staged(stagedFile) }
+            }
+            assertEquals(ArchiveStaging.Staged(stagedFile), staged)
+            assertEquals(300L, session.stagedBytesForKey("archive"))
+            assertEquals(setOf(stagedFile), session.stagedFiles())
+            session.close()
+            assertFalse(stagedFile.exists())
+            assertEquals(0L, session.stagedBytesForKey("archive"))
+            // Idempotent: the pick's later close is a no-op.
+            session.close()
+        } finally {
+            stagedFile.delete()
+        }
     }
 
     private fun patchZipEncryptionFlag(bytes: ByteArray) {

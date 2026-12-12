@@ -60,13 +60,8 @@ internal fun zipRefusalForMessage(message: String?): ArchiveRefusal? {
 // Providers that hand out pipes are not regular files and never reach
 // ZipFile: the streaming fallback below serves them.
 private class SeekableZip(private val zip: ZipFile, private val pfd: ParcelFileDescriptor) : Closeable {
-    val entries: List<java.util.zip.ZipEntry>
-        get() = zip.entries().toList().filter { !it.isDirectory }
-
     val zipFile: ZipFile
         get() = zip
-
-    fun open(entry: java.util.zip.ZipEntry) = zip.getInputStream(entry)
 
     override fun close() {
         runCatching { zip.close() }
@@ -395,6 +390,57 @@ internal suspend fun scanZipArchive(ctx: Context, uri: Uri, archiveName: String?
     }
 }
 
+// One seekable zip copy's outcome: the bytes copied, or the
+// refusal that stopped it -- the stream twin of ArchiveExtract,
+// without the temp file (owned by the caller).
+internal sealed interface SeekableZipExtract {
+    data class Copied(val bytes: Long) : SeekableZipExtract
+
+    data class Refused(val reason: ArchiveRefusal) : SeekableZipExtract
+}
+
+// Copies the non-directory entry at entryIndex (scan order, the
+// same index scanSeekableZipEntries counts) from an open ZipFile
+// to out, bounded the way the native reader bounds an extract
+// (see extractZipEntryToTemp): the known size is entrySize when
+// scanned, else the entry's central-directory size, and the copy
+// stops past it or the per-entry cap (zipCopyLimitRefusal), data
+// ending short of a known size refusing Damaged -- so a central
+// directory lying small cannot fill the cache temp past the
+// space the scan charged. A missing index refuses Unreadable,
+// as does any other read failure the reader's own error text
+// does not name a refusal for. The caller's own cancellation
+// propagates; deciding what happens to any partial output is
+// the caller's (extractZipEntryToTemp deletes its temp). The
+// stream half of the seekable branch there, split out so the
+// limit-vs-Damaged split is unit testable over a plain ZipFile.
+internal suspend fun extractSeekableZipEntry(
+    zip: ZipFile,
+    entryIndex: Int,
+    entrySize: Long,
+    out: OutputStream,
+): SeekableZipExtract {
+    val entry = zip.entries().toList().filter { !it.isDirectory }.getOrNull(entryIndex)
+        ?: return SeekableZipExtract.Refused(ArchiveRefusal.Unreadable)
+    val knownSize = if (entrySize >= 0) entrySize else entry.size
+    return try {
+        val copied = zip.getInputStream(entry).use {
+            it.copyToCancellable(out, zipExtractLimit(knownSize))
+        }
+        if (knownSize >= 0 && copied != knownSize) {
+            SeekableZipExtract.Refused(ArchiveRefusal.Damaged)
+        } else {
+            SeekableZipExtract.Copied(copied)
+        }
+    } catch (t: ZipCopyLimitExceeded) {
+        SeekableZipExtract.Refused(zipCopyLimitRefusal(knownSize))
+    } catch (t: CancellationException) {
+        throw t
+    } catch (t: Throwable) {
+        SeekableZipExtract.Refused(zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable)
+    }
+}
+
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
 // (the shared cia3ds-archive-tmp cache dir by default). The temp file
 // is named by the shared archiveEntryTempFile helper: the raw entry
@@ -426,31 +472,22 @@ internal suspend fun extractZipEntryToTemp(
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
     var refusal = ArchiveRefusal.Unreadable
-    // The size the seekable copy is bounded by (scanned size, else
-    // the central-directory size): recorded before the copy so the
-    // limit refusal can split on it after the copy stops.
-    var boundedSize = entrySize
     openSeekableZip(ctx, zipUri)?.let { seekable ->
         found = try {
             seekable.use { zip ->
-                val entry = zip.entries.getOrNull(entryIndex) ?: return@use false
-                val knownSize = if (entrySize >= 0) entrySize else entry.size
-                boundedSize = knownSize
                 tmpRoot.mkdirs()
-                val copied = tmp.outputStream().use { os ->
-                    zip.open(entry).use { it.copyToCancellable(os, zipExtractLimit(knownSize)) }
-                }
-                if (knownSize >= 0 && copied != knownSize) {
-                    refusal = ArchiveRefusal.Damaged
-                    false
-                } else {
-                    true
+                tmp.outputStream().use { os ->
+                    when (val result = extractSeekableZipEntry(
+                        zip.zipFile, entryIndex, entrySize, os,
+                    )) {
+                        is SeekableZipExtract.Copied -> true
+                        is SeekableZipExtract.Refused -> {
+                            refusal = result.reason
+                            false
+                        }
+                    }
                 }
             }
-        } catch (t: ZipCopyLimitExceeded) {
-            refusal = zipCopyLimitRefusal(boundedSize)
-            runCatching { tmp.delete() }
-            false
         } catch (t: CancellationException) {
             runCatching { tmp.delete() }
             throw t
