@@ -207,6 +207,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
     var multiPickScanFailed by mutableStateOf(false)
+    // True while an Add files pick is being gathered (name+size on
+    // IO) ahead of its settle scan: the scan has not started yet, so
+    // multiPickScanning is still false, but no second append may
+    // start either -- its gather would run against entries this
+    // pick has not published yet, and its scan would then cancel
+    // this pick's scan, losing these files. Cleared when the gather
+    // hands over to the scan (which owns multiPickScanning from
+    // then on) or drops out as all-duplicates, and with every new
+    // input (resetForNewInput).
+    var additionalAccepting by mutableStateOf(false)
     // The in-flight multi-pick settle scan, if any: a new scan (a
     // fresh pick, or more files added to the current input)
     // cancels it, so two scans never race to publish entries. A
@@ -546,6 +556,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         multiPickSkipped = emptyList()
         multiPickScanning = false
         multiPickScanFailed = false
+        additionalAccepting = false
         multiPickPreviews.clear()
         multiPickPreviewLoading.clear()
         gamePreview = null
@@ -930,6 +941,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun acceptAdditionalUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         if (inputMode != InputMode.SingleFile && inputMode != InputMode.MultiPick) return
+        // An append cannot start while a scan (or an earlier
+        // append's gather ahead of its scan) is still running:
+        // starting one would cancel the running scan and its files
+        // would never land, and the duplicate check below cannot
+        // see files still being scanned. The Add files button is
+        // disabled in both windows; this guard is the same rule at
+        // the state layer, for a picker result already in flight
+        // when the window opened. A fresh pick still replaces the
+        // input through resetForNewInput, which cancels a running
+        // scan deliberately.
+        if (multiPickScanning || additionalAccepting) return
+        additionalAccepting = true
         val acceptGeneration = inputGeneration
         viewModelScope.launch {
             // Name+size first, on IO (see acceptPickedUris): the
@@ -941,6 +964,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                 }
             }
+            // A changed generation means resetForNewInput already
+            // dropped this pick (and cleared additionalAccepting);
+            // a newer input's own gather may own the flag now, so
+            // this stale delivery must not clear it again.
             if (inputGeneration != acceptGeneration) return@launch
             val existingUris = mutableSetOf<Uri>()
             val existingNameSizes = mutableSetOf<Pair<String, Long>>()
@@ -959,7 +986,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     }
                     multiPickSkipped.forEach { existingUris += it.uri }
                 }
-                else -> return@launch
+                else -> {
+                    additionalAccepting = false
+                    return@launch
+                }
             }
             val fresh = mutableListOf<Uri>()
             val duplicateNames = mutableListOf<String>()
@@ -981,6 +1011,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     ),
                     scrollToEnd = true,
                 )
+                additionalAccepting = false
                 return@launch
             }
             // A pick that adds files clears a finished job's
@@ -1031,6 +1062,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 }
             }
             inputMode = InputMode.MultiPick
+            // The scan owns the running flag from here on:
+            // startMultiPickScan sets multiPickScanning in the same
+            // synchronous handover, so the button stays disabled
+            // across the gather-to-scan seam.
+            additionalAccepting = false
             startMultiPickScan(fresh)
         }
     }
@@ -1789,6 +1825,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
     var multiPickScanFailed by state::multiPickScanFailed
+    var additionalAccepting by state::additionalAccepting
     val zipEntryCount = zipEntries.size
 
     var format by state::format
@@ -1980,7 +2017,11 @@ fun DecryptScreen(state: DecryptUiState) {
         // pick other files, as today) and never while no input is
         // loaded (the pick button shows then). It follows the same
         // disabled predicate as the pickers, and stays disabled
-        // while a scan/sniff for the showing input is still running.
+        // while a scan/sniff for the showing input is still running
+        // -- including an append still gathering ahead of its scan,
+        // before multiPickScanning rises -- so an append cannot
+        // start in either window and cancel the scan it would
+        // supersede.
         val showInputButton = when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
             InputMode.MultiPick -> multiPickEntries.isNotEmpty() || multiPickSkipped.isNotEmpty()
@@ -1988,6 +2029,7 @@ fun DecryptScreen(state: DecryptUiState) {
         }
         val inputButtonShowsClearAll = showInputButton && state.hasSuccessfulRun()
         val inputButtonEnabled = !inputSwitchDisabled && !multiPickScanning &&
+            !additionalAccepting &&
             !(inputMode == InputMode.SingleFile && previewLoading)
         val entryVerdicts = when (inputMode) {
             InputMode.Zip -> zipEntries.map { it.verdict }
