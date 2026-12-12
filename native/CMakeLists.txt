@@ -242,30 +242,19 @@ set(LIBLZMA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liblzma)
 add_library(lzma_static STATIC
     ${LIBLZMA_ROOT}/common/common.c
     ${LIBLZMA_ROOT}/common/block_util.c
-    ${LIBLZMA_ROOT}/common/easy_preset.c
     ${LIBLZMA_ROOT}/common/filter_common.c
-    ${LIBLZMA_ROOT}/common/hardware_physmem.c
     ${LIBLZMA_ROOT}/common/index.c
     ${LIBLZMA_ROOT}/common/stream_flags_common.c
-    ${LIBLZMA_ROOT}/common/string_conversion.c
     ${LIBLZMA_ROOT}/common/vli_size.c
     ${LIBLZMA_ROOT}/common/alone_decoder.c
-    ${LIBLZMA_ROOT}/common/auto_decoder.c
-    ${LIBLZMA_ROOT}/common/block_buffer_decoder.c
     ${LIBLZMA_ROOT}/common/block_decoder.c
     ${LIBLZMA_ROOT}/common/block_header_decoder.c
-    ${LIBLZMA_ROOT}/common/easy_decoder_memusage.c
-    ${LIBLZMA_ROOT}/common/file_info.c
-    ${LIBLZMA_ROOT}/common/filter_buffer_decoder.c
     ${LIBLZMA_ROOT}/common/filter_decoder.c
     ${LIBLZMA_ROOT}/common/filter_flags_decoder.c
-    ${LIBLZMA_ROOT}/common/index_decoder.c
     ${LIBLZMA_ROOT}/common/index_hash.c
-    ${LIBLZMA_ROOT}/common/stream_buffer_decoder.c
     ${LIBLZMA_ROOT}/common/stream_decoder.c
     ${LIBLZMA_ROOT}/common/stream_flags_decoder.c
     ${LIBLZMA_ROOT}/common/vli_decoder.c
-    ${LIBLZMA_ROOT}/common/lzip_decoder.c
     ${LIBLZMA_ROOT}/check/check.c
     ${LIBLZMA_ROOT}/check/crc32_fast.c
     ${LIBLZMA_ROOT}/check/crc64_fast.c
@@ -273,7 +262,6 @@ add_library(lzma_static STATIC
     ${LIBLZMA_ROOT}/lz/lz_decoder.c
     ${LIBLZMA_ROOT}/lzma/lzma_decoder.c
     ${LIBLZMA_ROOT}/lzma/lzma2_decoder.c
-    ${LIBLZMA_ROOT}/lzma/lzma_encoder_presets.c
     ${LIBLZMA_ROOT}/delta/delta_common.c
     ${LIBLZMA_ROOT}/delta/delta_decoder.c
     ${LIBLZMA_ROOT}/simple/simple_coder.c
@@ -286,8 +274,6 @@ add_library(lzma_static STATIC
     ${LIBLZMA_ROOT}/simple/arm64.c
     ${LIBLZMA_ROOT}/simple/sparc.c
     ${LIBLZMA_ROOT}/simple/riscv.c
-    ${LIBLZMA_ROOT}/tuklib/tuklib_physmem.c
-    ${LIBLZMA_ROOT}/tuklib/tuklib_cgroup.c
 )
 target_include_directories(lzma_static PUBLIC
     ${LIBLZMA_ROOT}/api
@@ -353,8 +339,6 @@ add_library(bzip2_static STATIC
     ${BZIP2_ROOT}/huffman.c
     ${BZIP2_ROOT}/crctable.c
     ${BZIP2_ROOT}/randtable.c
-    ${BZIP2_ROOT}/compress.c
-    ${BZIP2_ROOT}/blocksort.c
 )
 target_include_directories(bzip2_static PUBLIC ${BZIP2_ROOT})
 target_compile_options(bzip2_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
@@ -365,33 +349,15 @@ add_library(libarchive_static STATIC
     ${LIBARCHIVE_ROOT}/archive_blake2s_ref.c
     ${LIBARCHIVE_ROOT}/archive_blake2sp_ref.c
     ${LIBARCHIVE_ROOT}/archive_check_magic.c
-    ${LIBARCHIVE_ROOT}/archive_cmdline.c
     ${LIBARCHIVE_ROOT}/archive_crc32.c
-    ${LIBARCHIVE_ROOT}/archive_cryptor.c
-    ${LIBARCHIVE_ROOT}/archive_digest.c
     ${LIBARCHIVE_ROOT}/archive_entry.c
-    ${LIBARCHIVE_ROOT}/archive_entry_copy_stat.c
-    ${LIBARCHIVE_ROOT}/archive_entry_link_resolver.c
     ${LIBARCHIVE_ROOT}/archive_entry_sparse.c
-    ${LIBARCHIVE_ROOT}/archive_entry_stat.c
-    ${LIBARCHIVE_ROOT}/archive_entry_strmode.c
     ${LIBARCHIVE_ROOT}/archive_entry_xattr.c
-    ${LIBARCHIVE_ROOT}/archive_hmac.c
-    ${LIBARCHIVE_ROOT}/archive_options.c
-    ${LIBARCHIVE_ROOT}/archive_pack_dev.c
-    ${LIBARCHIVE_ROOT}/archive_parse_date.c
-    ${LIBARCHIVE_ROOT}/archive_pathmatch.c
     ${LIBARCHIVE_ROOT}/archive_ppmd7.c
-    ${LIBARCHIVE_ROOT}/archive_ppmd8.c
     ${LIBARCHIVE_ROOT}/archive_random.c
-    ${LIBARCHIVE_ROOT}/archive_rb.c
     ${LIBARCHIVE_ROOT}/archive_read.c
-    ${LIBARCHIVE_ROOT}/archive_read_add_passphrase.c
-    ${LIBARCHIVE_ROOT}/archive_read_open_fd.c
-    ${LIBARCHIVE_ROOT}/archive_read_set_options.c
     ${LIBARCHIVE_ROOT}/archive_read_support_filter_bzip2.c
     ${LIBARCHIVE_ROOT}/archive_read_support_filter_gzip.c
-    ${LIBARCHIVE_ROOT}/archive_read_support_filter_none.c
     ${LIBARCHIVE_ROOT}/archive_read_support_filter_xz.c
     ${LIBARCHIVE_ROOT}/archive_read_support_filter_zstd.c
     ${LIBARCHIVE_ROOT}/archive_read_support_format_7zip.c
@@ -402,11 +368,8 @@ add_library(libarchive_static STATIC
     ${LIBARCHIVE_ROOT}/archive_string.c
     ${LIBARCHIVE_ROOT}/archive_string_sprintf.c
     ${LIBARCHIVE_ROOT}/archive_time.c
-    ${LIBARCHIVE_ROOT}/archive_umask.c
     ${LIBARCHIVE_ROOT}/archive_util.c
-    ${LIBARCHIVE_ROOT}/archive_version_details.c
     ${LIBARCHIVE_ROOT}/archive_virtual.c
-    ${LIBARCHIVE_ROOT}/xxhash.c
 )
 target_include_directories(libarchive_static PUBLIC ${LIBARCHIVE_ROOT})
 target_compile_definitions(libarchive_static PRIVATE
