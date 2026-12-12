@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
 
 #pragma once
 
@@ -239,6 +240,18 @@ inline jstring new_string_or_empty(JNIEnv *env, const char *text) {
 
 /* Removes the staging dir on scope exit. */
 struct WorkGuard {
+    /* The destructor rmtree()s p, so a copy would delete the same
+     * tree twice (a helper taking or returning a guard by value
+     * would erase the caller's live work dir at helper exit) and a
+     * move would leave the source naming the same dir; every caller
+     * is a fixed-scope local, so both are deleted, like Argv's and
+     * StdoutCapture's. */
+    explicit WorkGuard(const std::string &path) : p(path) {}
+    WorkGuard(const WorkGuard &) = delete;
+    WorkGuard &operator=(const WorkGuard &) = delete;
+    WorkGuard(WorkGuard &&) = delete;
+    WorkGuard &operator=(WorkGuard &&) = delete;
+
     std::string p;
     ~WorkGuard() { if (!p.empty()) rmtree(p); }
 };

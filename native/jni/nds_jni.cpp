@@ -178,16 +178,23 @@ SniffedInput sniff_extracted_srl_fd(int fd, int wants) {
 
 /* Stages fd to dest (which must be writable), reporting the copy's
  * raw 0..100 percentage to progress when the total is known and
- * polling cancelled between chunks. Returns 0 on success, 13 when
- * cancelled and 22 on IO error (already logged through sink). */
+ * polling cancelled between chunks. The total is the fd's regular
+ * size when it has one; for a non-regular fd total_hint (the size
+ * Kotlin's provider reported, 0 when unknown) is the progress
+ * denominator instead, and with neither the copy reports no
+ * percentage at all -- progress is simply never called, which is
+ * the honest outcome for a stream of unknown length. Returns 0 on
+ * success, 13 when cancelled and 22 on IO error (already logged
+ * through sink). */
 int stage_fd_to_path(int fd, const std::string &dest, const Log &sink,
                      const std::function<void(int)> &progress,
-                     const std::function<bool()> &cancelled) {
+                     const std::function<bool()> &cancelled,
+                     uint64_t total_hint = 0) {
     CopyOptions opts;
     opts.progress = progress;
     opts.cancelled = cancelled;
     CopyOutcome out;
-    if (!copy_fd_to_path(fd, dest, out, opts)) {
+    if (!copy_fd_to_path(fd, dest, out, opts, total_hint)) {
         if (!out.cancelled) {
             emit_copy_error(sink, "staging input to the working file",
                             out, false);
@@ -511,7 +518,7 @@ extern "C" JNIEXPORT jint JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     JNIEnv *env, jobject /*thiz*/,
     jint inFd, jint outFd,
-    jstring jTmpDir, jstring jOriginalName, jint ops,
+    jstring jTmpDir, jstring jOriginalName, jint ops, jlong inputSizeHint,
     jobject progressCallback, jobject logCallback) {
 
     std::lock_guard<std::mutex> lock(g_process_mutex);
@@ -541,7 +548,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     /* The one 5..40 leg shared by the staging copies and the DSiWare
      * extraction staging: helpers report a raw 0..100 percentage and
      * this lambda factory is the only place that maps it into the
-     * leg's range (the label differs per leg). */
+     * leg's range (the label differs per leg). A helper with no known
+     * total (a pipe staging whose size Kotlin could not learn)
+     * never calls it, so the leg's bar holds at its opening post
+     * until the next leg -- no movement is invented for bytes whose
+     * count is unknown. */
     auto leg_progress = [&](const char *label) {
         return [&, label](int pct) {
             progress.post(5 + pct * 35 / 100, label);
@@ -593,13 +604,22 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeProcessNds(
     }
 
     /* Pipe-backed input: stage it now, then sniff the staged file
-     * and carry on from there (staged_input below). */
+     * and carry on from there (staged_input below). inputSizeHint is
+     * the size Kotlin's provider reported for this input (-1 when
+     * it reported none; a non-positive hint is unknown): fstat gives
+     * no total for a pipe, so the hint is the staging leg's progress
+     * denominator when present, and with no hint the leg reports no
+     * percentage during the copy (see leg_progress). The hint is
+     * progress-only -- copy_file.h never verifies the streamed byte
+     * count against it. */
     std::string staged_input;
     if (!regular) {
         staged_input = work + "/input.bin";
         progress.post(5, "Staging input");
+        uint64_t size_hint = inputSizeHint > 0 ? (uint64_t)inputSizeHint : 0;
         int src = stage_fd_to_path((int)inFd, staged_input, sink,
-                                   leg_progress("Staging input"), cancelled);
+                                   leg_progress("Staging input"), cancelled,
+                                   size_hint);
         if (src == 13) {
             sink.emit("Cancelled by user.");
             return 13;

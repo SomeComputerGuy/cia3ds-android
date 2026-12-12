@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
 
 #pragma once
 
@@ -54,6 +55,17 @@ static inline uint32_t rd_u32_le(const uint8_t *p) {
 /* Closes an fd the caller opened itself on scope exit, so every
  * return path releases it. */
 struct FdGuard {
+    /* The destructor closes fd, so a copy would close it twice (the
+     * second close landing on whatever open since reused the number)
+     * and a move would do the same from the moved-from shell; every
+     * caller parks a dup in a fixed-scope local and assigns .fd, so
+     * both are deleted, as for Argv and StdoutCapture. */
+    FdGuard() = default;
+    FdGuard(const FdGuard &) = delete;
+    FdGuard &operator=(const FdGuard &) = delete;
+    FdGuard(FdGuard &&) = delete;
+    FdGuard &operator=(FdGuard &&) = delete;
+
     int fd = -1;
     ~FdGuard() { if (fd >= 0) close(fd); }
 };
