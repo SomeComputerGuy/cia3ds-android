@@ -15,8 +15,9 @@ banner code are not used, and neither is the secure-area encryption
 direction. Upstream's `DetectRomType` (in its `header.cpp`) is not
 vendored either: the core's sniff validates the secure area before
 `DecryptSecureArea` is called, so re-deriving the ROM type there
-would only repeat that verdict; `DecryptSecureArea` keeps only the
-already-decrypted check on the two words at 0x4000 it already reads.
+would only repeat that verdict. The two words at 0x4000 keep
+upstream's already-decrypted (0) and no-secure-area (-1) outcomes; the
+caller never passes the latter.
 `DecryptSecureArea` keeps its file and header in locals (the header
 zeroed on entry, exactly as the old caller-side reset of the upstream
 `header` global did), and the Blowfish state is per-call too, so
@@ -52,10 +53,12 @@ with a `cia3ds patch` comment:
   collide with future vendored components at static-link time.
   Upstream's `DetectRomType` call is dropped (the core's sniff has
   already validated the secure area, and this is only called for an
-  encrypted secure area): the 0x200..0x4000 scan goes with it, the
-  already-decrypted guard is kept on the two secure words just read,
-  and the 0x3E00 zero fill is one `fwrite` of a zero buffer instead
-  of one `fputc` per byte. `DecryptSecureArea` checks the result of every
+  encrypted secure area): the 0x200..0x4000 scan goes with it, and
+  the 0x3E00 zero fill is one `fwrite` of a zero buffer instead
+  of one `fputc` per byte. The two words at 0x4000 keep upstream's
+  already-decrypted (0) and no-secure-area (-1) outcomes; the
+  caller never passes the latter. `DecryptSecureArea` checks the
+  result of every
   `fread`/`fseek`/`fwrite` on the staged file, plus
   `fflush`/`ferror` before reporting success, so a failed write
   (e.g. ENOSPC) returns -1 instead of silently corrupting the ROM.

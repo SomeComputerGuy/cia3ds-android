@@ -416,9 +416,9 @@ static int decrypt_arm9(u32 cardheader_gamecode, unsigned char *data)
  * also dropped: the core's sniff has already validated the secure
  * area before calling this (it only calls for an encrypted secure
  * area), so re-deriving the ROM type here -- a second header read and
- * a scan of 0x200..0x4000 -- would only repeat that verdict. The two
- * words at 0x4000 in the block read below keep only the
- * already-decrypted guard.)
+ * a scan of 0x200..0x4000 -- would only repeat that verdict. The
+ * two words at 0x4000 keep upstream's already-decrypted (0) and
+ * no-secure-area (-1) outcomes; the caller never passes the latter.)
  */
 int DecryptSecureArea(const char *ndsfilename)
 {
@@ -430,11 +430,10 @@ int DecryptSecureArea(const char *ndsfilename)
 	unsigned char data[0x4000];
 	if (fseek(fNDS, 0x4000, SEEK_SET) != 0 || fread(data, 1, 0x4000, fNDS) != 0x4000) { fclose(fNDS); return -1; }	// cia3ds patch
 
-	// cia3ds patch: the caller vouches for an encrypted secure area;
-	// only the already-decrypted guard is kept, from the two words
-	// just read at 0x4000 (both 0xE7FFDEFF is a decrypted secure area).
-	// Both words zero is a multiboot stub with no secure area, which
-	// the caller likewise never passes here; keep its old refusal.
+	// cia3ds patch: the caller vouches for an encrypted secure area.
+	// The two words at 0x4000 keep upstream's already-decrypted (0)
+	// and no-secure-area (-1) outcomes; the caller never passes
+	// the latter.
 	u32 secure_words[2];
 	memcpy(secure_words, data, sizeof(secure_words));
 	if (secure_words[0] == 0xE7FFDEFF && secure_words[1] == 0xE7FFDEFF)

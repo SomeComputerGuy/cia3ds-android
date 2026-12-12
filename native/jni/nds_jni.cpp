@@ -258,8 +258,10 @@ bool prefix_might_be_nds(const std::vector<uint8_t> &prefix, bool eof) {
  * srl_path holds work/content.srl. When cia_path is empty, fd is
  * handed to ctrtool through its /proc/self/fd path when it is a
  * regular file (try_fd_path, jni_util.h), and staged to
- * work/input.cia only when it is not (a pipe-backed fd); otherwise
- * cia_path is the already-staged CIA and fd is ignored. progress
+ * work/input.cia only when that probe fails on a regular fd:
+ * pipe-backed callers pass their already-staged CIA as cia_path,
+ * so the fallback never fires for them. When cia_path is not
+ * empty it is the already-staged CIA and fd is ignored. progress
  * receives the raw 0..100 staging-copy percentage only: ctrtool
  * extraction has no progress source, so it reports nothing and the
  * caller's bar holds at its end-of-staging mark for that leg.
