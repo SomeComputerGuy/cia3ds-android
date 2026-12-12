@@ -262,6 +262,32 @@ class ArchivesTest {
         assertEquals(1536L, archiveMiB(1536L * 1024L * 1024L))
     }
 
+    // --- the shared entry-temp helper and the carried reader kind ---
+
+    @Test
+    fun sharedEntryTempNameSanitizesAndKeepsExtension() {
+        // Traversal, a backslash path and a control character all
+        // collapse through the one sanitiser both readers share.
+        val evil = archiveEntryTempFile(File("/tmp"), "../a\\ga\u0000me.nds")
+        assertTrue(evil.name, evil.name.endsWith(".nds"))
+        assertFalse(evil.name, evil.name.contains("ga"))
+        // A long CJK name keeps its extension within the cap.
+        val cjk = archiveEntryTempFile(File("/tmp"), "ゲ".repeat(120) + ".cia")
+        assertTrue(cjk.name, cjk.name.endsWith(".cia"))
+        // No extension: the bare UUID, no dot appended.
+        val bare = archiveEntryTempFile(File("/tmp"), "README")
+        assertFalse(bare.name, bare.name.contains("."))
+    }
+
+    @Test
+    fun entryCarriesItsDetectedKindOrNone() {
+        val stamped = ArchiveEntryInfo("game.nds", 1L, 0, kind = ArchiveKind.Native)
+        assertEquals(ArchiveKind.Native, stamped.kind)
+        // Unstamped entries (no scan carried a kind) read null and
+        // are detected again at extract time.
+        assertNull(ArchiveEntryInfo("game.nds", 1L, 0).kind)
+    }
+
     // --- space charges with fromArchive / stagedArchiveBytes ---
 
     @Test

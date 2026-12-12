@@ -64,6 +64,7 @@
     <string name="archive_refused_entry_too_large">A file inside this archive is too large.</string>
     <string name="archive_refused_unsupported">This archive\'s format or compression method is not supported.</string>
     <string name="archive_refused_unreadable">Could not read this archive file.</string>
+    <string name="archive_refused_not_enough_space">Not enough free space in the cache to unpack this archive. Free space, or pick the archive from device storage.</string>
     <string name="batch_decrypt_all">Decrypt all</string>
     <string name="batch_trim_all">Trim all</string>
     <string name="batch_process_all">Process all</string>
@@ -111,7 +112,6 @@
     <string name="about_license_third_party">• ctrtool, makerom (3DSGuy/Project_CTR): MIT\n• libtoolchain, libfmt, libnintendo-n3ds, libbroadon-es: MIT\n• libblz (CUE): GPL-3.0-or-later\n• libyaml: MIT\n• mbedTLS 2.x: Apache-2.0\n• ndstool (devkitPro): GPL-3.0\n• libarchive: BSD-2-Clause (a few files public domain or CC0, see the license text)\n• liblzma (xz): 0BSD\n• zstd: BSD-3-Clause\n• bzip2: bzip2 licence\n• Bundled seeddb.bin: generated data (SEEDconv by d0k3), no license text</string>
 
     <string name="error_generic">Decryption failed: %1$s</string>
-    <string name="error_archive_extract_failed">archive extract failed</string>
     <string name="error_batch_no_files_prepared">no files could be prepared</string>
     <string name="error_service_unavailable">decrypt service unavailable</string>
     <string name="error_fg_limit">background-service time limit reached for today; try again tomorrow</string>

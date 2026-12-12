@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.StatFs
 import android.util.Log
+import io.github.cia3ds.R
 import io.github.cia3ds.jni.ArchiveStatus
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.NdsSniffResult
@@ -13,6 +14,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 
 // The one archive abstraction: every picked archive -- zip today,
 // the libarchive formats beside it -- is scanned, settled and
@@ -55,7 +57,8 @@ const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 // The cache directory every archive temp lives in: extracted-entry
 // temps (one at a time per service item, deleted by their owner)
 // and the staged copy a pipe-backed 7z is scanned/extracted from
-// (deleted inside the one call that staged it).
+// (held by one StagedArchiveSession per scan-settle session or
+// service job and deleted when that session/job ends).
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 
 // One non-directory archive entry from a pick-time scan: its name,
@@ -71,13 +74,17 @@ const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 // stamps on the entry (see scanSettledArchive); the raw scan leaves
 // it Unknown, as does any prefix that settles nothing. The entry
 // keeps the prefix bytes only while the verdict is Unknown, for the
-// settling sniff's re-check.
+// settling sniff's re-check. kind is the reader detectArchiveKind
+// picked for this archive, stamped by scanArchive so extraction
+// dispatches without re-reading head bytes; null on an entry no
+// scan stamped (detected again at extract time as a fallback).
 class ArchiveEntryInfo(
     val name: String,
     val size: Long,
     val index: Int,
     val prefix: ByteArray? = null,
     val verdict: NdsVerdict = NdsVerdict.Unknown,
+    val kind: ArchiveKind? = null,
 )
 
 // Why a whole archive was refused, one plain user message each (see
@@ -92,6 +99,7 @@ enum class ArchiveRefusal {
     EntryTooLarge,
     Unsupported,
     Unreadable,
+    NotEnoughSpace,
 }
 
 // One archive scan's outcome: the entries (with the staged-archive
@@ -109,6 +117,26 @@ sealed interface ArchiveScan {
         val neededBytes: Long = 0L,
         val limitBytes: Long = 0L,
     ) : ArchiveScan
+}
+
+// One entry extraction's outcome, the extract twin of ArchiveScan:
+// the temp file (owned by the caller, deleted by it), or the one
+// refusal that stopped the extract -- the same ArchiveRefusal
+// taxonomy the scan reports, so a refusal that only appears at
+// extract time (an oversized dictionary, mid-data corruption)
+// reaches the user with its plain message and, for
+// DictionaryTooLarge, its needed/limit figures. No temp file is
+// left behind on a refusal. Throwing is reserved for the caller's
+// own cancellation, which propagates after the partial temp is
+// deleted.
+sealed interface ArchiveExtract {
+    data class Extracted(val file: File) : ArchiveExtract
+
+    data class Refused(
+        val reason: ArchiveRefusal,
+        val neededBytes: Long = 0L,
+        val limitBytes: Long = 0L,
+    ) : ArchiveExtract
 }
 
 // The reader a picked archive goes to: the platform zip reader, or
@@ -185,6 +213,53 @@ internal fun refusalForArchiveStatus(status: Int): ArchiveRefusal? = when (statu
 // message's needed/limit figures.
 internal fun archiveMiB(bytes: Long): Long = bytes / (1024L * 1024L)
 
+// The one plain message per archive refusal (see the
+// archive_refused_* strings): the dictionary refusal carries its
+// needed/limit figures in MiB when the reader reported them. A
+// plain (non-composable) mapping so the scan tile, the service's
+// extract failures, batch prep's skipped entries and the
+// single-entry retry all read it the same way.
+fun archiveRefusalText(
+    ctx: Context,
+    reason: ArchiveRefusal,
+    neededBytes: Long = 0L,
+    limitBytes: Long = 0L,
+): String = when (reason) {
+    ArchiveRefusal.Encrypted -> ctx.getString(R.string.archive_refused_encrypted)
+    ArchiveRefusal.MultiVolume -> ctx.getString(R.string.archive_refused_multi_volume)
+    ArchiveRefusal.DictionaryTooLarge ->
+        if (neededBytes > 0 && limitBytes > 0) {
+            ctx.getString(
+                R.string.archive_refused_dictionary_too_large,
+                archiveMiB(neededBytes),
+                archiveMiB(limitBytes),
+            )
+        } else {
+            ctx.getString(R.string.archive_refused_dictionary_too_large_unknown)
+        }
+    ArchiveRefusal.Damaged -> ctx.getString(R.string.archive_refused_damaged)
+    ArchiveRefusal.TooManyEntries -> ctx.getString(R.string.archive_refused_too_many_entries)
+    ArchiveRefusal.EntryTooLarge -> ctx.getString(R.string.archive_refused_entry_too_large)
+    ArchiveRefusal.Unsupported -> ctx.getString(R.string.archive_refused_unsupported)
+    ArchiveRefusal.Unreadable -> ctx.getString(R.string.archive_refused_unreadable)
+    ArchiveRefusal.NotEnoughSpace -> ctx.getString(R.string.archive_refused_not_enough_space)
+}
+
+// One entry's extraction temp identity, shared by both readers: a
+// UUID plus the entry's sanitised extension. The raw entry name can
+// exceed the 255-byte filename limit (a long CJK name from a
+// Windows archiver), and the name is only ever shown in logs, never
+// needed at this path. Null-to-empty extension means the bare UUID.
+internal fun archiveEntryTempFile(tmpRoot: File, entryName: String): File {
+    val extension = sanitizeArchiveEntryName(entryName, "archive")
+        .substringAfterLast('/').substringAfterLast('.', "")
+        .filter { it.isLetterOrDigit() }.take(10)
+    return File(
+        tmpRoot,
+        UUID.randomUUID().toString() + if (extension.isEmpty()) "" else ".$extension",
+    )
+}
+
 // The first bytes of a picked file, for detectArchiveKind: up to
 // maxBytes (512 covers tar's "ustar" at 257) from a fresh stream.
 // Throws IOException when the uri cannot be opened at all;
@@ -209,8 +284,18 @@ internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int 
 // is read (the picker owns one document, and a lone volume can
 // never be read whole); otherwise the head bytes pick the reader
 // and the scan runs there. A uri that cannot be opened at all
-// refuses Unreadable -- a failed scan, not an empty archive.
-suspend fun scanArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveScan {
+// refuses Unreadable -- a failed scan, not an empty archive. The
+// detected kind is stamped on every entry (see ArchiveEntryInfo)
+// so later extracts never re-read the head bytes; session, when
+// given, holds the one staged copy a pipe-backed archive needs
+// for the caller's whole scan-settle session instead of staging
+// per call.
+suspend fun scanArchive(
+    ctx: Context,
+    uri: Uri,
+    archiveName: String?,
+    session: StagedArchiveSession? = null,
+): ArchiveScan {
     if (archiveName?.isMultiVolumeArchiveName() == true) {
         return ArchiveScan.Refused(ArchiveRefusal.MultiVolume)
     }
@@ -221,11 +306,12 @@ suspend fun scanArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveSc
     } catch (_: Throwable) {
         return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
-    return try {
-        when (detectArchiveKind(head, archiveName)) {
+    val kind = detectArchiveKind(head, archiveName)
+        ?: return ArchiveScan.Refused(ArchiveRefusal.Unsupported)
+    val scan = try {
+        when (kind) {
             ArchiveKind.Zip -> scanZipArchive(ctx, uri, archiveName)
-            ArchiveKind.Native -> scanNativeArchive(ctx, uri, archiveName)
-            null -> ArchiveScan.Refused(ArchiveRefusal.Unsupported)
+            ArchiveKind.Native -> scanNativeArchive(ctx, uri, archiveName, session)
         }
     } catch (e: ZipScanRefusal) {
         ArchiveScan.Refused(e.refusal)
@@ -234,17 +320,36 @@ suspend fun scanArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveSc
     } catch (_: Throwable) {
         ArchiveScan.Refused(ArchiveRefusal.Unreadable)
     }
+    return if (scan is ArchiveScan.Entries) {
+        scan.copy(entries = scan.entries.map { entry ->
+            if (entry.kind == null) {
+                ArchiveEntryInfo(
+                    entry.name, entry.size, entry.index,
+                    prefix = entry.prefix, verdict = entry.verdict, kind = kind,
+                )
+            } else {
+                entry
+            }
+        })
+    } else {
+        scan
+    }
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
 // (the shared cia3ds-archive-tmp cache dir by default), through the
-// reader detectArchiveKind picks for this archive. Returns null when
-// the entry is missing or the archive cannot be read there; no temp
-// file is left behind then. entrySize is the scanned size (-1 when
-// the scan could not count one): the native reader refuses data
-// longer or shorter than it when known. Cancelling the caller
-// aborts between chunks (zip copy loop, native keepGoing alike),
-// deletes the partial temp and propagates.
+// reader kind names -- the kind scanArchive stamped on the entry,
+// detected from the head bytes only when the caller carries none.
+// Returns ArchiveExtract.Refused (no temp left behind) when the
+// entry is missing or the archive cannot be read there; only the
+// caller's own cancellation throws. entrySize is the scanned size
+// (-1 when the scan could not count one): the native reader
+// refuses data longer or shorter than it when known. Cancelling
+// the caller aborts between chunks (zip copy loop, native
+// keepGoing alike), deletes the partial temp and propagates.
+// session, when given, holds the one staged copy a pipe-backed
+// archive needs for the caller's whole job instead of staging per
+// entry.
 suspend fun extractArchiveEntryToTemp(
     ctx: Context,
     archiveUri: Uri,
@@ -253,18 +358,24 @@ suspend fun extractArchiveEntryToTemp(
     entryName: String,
     entrySize: Long = -1L,
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
-): File? {
-    val kind = try {
-        detectArchiveKind(readArchiveHeadBytes(ctx, archiveUri), archiveName)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        null
-    } ?: return null
-    return when (kind) {
+    kind: ArchiveKind? = null,
+    session: StagedArchiveSession? = null,
+): ArchiveExtract {
+    val reader = kind ?: run {
+        val head = try {
+            readArchiveHeadBytes(ctx, archiveUri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+        }
+        detectArchiveKind(head, archiveName)
+            ?: return ArchiveExtract.Refused(ArchiveRefusal.Unsupported)
+    }
+    return when (reader) {
         ArchiveKind.Zip -> extractZipEntryToTemp(ctx, archiveUri, entryIndex, entryName, tmpRoot)
         ArchiveKind.Native -> extractNativeEntryToTemp(
-            ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot,
+            ctx, archiveUri, archiveName, entryIndex, entryName, entrySize, tmpRoot, session,
         )
     }
 }
@@ -306,29 +417,70 @@ fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdic
 // pick-time settle in scanSettledArchive and batch prep's retry of
 // any entry still Unknown; the service reuses a carried NdsInfo and
 // sniffs its own extracted temp only for a prefix-settled
-// (info-less) verdict.
+// (info-less) verdict. A failed extraction settles Unknown for this
+// entry alone -- never a throw that aborts a whole scan -- and the
+// detailed form below carries that refusal so callers can show its
+// plain reason (batch prep's skipped entries, the single-entry
+// retry).
 suspend fun settleArchiveEntryVerdict(
     ctx: Context,
     archiveUri: Uri,
     archiveName: String?,
     entry: ArchiveEntryInfo,
-): NdsVerdict {
+    session: StagedArchiveSession? = null,
+): NdsVerdict = settleArchiveEntryVerdictDetailed(
+    ctx, archiveUri, archiveName, entry, session,
+).verdict
+
+// One entry's settle outcome: its verdict, and the extraction
+// refusal when the settling extraction itself refused (null for a
+// settled verdict and for a sniff that merely failed).
+internal data class SettledArchiveEntry(
+    val verdict: NdsVerdict,
+    val refused: ArchiveExtract.Refused? = null,
+)
+
+internal suspend fun settleArchiveEntryVerdictDetailed(
+    ctx: Context,
+    archiveUri: Uri,
+    archiveName: String?,
+    entry: ArchiveEntryInfo,
+    session: StagedArchiveSession? = null,
+): SettledArchiveEntry {
     val verdict = classifyArchiveEntryPrefix(ctx, entry)
-    if (verdict != NdsVerdict.Unknown) return verdict
-    val tmp = extractArchiveEntryToTemp(ctx, archiveUri, archiveName, entry.index, entry.name, entry.size)
-        ?: return NdsVerdict.Unknown
+    if (verdict != NdsVerdict.Unknown) return SettledArchiveEntry(verdict)
+    val extracted = try {
+        extractArchiveEntryToTemp(
+            ctx, archiveUri, archiveName, entry.index, entry.name, entry.size,
+            kind = entry.kind, session = session,
+        )
+    } catch (t: CancellationException) {
+        throw t
+    } catch (_: Throwable) {
+        // extractArchiveEntryToTemp reports failures as Refused and
+        // throws only cancellation; this catch keeps the settle's
+        // contract (Unknown for this entry) even against a reader
+        // that throws anyway.
+        return SettledArchiveEntry(NdsVerdict.Unknown)
+    }
+    if (extracted is ArchiveExtract.Refused) {
+        return SettledArchiveEntry(NdsVerdict.Unknown, extracted)
+    }
+    val tmp = (extracted as ArchiveExtract.Extracted).file
     return try {
-        when (val sniff = Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp))) {
-            is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-            NdsSniffResult.NotNds -> NdsVerdict.NotNds
-            is NdsSniffResult.Failed -> NdsVerdict.Unknown
-        }
+        SettledArchiveEntry(
+            when (val sniff = Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp))) {
+                is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
+                NdsSniffResult.NotNds -> NdsVerdict.NotNds
+                is NdsSniffResult.Failed -> NdsVerdict.Unknown
+            },
+        )
     } catch (t: Throwable) {
         // ndsInfo already folds its own failures into Failed and lets
         // CancellationException through; this catch is the engine
         // load (Cia3ds.get) failing before the sniff could run.
         if (t is CancellationException) throw t
-        NdsVerdict.Unknown
+        SettledArchiveEntry(NdsVerdict.Unknown)
     } finally {
         runCatching { tmp.delete() }
     }
@@ -345,70 +497,122 @@ suspend fun settleArchiveEntryVerdict(
 // (verdict still Unknown) keeps them, for the settling sniff's .cia
 // re-check at batch prep.
 suspend fun scanSettledArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveScan {
-    return when (val scan = scanArchive(ctx, uri, archiveName)) {
-        is ArchiveScan.Refused -> scan
-        is ArchiveScan.Entries -> {
-            val out = mutableListOf<ArchiveEntryInfo>()
-            for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
-                val verdict = settleArchiveEntryVerdict(ctx, uri, archiveName, entry)
-                out += ArchiveEntryInfo(
-                    entry.name,
-                    entry.size,
-                    entry.index,
-                    prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
-                    verdict = verdict,
-                )
+    // One staged copy for the whole scan-settle session: a
+    // pipe-backed archive is staged once here and every settling
+    // extraction reuses it, instead of a fresh whole-archive copy
+    // per unsettled entry. Deleted when the session ends.
+    val session = StagedArchiveSession()
+    try {
+        return when (val scan = scanArchive(ctx, uri, archiveName, session)) {
+            is ArchiveScan.Refused -> scan
+            is ArchiveScan.Entries -> {
+                val out = mutableListOf<ArchiveEntryInfo>()
+                for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
+                    val verdict = settleArchiveEntryVerdict(ctx, uri, archiveName, entry, session)
+                    out += ArchiveEntryInfo(
+                        entry.name,
+                        entry.size,
+                        entry.index,
+                        prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
+                        verdict = verdict,
+                        kind = entry.kind,
+                    )
+                }
+                ArchiveScan.Entries(out, stagedArchiveBytes = scan.stagedArchiveBytes)
             }
-            ArchiveScan.Entries(out, stagedArchiveBytes = scan.stagedArchiveBytes)
         }
+    } finally {
+        session.close()
+    }
+}
+
+// One staging attempt's outcome: the staged cache file (owned by
+// the session or call that staged it), or the refusal that stopped
+// it -- NotEnoughSpace when the archive does not fit the cache
+// volume, Unreadable for every other failure.
+internal sealed interface ArchiveStaging {
+    data class Staged(val file: File) : ArchiveStaging
+    data class Refused(val reason: ArchiveRefusal) : ArchiveStaging
+}
+
+// The one staged copy a pipe-backed archive needs per scan-settle
+// session or service job: stageArchiveToCache runs once per archive
+// uri (a refusal is memoized with it, so a dozen entries never
+// re-copy or re-refuse the same archive), every scan/extract in
+// the session reads the same staged file, and close() deletes it
+// when the session or job ends. With no session the readers stage
+// for the one call and delete in their own finally, as before.
+class StagedArchiveSession {
+    private val byUri = mutableMapOf<String, ArchiveStaging>()
+
+    internal suspend fun stageFor(ctx: Context, uri: Uri): ArchiveStaging =
+        byUri.getOrPut(uri.toString()) { stageArchiveToCache(ctx, uri) }
+
+    internal fun close() {
+        byUri.values.forEach { staging ->
+            if (staging is ArchiveStaging.Staged) {
+                runCatching { staging.file.delete() }
+            }
+        }
+        byUri.clear()
     }
 }
 
 // A pipe-backed archive a reader can only serve with seek (7z) is
 // staged to one cache file for the duration of the single call that
-// asked: copied under ARCHIVE_TMP_DIR_NAME, space-checked against
-// the provider's reported size when it has one, and deleted by the
-// caller's finally -- no staged file outlives its scan or extract.
-// Null when the archive cannot be opened, the copy fails, or the
-// reported size does not fit the cache volume; the caller refuses
-// the call Unreadable then. CancellationException propagates (and
-// the partial stage is deleted first).
-internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): File? {
+// asked: copied under ARCHIVE_TMP_DIR_NAME and deleted by the
+// caller (or kept by a StagedArchiveSession). The copy is capped
+// at the cache volume's free space measured at the start --
+// providers that hand out pipes commonly report no size, so the
+// reported-size check alone would let the copy fill the volume --
+// and a copy that does not fit refuses NotEnoughSpace instead of
+// reading as a generic unreadable archive. CancellationException
+// propagates (and the partial stage is deleted first).
+internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     tmpRoot.mkdirs()
+    val freeAtStart = runCatching { StatFs(tmpRoot.path).availableBytes }.getOrNull()
     val reportedSize = runCatching {
         androidx.documentfile.provider.DocumentFile.fromSingleUri(ctx, uri)?.length()
     }.getOrNull() ?: -1L
-    if (reportedSize > 0) {
-        val available = runCatching { StatFs(tmpRoot.path).availableBytes }.getOrNull()
-        if (available != null && available < reportedSize) {
-            Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $available free in cache")
-            return null
-        }
+    if (reportedSize > 0 && freeAtStart != null && freeAtStart < reportedSize) {
+        Log.w(TAG, "archive staging refused: needs $reportedSize bytes, $freeAtStart free in cache")
+        return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
     }
-    val stage = File(tmpRoot, java.util.UUID.randomUUID().toString() + ".stage")
+    val capBytes = freeAtStart ?: Long.MAX_VALUE
+    val stage = File(tmpRoot, UUID.randomUUID().toString() + ".stage")
     return try {
         val input = ctx.contentResolver.openInputStream(uri)
             ?: throw IOException("could not open archive: $uri")
         input.use { stream ->
             stage.outputStream().use { out ->
                 val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                var written = 0L
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val read = stream.read(buf)
                     if (read <= 0) break
                     out.write(buf, 0, read)
+                    written += read
+                    if (written > capBytes) {
+                        runCatching { stage.delete() }
+                        Log.w(
+                            TAG,
+                            "archive staging refused: exceeded $capBytes free bytes in cache",
+                        )
+                        return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
+                    }
                 }
             }
         }
-        stage
+        ArchiveStaging.Staged(stage)
     } catch (t: CancellationException) {
         runCatching { stage.delete() }
         throw t
     } catch (t: Throwable) {
         runCatching { stage.delete() }
         Log.w(TAG, "archive staging failed", t)
-        null
+        ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
     }
 }
 

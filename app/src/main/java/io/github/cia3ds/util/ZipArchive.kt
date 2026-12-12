@@ -12,7 +12,6 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -337,28 +336,29 @@ internal suspend fun scanZipArchive(ctx: Context, uri: Uri, archiveName: String?
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
-// (the shared cia3ds-archive-tmp cache dir by default). The temp file is
-// named by UUID alone plus the entry's sanitised extension: the raw
-// entry name can exceed the 255-byte filename limit (a long CJK name
-// from a Windows archiver), and the name is only ever shown in logs,
-// never needed at this path. Returns null when the entry is missing
-// or the zip cannot be read; no temp file is left behind then. A
-// seekable descriptor extracts just this entry (random access by
-// enumeration index); a pipe-backed provider falls back to the
-// streaming skip. Cancelling the caller aborts the copy between
-// chunks, deletes the partial temp and propagates.
+// (the shared cia3ds-archive-tmp cache dir by default). The temp file
+// is named by the shared archiveEntryTempFile helper: the raw entry
+// name can exceed the 255-byte filename limit (a long CJK name from
+// a Windows archiver), and the name is only ever shown in logs,
+// never needed at this path. Returns ArchiveExtract.Refused (the
+// reader's own refusal where its error text names one, Unreadable
+// otherwise) when the entry is missing or the zip cannot be read;
+// no temp file is left behind then. A seekable descriptor extracts
+// just this entry (random access by enumeration index); a
+// pipe-backed provider falls back to the streaming skip. Cancelling
+// the caller aborts the copy between chunks, deletes the partial
+// temp and propagates.
 internal suspend fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
     entryIndex: Int,
     entryName: String,
     tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
-): File? {
-    val extension = entryName.substringAfterLast('/').substringAfterLast('.', "")
-        .filter { it.isLetterOrDigit() }.take(10)
-    val tmp = File(tmpRoot, UUID.randomUUID().toString() + if (extension.isEmpty()) "" else ".$extension")
+): ArchiveExtract {
+    val tmp = archiveEntryTempFile(tmpRoot, entryName)
     // null = no seekable path, fall back to streaming below.
     var found: Boolean? = null
+    var refusal = ArchiveRefusal.Unreadable
     openSeekableZip(ctx, zipUri)?.let { seekable ->
         found = try {
             seekable.use { zip ->
@@ -371,6 +371,7 @@ internal suspend fun extractZipEntryToTemp(
             runCatching { tmp.delete() }
             throw t
         } catch (t: Throwable) {
+            refusal = zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable
             runCatching { tmp.delete() }
             false
         }
@@ -385,13 +386,14 @@ internal suspend fun extractZipEntryToTemp(
             runCatching { tmp.delete() }
             throw t
         } catch (t: Throwable) {
+            refusal = zipRefusalForMessage(t.message) ?: ArchiveRefusal.Unreadable
             runCatching { tmp.delete() }
             false
         }
     }
     if (found != true) {
         runCatching { tmp.delete() }
-        return null
+        return ArchiveExtract.Refused(refusal)
     }
-    return tmp
+    return ArchiveExtract.Extracted(tmp)
 }
