@@ -73,21 +73,27 @@ class ArchiveExtractResult {
     @JvmField var limitBytes: Long = 0L
 }
 
-// The libarchive reader in libcia3ds.so, beside the decrypt engine
-// (no second System.loadLibrary). Both entry points read their fd
-// from its current position and never close it -- the caller owns
-// both fds. nativeExtract writes the entry at entryIndex (position
-// in the scan's regular-file list) to outFd and stops CORRUPT when
-// the data exceeds expectedSize (>= 0) or ends short of it.
-// nativeScan takes the scan's aggregate prefix budget (util
-// MAX_RETAINED_PREFIX_BYTES) so the retained prefixes of every
-// reader share the one budget.
+// The libarchive reader in libcia3ds.so. Loading it here too is
+// harmless (System.loadLibrary is idempotent for the same library:
+// the second load returns at once), and this object may be used
+// before the decrypt engine has loaded the library. Both entry
+// points read their fd from its current position and never close
+// it -- the caller owns both fds. nativeExtract writes the entry
+// at entryIndex (position in the scan's regular-file list) to
+// outFd and stops CORRUPT when the data exceeds expectedSize
+// (>= 0) or ends short of it. Every limit crossing here is the
+// caller's own cap (util MAX_ARCHIVE_ENTRIES /
+// MAX_ARCHIVE_ENTRY_BYTES / MAX_RETAINED_PREFIX_BYTES), passed on
+// each call so the native reader enforces the same caps as the
+// zip reader; the native side keeps no copies of them.
 object ArchiveNative {
     init { System.loadLibrary("cia3ds") }
     @JvmStatic external fun nativeScan(
-        fd: Int, callback: ArchiveCallback, maxRetainedPrefixBytes: Long,
+        fd: Int, callback: ArchiveCallback, maxEntries: Long, maxEntryBytes: Long,
+        maxRetainedPrefixBytes: Long,
     ): ArchiveScanResult
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,
+        maxEntries: Long, maxEntryBytes: Long,
     ): ArchiveExtractResult
 }

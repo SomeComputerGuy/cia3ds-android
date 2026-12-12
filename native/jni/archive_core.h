@@ -6,9 +6,9 @@
 #include <vector>
 
 /* Pure C++ archive core (no JNI): scan and extract through
- * libarchive with the limits and refusals of RESEARCH sections 4-6.
- * archive_jni.cpp is the JNI glue; the host driver links this
- * directly. The fd is read from its current position, never closed. */
+ * libarchive under the caller's limits. archive_jni.cpp is the
+ * JNI glue. The fd is read from its current position, never
+ * closed. */
 
 enum class ArchiveStatus : int {
     OK = 0,
@@ -25,23 +25,24 @@ enum class ArchiveStatus : int {
     UNSUPPORTED = 11,
 };
 
+/* Every field is set by the caller on every call -- the app passes
+ * its util/Archives.kt constants through JNI -- so the caps live
+ * in one place and cannot drift between readers. The decoder
+ * memory limit is not a per-call limit: vendored libarchive reads
+ * the one process-wide cia3ds_archive_memlimit_bytes() (declared
+ * in archive_config.h), which the caller answers with
+ * archive_default_mem_limit() below. */
 struct ArchiveLimits {
-    /* Decoder memory limit (vendored libarchive patches read it via
-     * cia3ds_archive_memlimit_bytes()). 0 = default RAM/4, capped at
-     * 512 MiB on 32-bit. Set once per process; later changes ignored. */
-    uint64_t memLimitBytes = 0;
     /* Caps every header seen (counted entries, directories, links,
      * null entries), not only regular-file entries. */
-    int64_t maxEntries = 10000;
-    uint64_t maxEntryBytes = uint64_t(16) * 1024 * 1024 * 1024;
+    int64_t maxEntries;
+    uint64_t maxEntryBytes;
     /* Aggregate bytes of entry prefixes retained across one scan.
      * An entry keeps its prefix only when the full ask fits the
      * remaining budget (no partial prefixes); entries past that
      * are still listed but carry no prefix (the caller then
-     * extracts to sniff). 0 retains none. The default matches the
-     * app's MAX_RETAINED_PREFIX_BYTES (util/Archives.kt), which
-     * the JNI scan also passes explicitly. */
-    uint64_t maxRetainedPrefixBytes = uint64_t(4) * 1024 * 1024;
+     * extracts to sniff). 0 retains none. */
+    uint64_t maxRetainedPrefixBytes;
 };
 
 struct ArchiveCallbacks {
@@ -80,15 +81,15 @@ struct ArchiveExtractOutcome {
     std::string message;
     uint64_t neededBytes = 0;
     uint64_t limitBytes = 0;
-    uint64_t bytes = 0;               /* bytes written to outFd */
 };
 
+/* The decoder memory limit the app runs under: RAM/4, capped at
+ * 512 MiB on 32-bit. archive_jni.cpp answers
+ * cia3ds_archive_memlimit_bytes() with this; the core reads the
+ * same symbol for its DICT_TOO_LARGE limitBytes. */
 uint64_t archive_default_mem_limit();
 
-/* archiveName is only for multi-volume name patterns (empty from
- * JNI: Kotlin checks names before calling). */
-ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
-                                   ArchiveCallbacks &cb,
+ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
                                    const ArchiveLimits &limits);
 
 /* Writes entry entryIndex (position among regular-file entries) to

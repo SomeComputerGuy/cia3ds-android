@@ -2,7 +2,6 @@
 #include "archive_core.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -15,20 +14,12 @@
 #include "archive_entry.h"
 #include "copy_file.h"
 
-/* The decoder memory limit reaches vendored libarchive through this
- * one process-wide value (see LOCAL-PATCHES.md), set once before the
- * first archive is opened; per-call limits after the first are
- * ignored by design (the app always uses the default). */
-namespace {
-std::atomic<uint64_t> g_memLimitBytes{0};
-}  // namespace
-
-extern "C" uint64_t cia3ds_archive_memlimit_bytes(void) {
-    uint64_t v = g_memLimitBytes.load(std::memory_order_relaxed);
-    /* Fail closed: unset means the default limit, never unlimited
-     * (the xz/7z patches read UINT64_MAX as no limit at all). */
-    return v != 0 ? v : archive_default_mem_limit();
-}
+/* The decoder memory limit reaches vendored libarchive through
+ * cia3ds_archive_memlimit_bytes() (see LOCAL-PATCHES.md), declared
+ * in archive_config.h and defined by whoever links this core: the
+ * app (archive_jni.cpp) answers the plain RAM-based default
+ * below, with no per-call override. */
+extern "C" uint64_t cia3ds_archive_memlimit_bytes(void);
 
 uint64_t archive_default_mem_limit() {
     long pages = sysconf(_SC_PHYS_PAGES);
@@ -43,12 +34,6 @@ uint64_t archive_default_mem_limit() {
 }
 
 namespace {
-
-void set_mem_limit_once(uint64_t bytes) {
-    uint64_t expected = 0;
-    g_memLimitBytes.compare_exchange_strong(expected, bytes,
-                                            std::memory_order_relaxed);
-}
 
 bool contains(const std::string &text, const char *needle) {
     return text.find(needle) != std::string::npos;
@@ -317,41 +302,6 @@ bool rarIsMultiVolume(const uint8_t *p, size_t n) {
     return false;
 }
 
-bool ends2(const std::string &s, const char *suffix) {
-    size_t len = std::strlen(suffix);
-    return s.size() >= len && s.compare(s.size() - len, len, suffix) == 0;
-}
-
-bool nameIsMultiVolume(const std::string &name) {
-    std::string s = lowered(name);
-    auto digitsAt = [&](size_t from, size_t count) {
-        if (s.size() < from + count) return false;
-        for (size_t i = from; i < from + count; i++)
-            if (s[i] < '0' || s[i] > '9') return false;
-        return true;
-    };
-    if (ends2(s, ".rar")) {  /* .partN.rar */
-        size_t dot = s.rfind(".part");
-        if (dot != std::string::npos && dot + 5 < s.size() - 4 &&
-            digitsAt(dot + 5, s.size() - 4 - (dot + 5))) {
-            return true;
-        }
-    }
-    /* .r00 / .z01 style. */
-    if (s.size() >= 4 && s[s.size() - 4] == '.' &&
-        (s[s.size() - 3] == 'r' || s[s.size() - 3] == 'z') &&
-        digitsAt(s.size() - 2, 2)) {
-        return true;
-    }
-    /* .(7z|zip|tar|rar).001 style. */
-    if (s.size() >= 4 && digitsAt(s.size() - 3, 3) && s[s.size() - 4] == '.') {
-        std::string base = s.substr(0, s.size() - 4);
-        return ends2(base, ".7z") || ends2(base, ".zip") ||
-               ends2(base, ".tar") || ends2(base, ".rar");
-    }
-    return false;
-}
-
 /* libarchive error -> status, structured first: encryption is
  * libarchive's own query (archive.h:635; the 7z/RAR readers set it
  * before their fatal encrypted errors, and per-entry flags are also
@@ -566,18 +516,12 @@ bool fd_seekable(int fd) {
 
 }  // namespace
 
-ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
-                                   ArchiveCallbacks &cb, const ArchiveLimits &limits) {
+ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
+                                   const ArchiveLimits &limits) {
     ArchiveScanOutcome out;
-    set_mem_limit_once(limits.memLimitBytes != 0 ? limits.memLimitBytes
-                                                 : archive_default_mem_limit());
     out.limitBytes = cia3ds_archive_memlimit_bytes();
     if (fd < 0) {
         out.status = ArchiveStatus::IO_ERROR;
-        return out;
-    }
-    if (!archiveName.empty() && nameIsMultiVolume(archiveName)) {
-        out.status = ArchiveStatus::MULTI_VOLUME;
         return out;
     }
     OpenedArchive opened;
@@ -704,8 +648,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
                                          int outFd, ArchiveCallbacks &cb,
                                          const ArchiveLimits &limits) {
     ArchiveExtractOutcome out;
-    set_mem_limit_once(limits.memLimitBytes != 0 ? limits.memLimitBytes
-                                                 : archive_default_mem_limit());
     out.limitBytes = cia3ds_archive_memlimit_bytes();
     if (fd < 0 || outFd < 0 || entryIndex < 0) {
         out.status = ArchiveStatus::IO_ERROR;
@@ -774,13 +716,13 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
     for (;;) {
         la_ssize_t n = archive_read_data(opened.a, chunk.data(), chunk.size());
         if (n < 0) {
-            finish_into(opened, out); out.bytes = copyOut.copied; return out;
+            finish_into(opened, out); return out;
         }
         if (n == 0) break;
         if (expectedSize >= 0 &&
             copyOut.copied + (uint64_t)n > (uint64_t)expectedSize) {
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than expected";
-            out.bytes = copyOut.copied; return out;
+            return out;
         }
         /* The header's own size binds even when the caller passes
          * none: a stream cut mid-entry can end without a libarchive
@@ -788,20 +730,19 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         if (declaredSet &&
             copyOut.copied + (uint64_t)n > (uint64_t)declared) {
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than declared";
-            out.bytes = copyOut.copied; return out;
+            return out;
         }
         if (copyOut.copied + (uint64_t)n > limits.maxEntryBytes) {
-            out.status = ArchiveStatus::ENTRY_TOO_LARGE; out.bytes = copyOut.copied; return out;
+            out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
         }
         if (!copy_file_detail::write_all(outFd, chunk.data(), (size_t)n,
                                          copyOut)) {
-            out.status = ArchiveStatus::IO_ERROR; out.bytes = copyOut.copied; return out;
+            out.status = ArchiveStatus::IO_ERROR; return out;
         }
         if (!poller.poll()) {
-            out.status = ArchiveStatus::CANCELLED; out.bytes = copyOut.copied; return out;
+            out.status = ArchiveStatus::CANCELLED; return out;
         }
     }
-    out.bytes = copyOut.copied;
     if (expectedSize >= 0 && copyOut.copied != (uint64_t)expectedSize) {
         out.status = ArchiveStatus::CORRUPT; out.message = "entry shorter than expected";
         return out;

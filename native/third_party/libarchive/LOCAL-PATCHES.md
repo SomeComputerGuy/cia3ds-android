@@ -8,10 +8,11 @@ place for Android, so a re-vendor must re-apply every hunk below
 or the app loses the memory limit those hunks enforce. Each hunk
 is marked with a `/* cia3ds: ... */` comment in the source.
 
-The limit itself is one process-wide value in
-native/jni/archive_core.cpp (`cia3ds_archive_memlimit_bytes()`,
-declared in archive_config.h): RAM/4, capped at 512 MiB on
-32-bit ABIs, set once before the first archive is opened.
+The limit itself comes from `cia3ds_archive_memlimit_bytes()`
+(declared in archive_config.h; the app defines it in
+native/jni/archive_jni.cpp): RAM/4, capped at 512 MiB on 32-bit
+ABIs, computed from the machine when asked. It is the one plain
+default -- nothing sets another value.
 
 ## 7z: dictionary clamp and refusal (archive_read_support_format_7zip.c)
 

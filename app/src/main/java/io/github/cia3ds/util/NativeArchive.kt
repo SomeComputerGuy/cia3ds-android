@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import io.github.cia3ds.jni.ArchiveCallback
+import io.github.cia3ds.jni.ArchiveExtractResult
 import io.github.cia3ds.jni.ArchiveNative
 import io.github.cia3ds.jni.ArchiveScanResult
 import io.github.cia3ds.jni.ArchiveStatus
@@ -80,49 +81,64 @@ internal suspend fun scanNativeArchive(
 ): ArchiveScan {
     val job = currentCoroutineContext()[Job]
     val callback = NativeScanCallback(job, archiveName)
-    val pfd = try {
-        ctx.contentResolver.openFileDescriptor(uri, "r")
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Throwable) {
-        null
-    } ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
+    fun scanFd(fd: Int): ArchiveScanResult = ArchiveNative.nativeScan(
+        fd, callback, MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+        MAX_RETAINED_PREFIX_BYTES.toLong(),
+    )
     var stagedArchiveBytes = 0L
     var stageRefusal: ArchiveRefusal? = null
-    val result = pfd.use { descriptor ->
-        var scan = ArchiveNative.nativeScan(
-            descriptor.fd, callback, MAX_RETAINED_PREFIX_BYTES.toLong(),
-        )
-        if (scan.status == ArchiveStatus.NEEDS_SEEK) {
-            val staged = session?.stageFor(ctx, uri) ?: stageArchiveToCache(ctx, uri)
-            when (staged) {
-                is ArchiveStaging.Staged -> {
-                    stagedArchiveBytes = staged.file.length()
-                    fun scanStaged(file: File): ArchiveScanResult? {
-                        val stagedPfd = ctx.contentResolver.openFileDescriptor(
-                            Uri.fromFile(file), "r",
-                        ) ?: return null
-                        return stagedPfd.use {
-                            ArchiveNative.nativeScan(
-                                it.fd, callback, MAX_RETAINED_PREFIX_BYTES.toLong(),
-                            )
+    // A session that already holds the staged copy for this uri
+    // serves the scan from it directly: no provider open, and no
+    // native peek to learn NEEDS_SEEK again -- the copy exists
+    // precisely because an earlier call in this pick needed seek.
+    val alreadyStaged = session?.stagedFileFor(uri)
+    val result = if (alreadyStaged != null) {
+        stagedArchiveBytes = alreadyStaged.length()
+        val stagedPfd = try {
+            ctx.contentResolver.openFileDescriptor(Uri.fromFile(alreadyStaged), "r")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
+        stagedPfd.use { scanFd(it.fd) }
+    } else {
+        val pfd = try {
+            ctx.contentResolver.openFileDescriptor(uri, "r")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return ArchiveScan.Refused(ArchiveRefusal.Unreadable)
+        pfd.use { descriptor ->
+            var scan = scanFd(descriptor.fd)
+            if (scan.status == ArchiveStatus.NEEDS_SEEK) {
+                val staged = session?.stageFor(ctx, uri) ?: stageArchiveToCache(ctx, uri)
+                when (staged) {
+                    is ArchiveStaging.Staged -> {
+                        stagedArchiveBytes = staged.file.length()
+                        fun scanStaged(file: File): ArchiveScanResult? {
+                            val stagedPfd = ctx.contentResolver.openFileDescriptor(
+                                Uri.fromFile(file), "r",
+                            ) ?: return null
+                            return stagedPfd.use { scanFd(it.fd) }
                         }
-                    }
-                    val stagedResult = if (session != null) {
-                        scanStaged(staged.file)
-                    } else {
-                        try {
+                        val stagedResult = if (session != null) {
                             scanStaged(staged.file)
-                        } finally {
-                            runCatching { staged.file.delete() }
+                        } else {
+                            try {
+                                scanStaged(staged.file)
+                            } finally {
+                                runCatching { staged.file.delete() }
+                            }
                         }
+                        scan = stagedResult ?: return@use null
                     }
-                    scan = stagedResult ?: return@use null
+                    is ArchiveStaging.Refused -> stageRefusal = staged.reason
                 }
-                is ArchiveStaging.Refused -> stageRefusal = staged.reason
             }
+            scan
         }
-        scan
     } ?: return ArchiveScan.Refused(stageRefusal ?: ArchiveRefusal.Unreadable)
     stageRefusal?.let { return ArchiveScan.Refused(it) }
     if (result.status == ArchiveStatus.CANCELLED) {
@@ -173,44 +189,58 @@ internal suspend fun extractNativeEntryToTemp(
 ): ArchiveExtract {
     val job = currentCoroutineContext()[Job]
     val callback = NativeExtractCallback(job)
+    fun extractFd(fd: Int, outFd: Int): ArchiveExtractResult =
+        ArchiveNative.nativeExtract(
+            fd, entryIndex, expectedSize, outFd, callback,
+            MAX_ARCHIVE_ENTRIES.toLong(), MAX_ARCHIVE_ENTRY_BYTES,
+        )
     val tmp = archiveEntryTempFile(tmpRoot, entryName)
     var stageRefusal: ArchiveRefusal? = null
     val result = try {
         tmpRoot.mkdirs()
-        val inPfd = ctx.contentResolver.openFileDescriptor(archiveUri, "r")
-            ?: return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
-        inPfd.use { descriptor ->
-            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_WRITE_ONLY).use { outPfd ->
-                var extract = ArchiveNative.nativeExtract(
-                    descriptor.fd, entryIndex, expectedSize, outPfd.fd, callback,
-                )
-                if (extract.status == ArchiveStatus.NEEDS_SEEK) {
-                    val staged = session?.stageFor(ctx, archiveUri)
-                        ?: stageArchiveToCache(ctx, archiveUri)
-                    when (staged) {
-                        is ArchiveStaging.Staged -> {
-                            fun extractStaged(file: File) =
-                                ctx.contentResolver.openFileDescriptor(Uri.fromFile(file), "r")
-                                    ?.use { stagedPfd ->
-                                        ArchiveNative.nativeExtract(
-                                            stagedPfd.fd, entryIndex, expectedSize,
-                                            outPfd.fd, callback,
-                                        )
-                                    }
-                            extract = if (session != null) {
-                                extractStaged(staged.file)
-                            } else {
-                                try {
-                                    extractStaged(staged.file)
-                                } finally {
-                                    runCatching { staged.file.delete() }
-                                }
-                            } ?: return@use null
-                        }
-                        is ArchiveStaging.Refused -> stageRefusal = staged.reason
-                    }
+        // A session that already holds the staged copy for this uri
+        // serves the extract from it directly: the provider uri is
+        // not reopened (its pipe stays closed -- indeed, never
+        // opened here) and no native peek re-learns NEEDS_SEEK.
+        val alreadyStaged = session?.stagedFileFor(archiveUri)
+        if (alreadyStaged != null) {
+            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_WRITE_ONLY)
+                .use { outPfd ->
+                    ctx.contentResolver.openFileDescriptor(Uri.fromFile(alreadyStaged), "r")
+                        ?.use { extractFd(it.fd, outPfd.fd) }
                 }
-                extract
+        } else {
+            val inPfd = ctx.contentResolver.openFileDescriptor(archiveUri, "r")
+                ?: return ArchiveExtract.Refused(ArchiveRefusal.Unreadable)
+            inPfd.use { descriptor ->
+                ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_WRITE_ONLY)
+                    .use { outPfd ->
+                        var extract = extractFd(descriptor.fd, outPfd.fd)
+                        if (extract.status == ArchiveStatus.NEEDS_SEEK) {
+                            val staged = session?.stageFor(ctx, archiveUri)
+                                ?: stageArchiveToCache(ctx, archiveUri)
+                            when (staged) {
+                                is ArchiveStaging.Staged -> {
+                                    fun extractStaged(file: File) =
+                                        ctx.contentResolver.openFileDescriptor(Uri.fromFile(file), "r")
+                                            ?.use { stagedPfd ->
+                                                extractFd(stagedPfd.fd, outPfd.fd)
+                                            }
+                                    extract = if (session != null) {
+                                        extractStaged(staged.file)
+                                    } else {
+                                        try {
+                                            extractStaged(staged.file)
+                                        } finally {
+                                            runCatching { staged.file.delete() }
+                                        }
+                                    } ?: return@use null
+                                }
+                                is ArchiveStaging.Refused -> stageRefusal = staged.reason
+                            }
+                        }
+                        extract
+                    }
             }
         }
     } catch (t: CancellationException) {

@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <jni.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 #include "archive_core.h"
 #include "jni_util.h"
 
-/* JNI glue for ArchiveNative (RESEARCH section 7): all archive work
- * is in archive_core; this marshals results and the callback. Names
- * and prefixes cross as byte arrays (never NewStringUTF on archive
- * bytes); error text is made plain ASCII for the log. Exceptions
- * from callback methods become CANCELLED/IO_ERROR and are cleared,
- * so the call site sees a result, never a stray throw. */
+/* JNI glue for ArchiveNative: all archive work is in archive_core;
+ * this marshals results and the callback. Names and prefixes cross
+ * as byte arrays (never NewStringUTF on archive bytes); error text
+ * is made plain ASCII for the log. Exceptions from callback
+ * methods become CANCELLED/IO_ERROR and are cleared, so the call
+ * site sees a result, never a stray throw. A null callback (the
+ * Kotlin declarations are non-null, but JNI can be reached without
+ * Kotlin) answers IO_ERROR without touching the archive. */
+
+/* The decoder memory limit the vendored libarchive patches read
+ * (archive_config.h): the plain RAM-based default from
+ * archive_core (RAM/4, capped at 512 MiB on 32-bit), computed
+ * from the machine on each call. The app sets no other value. */
+extern "C" uint64_t cia3ds_archive_memlimit_bytes(void) {
+    return archive_default_mem_limit();
+}
 
 namespace {
-
-struct NullCallbacks : ArchiveCallbacks {
-    int prefixBytesFor(const std::string &) override { return 0; }
-    bool keepGoing(int64_t) override { return true; }
-};
 
 struct JniCallbacks : ArchiveCallbacks {
     JNIEnv *env = nullptr;
@@ -29,34 +35,7 @@ struct JniCallbacks : ArchiveCallbacks {
     bool prefixFailed = false;
     bool keepFailed = false;
 
-    int prefixBytesFor(const std::string &name) override {
-        jbyteArray arr = env->NewByteArray((jsize)name.size());
-        if (arr == nullptr) {
-            prefixFailed = true;
-            if (env->ExceptionCheck()) env->ExceptionClear();
-            return 0;
-        }
-        bool failed = false;
-        if (!name.empty()) {
-            env->SetByteArrayRegion(arr, 0, (jsize)name.size(), (const jbyte *)name.data());
-            failed = env->ExceptionCheck() == JNI_TRUE;
-        }
-        if (failed) {
-            env->DeleteLocalRef(arr);
-            env->ExceptionClear();
-            prefixFailed = true;
-            return 0;
-        }
-        jint want = env->CallIntMethod(callback, prefixMid, arr);
-        env->DeleteLocalRef(arr);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            prefixFailed = true;
-            return 0;
-        }
-        return (int)want;
-    }
-
+    int prefixBytesFor(const std::string &name) override;
     bool keepGoing(int64_t bytesDone) override {
         jboolean ok = env->CallBooleanMethod(
             callback, keepMid, (jlong)bytesDone);
@@ -64,6 +43,43 @@ struct JniCallbacks : ArchiveCallbacks {
         return ok == JNI_TRUE;
     }
 };
+
+/* One byte array from raw bytes, exception cleared on failure
+ * (returns nullptr). Empty input is a real empty array. */
+jbyteArray byte_array(JNIEnv *env, const uint8_t *data, size_t len) {
+    jbyteArray arr = env->NewByteArray((jsize)len);
+    if (arr == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    if (len > 0) {
+        env->SetByteArrayRegion(arr, 0, (jsize)len, (const jbyte *)data);
+        if (env->ExceptionCheck()) {
+            env->DeleteLocalRef(arr);
+            env->ExceptionClear();
+            return nullptr;
+        }
+    }
+    return arr;
+}
+
+int JniCallbacks::prefixBytesFor(const std::string &name) {
+    jbyteArray arr =
+        byte_array(env, (const uint8_t *)name.data(), name.size());
+    if (arr == nullptr) {
+        prefixFailed = true;
+        return 0;
+    }
+    jint want = env->CallIntMethod(callback, prefixMid, arr);
+    bool failed = env->ExceptionCheck() == JNI_TRUE;
+    env->DeleteLocalRef(arr);
+    if (failed) {
+        env->ExceptionClear();
+        prefixFailed = true;
+        return 0;
+    }
+    return (int)want;
+}
 
 /* libarchive messages are ASCII except for any file name embedded
  * in them; pass only printable ASCII to NewStringUTF. */
@@ -94,38 +110,80 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
     return true;
 }
 
+/* A usable callback, or false: no callback at all, or a callback
+ * whose methods cannot be found. Either way the entry points
+ * answer IO_ERROR without running the core. */
+bool resolve_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
+    if (callback == nullptr) return false;
+    return setup_callbacks(env, callback, out);
+}
+
+/* A callback failure overrides the core's outcome: keepGoing
+ * failing (throwing, or the cleared exception it left) reads as
+ * the caller's cancellation, a prefixBytesFor failure as IO_ERROR;
+ * the message is dropped either way. Returns true when applied. */
+bool apply_callback_failure(const JniCallbacks &cb, ArchiveStatus &status,
+                            std::string &message) {
+    if (cb.keepFailed) {
+        status = ArchiveStatus::CANCELLED;
+        message.clear();
+        return true;
+    }
+    if (cb.prefixFailed) {
+        status = ArchiveStatus::IO_ERROR;
+        message.clear();
+        return true;
+    }
+    return false;
+}
+
 jstring message_string(JNIEnv *env, const std::string &message) {
     if (message.empty()) return nullptr;
     return new_string_or_empty(env, ascii_only(message).c_str());
 }
 
-jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
-    jclass cls = env->FindClass("io/github/cia3ds/jni/ArchiveScanResult");
+/* The result object both entry points build: the class, a new
+ * instance, and the four fields scan and extract share already
+ * set. The scan adds its entry arrays through the kept class
+ * reference before finish_common_result drops it. On failure the
+ * result is deleted and false returned. */
+struct CommonResult {
+    jobject result = nullptr;
+    jclass cls = nullptr;
+    jfieldID status = nullptr;
+    jfieldID message = nullptr;
+    jfieldID needed = nullptr;
+    jfieldID limit = nullptr;
+};
+
+bool begin_common_result(JNIEnv *env, const char *className,
+                         ArchiveStatus status, const std::string &message,
+                         uint64_t neededBytes, uint64_t limitBytes,
+                         CommonResult &out) {
+    jclass cls = env->FindClass(className);
     if (cls == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
-        return nullptr;
+        return false;
     }
     jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
-    jfieldID fStatus = env->GetFieldID(cls, "status", "I");
-    jfieldID fMessage = env->GetFieldID(cls, "message", "Ljava/lang/String;");
-    jfieldID fNeeded = env->GetFieldID(cls, "neededBytes", "J");
-    jfieldID fLimit = env->GetFieldID(cls, "limitBytes", "J");
-    jfieldID fNames = env->GetFieldID(cls, "names", "[[B");
-    jfieldID fPrefixes = env->GetFieldID(cls, "prefixes", "[[B");
-    jfieldID fSizes = env->GetFieldID(cls, "sizes", "[J");
-    if (ctor == nullptr || fStatus == nullptr || fMessage == nullptr ||
-        fNeeded == nullptr || fLimit == nullptr || fNames == nullptr ||
-        fPrefixes == nullptr || fSizes == nullptr) {
+    out.status = env->GetFieldID(cls, "status", "I");
+    out.message = env->GetFieldID(cls, "message", "Ljava/lang/String;");
+    out.needed = env->GetFieldID(cls, "neededBytes", "J");
+    out.limit = env->GetFieldID(cls, "limitBytes", "J");
+    if (ctor == nullptr || out.status == nullptr || out.message == nullptr ||
+        out.needed == nullptr || out.limit == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
-        return nullptr;
+        return false;
     }
     jobject result = env->NewObject(cls, ctor);
     if (result == nullptr) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
-        return nullptr;
+        return false;
     }
+    out.cls = cls;
+    out.result = result;
     auto set_int = [&](jfieldID field, jint value) {
         env->SetIntField(result, field, value);
         if (env->ExceptionCheck()) {
@@ -155,27 +213,65 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         if (failed) env->ExceptionClear();
         return !failed;
     };
-    if (!set_int(fStatus, (jint)outcome.status) ||
-        !set_string(fMessage, outcome.message) ||
-        !set_long(fNeeded, (jlong)outcome.neededBytes) ||
-        !set_long(fLimit, (jlong)outcome.limitBytes)) {
+    if (!set_int(out.status, (jint)status) ||
+        !set_string(out.message, message) ||
+        !set_long(out.needed, (jlong)neededBytes) ||
+        !set_long(out.limit, (jlong)limitBytes)) {
         env->DeleteLocalRef(result);
         env->DeleteLocalRef(cls);
+        out.result = nullptr;
+        out.cls = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void finish_common_result(JNIEnv *env, CommonResult &common) {
+    if (common.cls != nullptr) env->DeleteLocalRef(common.cls);
+    common.cls = nullptr;
+}
+
+/* One element of a scan result array, from raw bytes without a
+ * copy: false (exception cleared) on any allocation or set
+ * failure, so the caller can delete the whole result instead of
+ * leaving a hole in it. */
+bool put_bytes(JNIEnv *env, jobjectArray arr, jsize index,
+               const uint8_t *data, size_t len) {
+    jbyteArray item = byte_array(env, data, len);
+    if (item == nullptr) return false;
+    env->SetObjectArrayElement(arr, index, item);
+    bool failed = env->ExceptionCheck() == JNI_TRUE;
+    env->DeleteLocalRef(item);
+    if (failed) env->ExceptionClear();
+    return !failed;
+}
+
+jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
+    CommonResult common;
+    if (!begin_common_result(env, "io/github/cia3ds/jni/ArchiveScanResult",
+                             outcome.status, outcome.message,
+                             outcome.neededBytes, outcome.limitBytes,
+                             common)) {
         return nullptr;
     }
-
+    jobject result = common.result;
     if (outcome.status == ArchiveStatus::OK) {
+        jfieldID fNames = env->GetFieldID(common.cls, "names", "[[B");
+        jfieldID fPrefixes = env->GetFieldID(common.cls, "prefixes", "[[B");
+        jfieldID fSizes = env->GetFieldID(common.cls, "sizes", "[J");
         jclass byteArrayCls = env->FindClass("[B");
         jsize count = (jsize)outcome.entries.size();
         jobjectArray names = nullptr;
         jobjectArray prefixes = nullptr;
         jlongArray sizes = nullptr;
-        if (byteArrayCls != nullptr) {
+        if (fNames != nullptr && fPrefixes != nullptr && fSizes != nullptr &&
+            byteArrayCls != nullptr) {
             names = env->NewObjectArray(count, byteArrayCls, nullptr);
             prefixes = env->NewObjectArray(count, byteArrayCls, nullptr);
             sizes = env->NewLongArray(count);
         }
-        if (byteArrayCls == nullptr || names == nullptr ||
+        if (fNames == nullptr || fPrefixes == nullptr || fSizes == nullptr ||
+            byteArrayCls == nullptr || names == nullptr ||
             prefixes == nullptr || sizes == nullptr) {
             if (env->ExceptionCheck()) env->ExceptionClear();
             if (names != nullptr) env->DeleteLocalRef(names);
@@ -183,7 +279,7 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
             if (sizes != nullptr) env->DeleteLocalRef(sizes);
             if (byteArrayCls != nullptr) env->DeleteLocalRef(byteArrayCls);
             env->DeleteLocalRef(result);
-            env->DeleteLocalRef(cls);
+            finish_common_result(env, common);
             return nullptr;
         }
         std::vector<jlong> sizeValues;
@@ -195,33 +291,12 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         bool filled = true;
         for (size_t i = 0; i < outcome.entries.size() && filled; i++) {
             const ArchiveEntryInfo &entry = outcome.entries[i];
-            auto put_bytes = [&](jobjectArray arr, const std::string &bytes) {
-                jbyteArray item = env->NewByteArray((jsize)bytes.size());
-                if (item == nullptr) {
-                    if (env->ExceptionCheck()) env->ExceptionClear();
-                    return false;
-                }
-                bool failed = false;
-                if (!bytes.empty()) {
-                    env->SetByteArrayRegion(item, 0, (jsize)bytes.size(),
-                                            (const jbyte *)bytes.data());
-                    failed = env->ExceptionCheck() == JNI_TRUE;
-                }
-                if (!failed) {
-                    env->SetObjectArrayElement(arr, (jsize)i, item);
-                    failed = env->ExceptionCheck() == JNI_TRUE;
-                }
-                env->DeleteLocalRef(item);
-                if (failed) env->ExceptionClear();
-                return !failed;
-            };
-            filled = put_bytes(names, entry.name);
+            filled = put_bytes(env, names, (jsize)i,
+                               (const uint8_t *)entry.name.data(),
+                               entry.name.size());
             if (filled && entry.hasPrefix) {
-                filled = put_bytes(prefixes,
-                                   entry.prefix.empty()
-                                       ? std::string()
-                                       : std::string((const char *)entry.prefix.data(),
-                                                     entry.prefix.size()));
+                filled = put_bytes(env, prefixes, (jsize)i,
+                                   entry.prefix.data(), entry.prefix.size());
             }
             if (filled) sizeValues.push_back((jlong)entry.size);
         }
@@ -232,139 +307,73 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
                 filled = false;
             }
         }
-        if (!filled) {
-            env->DeleteLocalRef(names);
-            env->DeleteLocalRef(prefixes);
-            env->DeleteLocalRef(sizes);
-            env->DeleteLocalRef(byteArrayCls);
-            env->DeleteLocalRef(result);
-            env->DeleteLocalRef(cls);
-            return nullptr;
-        }
-        env->SetObjectField(result, fNames, names);
-        env->SetObjectField(result, fPrefixes, prefixes);
-        env->SetObjectField(result, fSizes, sizes);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            env->DeleteLocalRef(names);
-            env->DeleteLocalRef(prefixes);
-            env->DeleteLocalRef(sizes);
-            env->DeleteLocalRef(byteArrayCls);
-            env->DeleteLocalRef(result);
-            env->DeleteLocalRef(cls);
-            return nullptr;
+        if (filled) {
+            env->SetObjectField(result, fNames, names);
+            env->SetObjectField(result, fPrefixes, prefixes);
+            env->SetObjectField(result, fSizes, sizes);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                filled = false;
+            }
         }
         env->DeleteLocalRef(names);
         env->DeleteLocalRef(prefixes);
         env->DeleteLocalRef(sizes);
         env->DeleteLocalRef(byteArrayCls);
+        if (!filled) {
+            env->DeleteLocalRef(result);
+            finish_common_result(env, common);
+            return nullptr;
+        }
     }
-    env->DeleteLocalRef(cls);
+    finish_common_result(env, common);
     return result;
 }
 
 jobject make_extract_result(JNIEnv *env,
                             const ArchiveExtractOutcome &outcome) {
-    jclass cls = env->FindClass("io/github/cia3ds/jni/ArchiveExtractResult");
-    if (cls == nullptr) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
+    CommonResult common;
+    if (!begin_common_result(env, "io/github/cia3ds/jni/ArchiveExtractResult",
+                             outcome.status, outcome.message,
+                             outcome.neededBytes, outcome.limitBytes,
+                             common)) {
         return nullptr;
     }
-    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
-    jfieldID fStatus = env->GetFieldID(cls, "status", "I");
-    jfieldID fMessage = env->GetFieldID(cls, "message", "Ljava/lang/String;");
-    jfieldID fNeeded = env->GetFieldID(cls, "neededBytes", "J");
-    jfieldID fLimit = env->GetFieldID(cls, "limitBytes", "J");
-    if (ctor == nullptr || fStatus == nullptr || fMessage == nullptr ||
-        fNeeded == nullptr || fLimit == nullptr) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(cls);
-        return nullptr;
-    }
-    jobject result = env->NewObject(cls, ctor);
-    if (result == nullptr) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        env->DeleteLocalRef(cls);
-        return nullptr;
-    }
-    auto set_int = [&](jfieldID field, jint value) {
-        env->SetIntField(result, field, value);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            return false;
-        }
-        return true;
-    };
-    auto set_long = [&](jfieldID field, jlong value) {
-        env->SetLongField(result, field, value);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            return false;
-        }
-        return true;
-    };
-    auto set_string = [&](jfieldID field, const std::string &value) {
-        jstring js = message_string(env, value);
-        if (js == nullptr) {
-            if (!env->ExceptionCheck()) return true;
-            env->ExceptionClear();
-            return false;
-        }
-        env->SetObjectField(result, field, js);
-        bool failed = env->ExceptionCheck() == JNI_TRUE;
-        env->DeleteLocalRef(js);
-        if (failed) env->ExceptionClear();
-        return !failed;
-    };
-    if (!set_int(fStatus, (jint)outcome.status) ||
-        !set_string(fMessage, outcome.message) ||
-        !set_long(fNeeded, (jlong)outcome.neededBytes) ||
-        !set_long(fLimit, (jlong)outcome.limitBytes)) {
-        env->DeleteLocalRef(result);
-        env->DeleteLocalRef(cls);
-        return nullptr;
-    }
-    env->DeleteLocalRef(cls);
+    jobject result = common.result;
+    finish_common_result(env, common);
     return result;
+}
+
+/* A Kotlin limit crosses as a positive jlong; anything else (a
+ * stray negative) reads as 0, the fail-closed end of every cap. */
+uint64_t limit_or_zero(jlong value) {
+    return value > 0 ? (uint64_t)value : 0;
 }
 
 }  // namespace
 
 /* @JvmStatic in object ArchiveNative: the second argument is the
- * class, not an instance. */
+ * class, not an instance. Every limit is the caller's (the app's
+ * util constants), so the native reader runs under the same caps
+ * as the zip reader on both entry points. */
 extern "C" JNIEXPORT jobject JNICALL
-Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(JNIEnv *env, jclass,
-                                                  jint fd, jobject callback,
-                                                  jlong maxRetainedPrefixBytes) {
-    JniCallbacks jniCb;
-    NullCallbacks nullCb;
-    ArchiveCallbacks *cb = &nullCb;
-    bool callbackFailed = false;
-    if (callback != nullptr) {
-        if (setup_callbacks(env, callback, jniCb)) {
-            cb = &jniCb;
-        } else {
-            callbackFailed = true;
-            if (env->ExceptionCheck()) env->ExceptionClear();
-        }
-    }
+Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(
+    JNIEnv *env, jclass, jint fd, jobject callback, jlong maxEntries,
+    jlong maxEntryBytes, jlong maxRetainedPrefixBytes) {
+    JniCallbacks cb;
     ArchiveLimits limits;
-    limits.maxRetainedPrefixBytes =
-        maxRetainedPrefixBytes > 0 ? (uint64_t)maxRetainedPrefixBytes : 0;
+    limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
+    limits.maxEntryBytes = limit_or_zero(maxEntryBytes);
+    limits.maxRetainedPrefixBytes = limit_or_zero(maxRetainedPrefixBytes);
     ArchiveScanOutcome outcome;
-    if (!callbackFailed) {
-        outcome = archive_scan_fd((int)fd, std::string(), *cb, limits);
+    if (resolve_callbacks(env, callback, cb)) {
+        outcome = archive_scan_fd((int)fd, cb, limits);
+        if (apply_callback_failure(cb, outcome.status, outcome.message)) {
+            outcome.entries.clear();
+        }
     } else {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         outcome.status = ArchiveStatus::IO_ERROR;
-    }
-    if (jniCb.keepFailed) {
-        outcome.status = ArchiveStatus::CANCELLED;
-        outcome.entries.clear();
-        outcome.message.clear();
-    } else if (jniCb.prefixFailed) {
-        outcome.status = ArchiveStatus::IO_ERROR;
-        outcome.entries.clear();
-        outcome.message.clear();
     }
     return make_scan_result(env, outcome);
 }
@@ -372,34 +381,21 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(JNIEnv *env, jclass,
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     JNIEnv *env, jclass, jint fd, jint entryIndex, jlong expectedSize,
-    jint outFd, jobject callback) {
-    JniCallbacks jniCb;
-    NullCallbacks nullCb;
-    ArchiveCallbacks *cb = &nullCb;
-    bool callbackFailed = false;
-    if (callback != nullptr) {
-        if (setup_callbacks(env, callback, jniCb)) {
-            cb = &jniCb;
-        } else {
-            callbackFailed = true;
-            if (env->ExceptionCheck()) env->ExceptionClear();
-        }
-    }
+    jint outFd, jobject callback, jlong maxEntries, jlong maxEntryBytes) {
+    JniCallbacks cb;
     ArchiveLimits limits;
+    limits.maxEntries = (int64_t)limit_or_zero(maxEntries);
+    limits.maxEntryBytes = limit_or_zero(maxEntryBytes);
+    limits.maxRetainedPrefixBytes = 0;
     ArchiveExtractOutcome outcome;
-    if (!callbackFailed) {
+    if (resolve_callbacks(env, callback, cb)) {
         outcome = archive_extract_fd(
-            (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, *cb,
+            (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, cb,
             limits);
+        apply_callback_failure(cb, outcome.status, outcome.message);
     } else {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         outcome.status = ArchiveStatus::IO_ERROR;
-    }
-    if (jniCb.keepFailed) {
-        outcome.status = ArchiveStatus::CANCELLED;
-        outcome.message.clear();
-    } else if (jniCb.prefixFailed) {
-        outcome.status = ArchiveStatus::IO_ERROR;
-        outcome.message.clear();
     }
     return make_extract_result(env, outcome);
 }
