@@ -88,7 +88,9 @@ internal suspend fun scanNativeArchive(
     var stagedArchiveBytes = 0L
     var stageRefusal: ArchiveRefusal? = null
     val result = pfd.use { descriptor ->
-        var scan = ArchiveNative.nativeScan(descriptor.fd, callback)
+        var scan = ArchiveNative.nativeScan(
+            descriptor.fd, callback, MAX_RETAINED_PREFIX_BYTES.toLong(),
+        )
         if (scan.status == ArchiveStatus.NEEDS_SEEK) {
             val staged = session?.stageFor(ctx, uri) ?: stageArchiveToCache(ctx, uri)
             when (staged) {
@@ -98,7 +100,11 @@ internal suspend fun scanNativeArchive(
                         val stagedPfd = ctx.contentResolver.openFileDescriptor(
                             Uri.fromFile(file), "r",
                         ) ?: return null
-                        return stagedPfd.use { ArchiveNative.nativeScan(it.fd, callback) }
+                        return stagedPfd.use {
+                            ArchiveNative.nativeScan(
+                                it.fd, callback, MAX_RETAINED_PREFIX_BYTES.toLong(),
+                            )
+                        }
                     }
                     val stagedResult = if (session != null) {
                         scanStaged(staged.file)

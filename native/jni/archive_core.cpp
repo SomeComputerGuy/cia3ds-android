@@ -61,10 +61,13 @@ std::string lowered(const std::string &text) {
     return out;
 }
 
-/* keepGoing cadence: every 1 MiB accounted, plus poll() once per
- * header. Accounted bytes are decompressed data the loops read and
- * compressed input the read callback serves (skipped data reaches
- * only the latter); the total is progress for the caller, never a
+/* keepGoing cadence: the read callback polls every 1 MiB it serves,
+ * and the loops poll() once per header and once per chunk they read
+ * (data libarchive decompresses from one compressed chunk would
+ * otherwise go unpolled). total counts compressed input bytes
+ * served by source_read alone -- peeked pushback included, bytes
+ * passed over by a seek excluded -- so the loops never add their
+ * decompressed bytes to it; it is progress for the caller, never a
  * size the core relies on. */
 struct Poller {
     ArchiveCallbacks &cb;
@@ -102,7 +105,6 @@ struct FdSource {
     Poller *poller = nullptr;
     bool cancelled = false;
     bool ioError = false;
-    int ioErrno = 0;
 
     void advise_behind() {
         if (!seekable) return;
@@ -113,10 +115,6 @@ struct FdSource {
                           POSIX_FADV_DONTNEED);
             advisedOffset = fdOffset;
         }
-    }
-
-    int64_t pushbackRemaining() const {
-        return (int64_t)(pushback.size() - pushbackPos);
     }
 };
 
@@ -141,7 +139,6 @@ la_ssize_t source_read(struct archive *a, void *clientData,
     } while (n < 0 && errno == EINTR);
     if (n < 0) {
         src->ioError = true;
-        src->ioErrno = errno;
         archive_set_error(a, errno, "read failed");
         return -1;
     }
@@ -166,11 +163,12 @@ off_t do_lseek(FdSource *src, la_int64_t offset, int whence) {
 }
 
 /* libarchive offsets are relative to the archive start, fd offsets
- * are absolute: rebase by startOffset (the archive_read filter seek
- * turns SEEK_CUR/SEEK_END into a client SEEK_SET, but handle every
- * whence so direct filter seeks stay correct too), and drop any
- * pushback on success so stale peeked bytes are never served after
- * a seek. The returned position is archive-relative. */
+ * are absolute: rebase by startOffset. The filter seek turns
+ * SEEK_CUR into a client SEEK_SET (vendored archive_read.c
+ * __archive_read_filter_seek) and probes SEEK_END(0) for the size,
+ * so SEEK_SET and SEEK_END are all that reach here. A seekable
+ * source peeked with pread, so it holds no pushback to drop. The
+ * returned position is archive-relative. */
 la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
                        int whence) {
     FdSource *src = (FdSource *)clientData;
@@ -179,11 +177,6 @@ la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
         case SEEK_SET:
             pos = do_lseek(src, src->startOffset + offset, SEEK_SET);
             break;
-        case SEEK_CUR:
-            pos = do_lseek(src,
-                           src->fdOffset - src->pushbackRemaining() + offset,
-                           SEEK_SET);
-            break;
         case SEEK_END:
             pos = do_lseek(src, offset, SEEK_END);
             break;
@@ -191,8 +184,6 @@ la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
             return (la_int64_t)ARCHIVE_FAILED;
     }
     if (pos < 0) return (la_int64_t)ARCHIVE_FAILED;
-    src->pushback.clear();
-    src->pushbackPos = 0;
     if (src->advisedOffset > (int64_t)pos) src->advisedOffset = (int64_t)pos;
     return (la_int64_t)pos - src->startOffset;
 }
@@ -201,20 +192,8 @@ la_int64_t source_skip(struct archive *, void *clientData,
                        la_int64_t request) {
     FdSource *src = (FdSource *)clientData;
     if (!src->seekable) return 0;  /* libarchive reads through */
-    /* Pushback bytes are already off the fd: spend the skip on
-     * them first so the fd position stays the logical position. */
-    int64_t remaining = src->pushbackRemaining();
-    if (request <= remaining) {
-        src->pushbackPos += (size_t)request;
-        return request;
-    }
-    if (remaining > 0) {
-        src->pushback.clear();
-        src->pushbackPos = 0;
-        request -= remaining;
-    }
-    if (do_lseek(src, request, SEEK_CUR) < 0) return remaining;
-    return remaining + request;
+    if (do_lseek(src, request, SEEK_CUR) < 0) return 0;
+    return request;
 }
 
 int source_close(struct archive *, void *) { return ARCHIVE_OK; }
@@ -226,7 +205,6 @@ struct Peek {
     bool seekable = false;
     int64_t startOffset = 0;
     bool ioError = false;
-    int ioErrno = 0;
 };
 
 bool is7zSignature(const uint8_t *p, size_t n) {
@@ -275,7 +253,6 @@ Peek peek_fd(int fd, bool seekable) {
             if (!append_read(fd, peek.bytes, 1024, true,
                              peek.startOffset)) {
                 peek.ioError = true;
-                peek.ioErrno = errno;
             }
             return peek;
         }
@@ -285,7 +262,6 @@ Peek peek_fd(int fd, bool seekable) {
      * (NEEDS_SEEK) before consuming more of the stream. */
     if (!append_read(fd, peek.bytes, 6, false, 0)) {
         peek.ioError = true;
-        peek.ioErrno = errno;
         peek.bytes.clear();
         return peek;
     }
@@ -294,7 +270,6 @@ Peek peek_fd(int fd, bool seekable) {
     }
     if (!append_read(fd, peek.bytes, 1024, false, 0)) {
         peek.ioError = true;
-        peek.ioErrno = errno;
         peek.bytes.clear();
     }
     return peek;
@@ -412,7 +387,10 @@ ArchiveStatus map_libarchive_error(struct archive *a,
     return ArchiveStatus::CORRUPT;
 }
 
+/* archive_error_string dereferences its archive (vendored
+ * archive_util.c), and a failed archive_read_new leaves none. */
 std::string error_text(struct archive *a) {
+    if (a == nullptr) return std::string();
     const char *s = archive_error_string(a);
     return s != nullptr ? std::string(s) : std::string();
 }
@@ -656,15 +634,17 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
         int wantPrefix = cb.prefixBytesFor(info.name);
         if (wantPrefix < 0) wantPrefix = 0;
         /* Aggregate retention budget: keep at most
-         * maxRetainedPrefixBytes of prefixes across the whole scan.
-         * Once spent, this entry is still listed, just without a
-         * prefix (wantKept == 0 and hasPrefix stays false). */
+         * maxRetainedPrefixBytes of prefixes across the whole scan,
+         * and only whole asks -- an entry whose full ask no longer
+         * fits keeps no prefix at all (no partial), like the zip
+         * readers. It is still listed either way. */
         uint64_t remainingPrefix =
             limits.maxRetainedPrefixBytes > retainedPrefixBytes
                 ? limits.maxRetainedPrefixBytes - retainedPrefixBytes
                 : 0;
-        size_t wantKept = (size_t)std::min<uint64_t>(
-            (uint64_t)wantPrefix, remainingPrefix);
+        size_t wantKept = (uint64_t)wantPrefix <= remainingPrefix
+                              ? (size_t)wantPrefix
+                              : 0;
         /* A raw entry has no header size, so it is counted by
          * reading through whether or not a prefix was asked for:
          * the entry-size cap must bind on counted sizes too, not
@@ -679,7 +659,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
                     opened.a, chunk.data(), chunk.size());
                 if (n < 0) { finish_into(opened, out); return out; }
                 if (n == 0) break;
-                if (!poller.add(n)) {
+                if (!poller.poll()) {
                     out.status = ArchiveStatus::CANCELLED; return out;
                 }
                 counted += (uint64_t)n;
@@ -811,7 +791,7 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
                                          copyOut)) {
             out.status = ArchiveStatus::IO_ERROR; out.bytes = copyOut.copied; return out;
         }
-        if (!poller.add(n)) {
+        if (!poller.poll()) {
             out.status = ArchiveStatus::CANCELLED; out.bytes = copyOut.copied; return out;
         }
         if (copyOut.copied - dropped >= dropStride) {

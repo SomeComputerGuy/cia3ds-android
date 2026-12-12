@@ -34,9 +34,13 @@ struct ArchiveLimits {
     int64_t maxEntries = 10000;
     uint64_t maxEntryBytes = uint64_t(16) * 1024 * 1024 * 1024;
     /* Aggregate bytes of entry prefixes retained across one scan.
-     * Once spent, entries are still listed but carry no prefix
-     * (the caller then extracts to sniff). 0 retains none. */
-    uint64_t maxRetainedPrefixBytes = uint64_t(16) * 1024 * 1024;
+     * An entry keeps its prefix only when the full ask fits the
+     * remaining budget (no partial prefixes); entries past that
+     * are still listed but carry no prefix (the caller then
+     * extracts to sniff). 0 retains none. The default matches the
+     * app's MAX_RETAINED_PREFIX_BYTES (util/Archives.kt), which
+     * the JNI scan also passes explicitly. */
+    uint64_t maxRetainedPrefixBytes = uint64_t(4) * 1024 * 1024;
 };
 
 struct ArchiveCallbacks {
@@ -44,17 +48,21 @@ struct ArchiveCallbacks {
     /* Leading bytes to keep for the entry being scanned (0 = none).
      * Called once per regular-file entry during a scan. */
     virtual int prefixBytesFor(const std::string &name) = 0;
-    /* Polled about every 1 MiB read and once per header (including
-     * data skipped internally); false aborts with CANCELLED. */
+    /* Polled about every 1 MiB of input read, once per header and
+     * once per chunk the loops read; bytesDone is the compressed
+     * input bytes served so far (bytes a seek passes over are not
+     * served and not counted). False aborts with CANCELLED. */
     virtual bool keepGoing(int64_t bytesDone) = 0;
 };
 
 struct ArchiveEntryInfo {
     std::string name;                 /* raw format: empty */
     int64_t size = -1;                /* header size, or counted; -1 unknown */
-    std::vector<uint8_t> prefix;      /* kept leading bytes (may be short) */
+    std::vector<uint8_t> prefix;      /* kept leading bytes (short only
+                                         when the entry itself is) */
     bool hasPrefix = false;           /* false when none kept (not asked,
-                                         or the aggregate budget is spent) */
+                                         the full ask exceeds the remaining
+                                         aggregate budget) */
 };
 
 struct ArchiveScanOutcome {
