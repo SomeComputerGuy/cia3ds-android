@@ -67,7 +67,10 @@ std::string ascii_only(const std::string &text) {
 
 bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
     jclass cls = env->GetObjectClass(callback);
-    if (cls == nullptr) return false;
+    if (cls == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
     out.prefixMid = env->GetMethodID(cls, "prefixBytesFor", "([B)I");
     out.keepMid = env->GetMethodID(cls, "keepGoing", "(J)Z");
     env->DeleteLocalRef(cls);
@@ -87,38 +90,70 @@ jstring message_string(JNIEnv *env, const std::string &message) {
 
 jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
     jclass cls = env->FindClass("io/github/cia3ds/jni/ArchiveScanResult");
-    if (cls == nullptr) return nullptr;
-    jobject result = env->NewObject(cls, env->GetMethodID(cls, "<init>", "()V"));
-    if (result == nullptr) {
+    if (cls == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jfieldID fStatus = env->GetFieldID(cls, "status", "I");
+    jfieldID fMessage = env->GetFieldID(cls, "message", "Ljava/lang/String;");
+    jfieldID fNeeded = env->GetFieldID(cls, "neededBytes", "J");
+    jfieldID fLimit = env->GetFieldID(cls, "limitBytes", "J");
+    jfieldID fNames = env->GetFieldID(cls, "names", "[[B");
+    jfieldID fPrefixes = env->GetFieldID(cls, "prefixes", "[[B");
+    jfieldID fSizes = env->GetFieldID(cls, "sizes", "[J");
+    if (ctor == nullptr || fStatus == nullptr || fMessage == nullptr ||
+        fNeeded == nullptr || fLimit == nullptr || fNames == nullptr ||
+        fPrefixes == nullptr || fSizes == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
         return nullptr;
     }
-    auto set_long = [&](const char *field, jlong value) {
-        env->SetLongField(result, env->GetFieldID(cls, field, "J"), value);
+    jobject result = env->NewObject(cls, ctor);
+    if (result == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    auto set_long = [&](jfieldID field, jlong value) {
+        env->SetLongField(result, field, value);
     };
-    auto set_string = [&](const char *field, const std::string &value) {
+    auto set_string = [&](jfieldID field, const std::string &value) {
         jstring js = message_string(env, value);
         if (js != nullptr) {
-            env->SetObjectField(result,
-                                env->GetFieldID(cls, field, "Ljava/lang/String;"),
-                                js);
+            env->SetObjectField(result, field, js);
             env->DeleteLocalRef(js);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
         }
     };
-    env->SetIntField(result, env->GetFieldID(cls, "status", "I"),
-                     (jint)outcome.status);
-    set_string("message", outcome.message);
-    set_string("format", outcome.format);
-    set_long("neededBytes", (jlong)outcome.neededBytes);
-    set_long("limitBytes", (jlong)outcome.limitBytes);
+    env->SetIntField(result, fStatus, (jint)outcome.status);
+    set_string(fMessage, outcome.message);
+    set_long(fNeeded, (jlong)outcome.neededBytes);
+    set_long(fLimit, (jlong)outcome.limitBytes);
 
     if (outcome.status == ArchiveStatus::OK) {
         jclass byteArrayCls = env->FindClass("[B");
         jsize count = (jsize)outcome.entries.size();
-        jobjectArray names = env->NewObjectArray(count, byteArrayCls, nullptr);
-        jobjectArray prefixes =
-            env->NewObjectArray(count, byteArrayCls, nullptr);
-        jlongArray sizes = env->NewLongArray(count);
+        jobjectArray names = nullptr;
+        jobjectArray prefixes = nullptr;
+        jlongArray sizes = nullptr;
+        if (byteArrayCls != nullptr) {
+            names = env->NewObjectArray(count, byteArrayCls, nullptr);
+            prefixes = env->NewObjectArray(count, byteArrayCls, nullptr);
+            sizes = env->NewLongArray(count);
+        }
+        if (byteArrayCls == nullptr || names == nullptr ||
+            prefixes == nullptr || sizes == nullptr) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            if (names != nullptr) env->DeleteLocalRef(names);
+            if (prefixes != nullptr) env->DeleteLocalRef(prefixes);
+            if (sizes != nullptr) env->DeleteLocalRef(sizes);
+            if (byteArrayCls != nullptr) env->DeleteLocalRef(byteArrayCls);
+            env->DeleteLocalRef(result);
+            env->DeleteLocalRef(cls);
+            return nullptr;
+        }
         std::vector<jlong> sizeValues;
         sizeValues.reserve(outcome.entries.size());
         for (size_t i = 0; i < outcome.entries.size(); i++) {
@@ -131,6 +166,8 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
                                                 (const jbyte *)bytes.data());
                     env->SetObjectArrayElement(arr, (jsize)i, item);
                     env->DeleteLocalRef(item);
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
                 }
             };
             put_bytes(names, entry.name);
@@ -146,10 +183,9 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         if (count > 0) {
             env->SetLongArrayRegion(sizes, 0, count, sizeValues.data());
         }
-        env->SetObjectField(result, env->GetFieldID(cls, "names", "[[B"), names);
-        env->SetObjectField(result, env->GetFieldID(cls, "prefixes", "[[B"),
-                            prefixes);
-        env->SetObjectField(result, env->GetFieldID(cls, "sizes", "[J"), sizes);
+        env->SetObjectField(result, fNames, names);
+        env->SetObjectField(result, fPrefixes, prefixes);
+        env->SetObjectField(result, fSizes, sizes);
         env->DeleteLocalRef(names);
         env->DeleteLocalRef(prefixes);
         env->DeleteLocalRef(sizes);
@@ -162,30 +198,43 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
 jobject make_extract_result(JNIEnv *env,
                             const ArchiveExtractOutcome &outcome) {
     jclass cls = env->FindClass("io/github/cia3ds/jni/ArchiveExtractResult");
-    if (cls == nullptr) return nullptr;
-    jobject result = env->NewObject(cls, env->GetMethodID(cls, "<init>", "()V"));
-    if (result == nullptr) {
+    if (cls == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jfieldID fStatus = env->GetFieldID(cls, "status", "I");
+    jfieldID fMessage = env->GetFieldID(cls, "message", "Ljava/lang/String;");
+    jfieldID fNeeded = env->GetFieldID(cls, "neededBytes", "J");
+    jfieldID fLimit = env->GetFieldID(cls, "limitBytes", "J");
+    if (ctor == nullptr || fStatus == nullptr || fMessage == nullptr ||
+        fNeeded == nullptr || fLimit == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
         return nullptr;
     }
-    auto set_long = [&](const char *field, jlong value) {
-        env->SetLongField(result, env->GetFieldID(cls, field, "J"), value);
+    jobject result = env->NewObject(cls, ctor);
+    if (result == nullptr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
+    auto set_long = [&](jfieldID field, jlong value) {
+        env->SetLongField(result, field, value);
     };
-    auto set_string = [&](const char *field, const std::string &value) {
+    auto set_string = [&](jfieldID field, const std::string &value) {
         jstring js = message_string(env, value);
         if (js != nullptr) {
-            env->SetObjectField(result,
-                                env->GetFieldID(cls, field, "Ljava/lang/String;"),
-                                js);
+            env->SetObjectField(result, field, js);
             env->DeleteLocalRef(js);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
         }
     };
-    env->SetIntField(result, env->GetFieldID(cls, "status", "I"),
-                     (jint)outcome.status);
-    set_string("message", outcome.message);
-    set_long("neededBytes", (jlong)outcome.neededBytes);
-    set_long("limitBytes", (jlong)outcome.limitBytes);
-    set_long("bytes", (jlong)outcome.bytes);
+    env->SetIntField(result, fStatus, (jint)outcome.status);
+    set_string(fMessage, outcome.message);
+    set_long(fNeeded, (jlong)outcome.neededBytes);
+    set_long(fLimit, (jlong)outcome.limitBytes);
     env->DeleteLocalRef(cls);
     return result;
 }
@@ -200,12 +249,22 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(JNIEnv *env, jclass,
     JniCallbacks jniCb;
     NullCallbacks nullCb;
     ArchiveCallbacks *cb = &nullCb;
-    if (callback != nullptr && setup_callbacks(env, callback, jniCb)) {
-        cb = &jniCb;
+    bool callbackFailed = false;
+    if (callback != nullptr) {
+        if (setup_callbacks(env, callback, jniCb)) {
+            cb = &jniCb;
+        } else {
+            callbackFailed = true;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
     }
     ArchiveLimits limits;
-    ArchiveScanOutcome outcome =
-        archive_scan_fd((int)fd, std::string(), *cb, limits);
+    ArchiveScanOutcome outcome;
+    if (!callbackFailed) {
+        outcome = archive_scan_fd((int)fd, std::string(), *cb, limits);
+    } else {
+        outcome.status = ArchiveStatus::IO_ERROR;
+    }
     if (jniCb.keepFailed) {
         outcome.status = ArchiveStatus::CANCELLED;
         outcome.entries.clear();
@@ -225,13 +284,24 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeExtract(
     JniCallbacks jniCb;
     NullCallbacks nullCb;
     ArchiveCallbacks *cb = &nullCb;
-    if (callback != nullptr && setup_callbacks(env, callback, jniCb)) {
-        cb = &jniCb;
+    bool callbackFailed = false;
+    if (callback != nullptr) {
+        if (setup_callbacks(env, callback, jniCb)) {
+            cb = &jniCb;
+        } else {
+            callbackFailed = true;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
     }
     ArchiveLimits limits;
-    ArchiveExtractOutcome outcome = archive_extract_fd(
-        (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, *cb,
-        limits);
+    ArchiveExtractOutcome outcome;
+    if (!callbackFailed) {
+        outcome = archive_extract_fd(
+            (int)fd, (int)entryIndex, (int64_t)expectedSize, (int)outFd, *cb,
+            limits);
+    } else {
+        outcome.status = ArchiveStatus::IO_ERROR;
+    }
     if (jniCb.keepFailed) {
         outcome.status = ArchiveStatus::CANCELLED;
         outcome.message.clear();

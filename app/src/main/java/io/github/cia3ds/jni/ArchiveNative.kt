@@ -50,7 +50,6 @@ interface ArchiveCallback {
 class ArchiveScanResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
-    @JvmField var format: String? = null
     @JvmField var neededBytes: Long = 0L
     @JvmField var limitBytes: Long = 0L
     @JvmField var names: Array<ByteArray> = emptyArray()
@@ -58,15 +57,14 @@ class ArchiveScanResult {
     @JvmField var prefixes: Array<ByteArray?> = emptyArray()
 }
 
-// One native extraction: status is an ArchiveStatus code, bytes the
-// data written to the output fd so far, and neededBytes/limitBytes
-// the DICT_TOO_LARGE pair as on the scan result.
+// One native extraction: status is an ArchiveStatus code and
+// neededBytes/limitBytes the DICT_TOO_LARGE pair as on the scan
+// result.
 class ArchiveExtractResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
     @JvmField var neededBytes: Long = 0L
     @JvmField var limitBytes: Long = 0L
-    @JvmField var bytes: Long = 0L
 }
 
 // The libarchive reader in libcia3ds.so, beside the decrypt engine
