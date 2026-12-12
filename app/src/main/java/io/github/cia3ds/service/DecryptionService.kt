@@ -110,7 +110,7 @@ class DecryptionService : Service() {
     override fun onTimeout(startId: Int, type: Int) {
         super.onTimeout(startId, type)
         android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
-        LogStream.append("${getString(R.string.error_fg_limit)}; cancelling job")
+        LogStream.append("${getString(R.string.error_fg_limit)} Cancelling job.")
         cancel(CancelReason.ForegroundTimeLimit)
         stopForegroundCompat()
         stopSelf(startId)

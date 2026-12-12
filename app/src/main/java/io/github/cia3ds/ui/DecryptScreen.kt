@@ -691,15 +691,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 requestedFormat = format
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
-                val msg = appContext.getString(
-                    if (startResult == BatchStart.Busy) {
-                        R.string.error_service_busy
-                    } else {
-                        R.string.error_service_start_failed
-                    }
-                )
+                // Busy is not a failure (nothing started): its own
+                // wording, not the generic failure prefix.
                 lastResult = null
-                status = appContext.getString(R.string.error_generic, msg)
+                status = if (startResult == BatchStart.Busy) {
+                    appContext.getString(R.string.error_service_busy)
+                } else {
+                    appContext.getString(
+                        R.string.error_generic,
+                        appContext.getString(R.string.error_service_start_failed),
+                    )
+                }
                 item.output?.let { deleteOutputAsync(it) }
             }
         }
@@ -1485,16 +1487,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             BatchStart.Busy, BatchStart.StartFailed -> {
                 deleteOutputsAsync(items)
-                status = appContext.getString(
-                    R.string.error_generic,
+                // Busy is not a failure (nothing started): its own
+                // wording, not the generic failure prefix.
+                status = if (startResult == BatchStart.Busy) {
+                    appContext.getString(R.string.error_service_busy)
+                } else {
                     appContext.getString(
-                        if (startResult == BatchStart.Busy) {
-                            R.string.error_service_busy
-                        } else {
-                            R.string.error_service_start_failed
-                        }
-                    ),
-                )
+                        R.string.error_generic,
+                        appContext.getString(R.string.error_service_start_failed),
+                    )
+                }
             }
         }
     }
@@ -2481,12 +2483,12 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.lastResult = DecryptResult.Cancelled
                 state.cancelReason = bs.reason
                 // A foreground-time-limit cancel must not read as
-                // "cancelled by user": both the status and the log
-                // line carry the limit wording for it.
+                // "cancelled by user": both the bar and the log
+                // line carry the limit wording for it. The status
+                // line above the log would only repeat the bar
+                // (the same text a third time), so clear it.
                 val timeLimit = bs.reason == CancelReason.ForegroundTimeLimit
-                state.status = ctx.getString(
-                    if (timeLimit) R.string.error_fg_limit else R.string.single_cancelled,
-                )
+                state.status = ""
                 // The catch-up above already mirrored the log up
                 // to the cancel (BatchState.Cancelled carries no
                 // log copy); only the cancelled line is added here.
