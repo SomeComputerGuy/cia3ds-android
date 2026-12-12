@@ -176,20 +176,12 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
     bool saw_content = false;
     {
         /* The record table is read in one bulk pread (read_cia_records);
-         * the bitarray is the layout's header read above. Content 0's
-         * record is selected by its index field, not assumed to be the
-         * first record; when no record carries index 0 (or the record
-         * read fails) content0_sha256 stays empty and the TMD hash gate
-         * in twl_cia refuses extraction. A failed bulk read settles
-         * not-decrypted exactly as the old per-record failure did
-         * (any_encrypted). */
+         * the bitarray is the layout's header read above. A failed bulk
+         * read settles not-decrypted exactly as the old per-record
+         * failure did (any_encrypted). */
         std::vector<uint8_t> records;
         bool records_ok = read_cia_records(fd, tmd, records);
         if (!records_ok) any_encrypted = true;
-        if (records_ok && num_contents > 0) {
-            select_content0_sha256(records.data(), num_contents,
-                                   out.content0_sha256);
-        }
         uint64_t content_pos = 0;
         for (uint32_t i = 0; i < num_contents && records_ok; ++i) {
             const uint8_t *cmd = records.data() + (size_t)i * 48;
