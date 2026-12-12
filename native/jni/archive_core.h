@@ -43,6 +43,14 @@ struct ArchiveLimits {
      * are still listed but carry no prefix (the caller then
      * extracts to sniff). 0 retains none. */
     uint64_t maxRetainedPrefixBytes;
+    /* Aggregate bytes of entry names retained across one scan,
+     * mirroring the prefix budget. An entry keeps its whole
+     * (per-entry-capped) name only when it fits the remaining
+     * budget; past it the entry keeps only the last 255 bytes of
+     * its leaf (after the last '/'), which carries the extension
+     * the name checks read and fits the sanitised 255-byte leaf
+     * the caller keeps. 0 retains only those leaf tails. */
+    uint64_t maxRetainedNameBytes;
 };
 
 struct ArchiveCallbacks {

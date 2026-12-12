@@ -533,6 +533,7 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
     std::vector<ArchiveEntryInfo> entries;
     uint64_t headersSeen = 0;
     uint64_t retainedPrefixBytes = 0;
+    uint64_t retainedNameBytes = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
@@ -571,6 +572,40 @@ ArchiveScanOutcome archive_scan_fd(int fd, ArchiveCallbacks &cb,
          * leaf is ever used, and the tail keeps its extension. */
         if (info.name.size() > 4096)
             info.name.erase(0, info.name.size() - 4096);
+        /* Aggregate retention budget for names, mirroring the prefix
+         * budget below: an entry keeps its whole name only when it
+         * fits what remains of maxRetainedNameBytes across the
+         * scan; past that it keeps only its leaf's last 255 bytes
+         * (after the last '/' or '\'), enough for the extension and
+         * the caller's 255-byte sanitised leaf, so ordinary archives
+         * keep exact names while a hostile index (10,000 entries
+         * with ~4 KiB pax names) cannot hold ~40 MiB of names here,
+         * to be copied again across JNI before the caller cuts each
+         * to 255 bytes. */
+        {
+            uint64_t remainingName =
+                limits.maxRetainedNameBytes > retainedNameBytes
+                    ? limits.maxRetainedNameBytes - retainedNameBytes
+                    : 0;
+            if ((uint64_t)info.name.size() > remainingName) {
+                size_t slash = info.name.find_last_of("/\\");
+                std::string tail = slash == std::string::npos
+                                       ? info.name
+                                       : info.name.substr(slash + 1);
+                if (tail.size() > 255) {
+                    tail.erase(0, tail.size() - 255);
+                    /* Snap to a UTF-8 character boundary: never
+                     * keep leading continuation bytes. */
+                    size_t start = 0;
+                    while (start < tail.size() &&
+                           (tail[start] & 0xC0) == 0x80)
+                        ++start;
+                    if (start > 0) tail.erase(0, start);
+                }
+                info.name = std::move(tail);
+            }
+            retainedNameBytes += info.name.size();
+        }
         bool sizeSet = archive_entry_size_is_set(entry) != 0;
         int64_t declared = sizeSet ? (int64_t)archive_entry_size(entry) : -1;
         if (declared >= 0 && (uint64_t)declared > limits.maxEntryBytes) {

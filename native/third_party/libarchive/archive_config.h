@@ -28,8 +28,11 @@
 
 /* Based on libarchive contrib/android/config/android.h (BSD, Trevor Drake,
  * see COPYING), trimmed for this app: no iconv, no OpenSSL, no xattr/ACL,
- * with the archive decoder libraries this build links. cia3ds_archive_* is
- * defined in native/jni/archive_core.cpp and set once before first use. */
+ * with the archive decoder libraries this build links. cia3ds:
+ * cia3ds_archive_memlimit_bytes() is defined in native/jni/archive_jni.cpp
+ * and computed from the machine (RAM/4, capped at 512 MiB on 32-bit ABIs)
+ * each time it is asked; nothing sets another value (see LOCAL-PATCHES.md).
+ * archive_core.cpp only declares the symbol. */
 #include <stdint.h>
 uint64_t cia3ds_archive_memlimit_bytes(void);
 

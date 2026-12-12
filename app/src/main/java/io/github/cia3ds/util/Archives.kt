@@ -98,11 +98,17 @@ const val LEGACY_ARCHIVE_TMP_DIR_NAME = "cia3ds-zip-tmp"
 // otherwise null. verdict is the classification the pick-time settle
 // stamps on the entry (see scanSettledArchive); the raw scan leaves
 // it Unknown, as does any prefix that settles nothing. The entry
-// keeps the prefix bytes only while the verdict is Unknown, for the
-// settling sniff's re-check. kind is the reader detectArchiveKind
+// keeps the prefix bytes only while the verdict is Unknown, for a
+// later re-settle's prefix test. kind is the reader detectArchiveKind
 // picked for this archive, stamped by scanArchive so extraction
 // dispatches without re-reading head bytes; null on an entry no
 // scan stamped (detected again at extract time as a fallback).
+// settleTried/settleRefused carry that settle's outcome: tried marks
+// that a settle already ran for this entry, and refused is the
+// settling extraction's refusal when it refused, so batch prep
+// records the outcome the scan already found instead of extracting
+// the entry again to rediscover it. Both default to untried: an
+// entry no settle stamped is settled on demand.
 class ArchiveEntryInfo(
     val name: String,
     val size: Long,
@@ -110,6 +116,8 @@ class ArchiveEntryInfo(
     val prefix: ByteArray? = null,
     val verdict: NdsVerdict = NdsVerdict.Unknown,
     val kind: ArchiveKind? = null,
+    val settleTried: Boolean = false,
+    val settleRefused: ArchiveExtract.Refused? = null,
 )
 
 // Why a whole archive was refused, one plain user message each (see
@@ -421,7 +429,7 @@ suspend fun extractArchiveEntryToTemp(
 // test, Unknown when the prefix settles nothing; anything else is
 // NotNds. The one prefix classifier: settling, batch prep and
 // naming all read verdicts made here (or by the full sniff in
-// settleArchiveEntryVerdict).
+// settleArchiveEntryVerdictDetailed).
 fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdict = when {
     entry.name.isNdsRomName() -> {
         val prefix = entry.prefix
@@ -443,27 +451,6 @@ fun classifyArchiveEntryPrefix(ctx: Context, entry: ArchiveEntryInfo): NdsVerdic
     else -> NdsVerdict.NotNds
 }
 
-// The settled verdict for one archive entry: the prefix
-// classification when it settles, otherwise the full native sniff of
-// the extracted entry. A failed sniff stays Unknown. Used for the
-// pick-time settle in scanSettledArchive and batch prep's retry of
-// any entry still Unknown; the service reuses a carried NdsInfo and
-// sniffs its own extracted temp only for a prefix-settled
-// (info-less) verdict. A failed extraction settles Unknown for this
-// entry alone -- never a throw that aborts a whole scan -- and the
-// detailed form below carries that refusal so callers can show its
-// plain reason (batch prep's skipped entries, the single-entry
-// retry).
-suspend fun settleArchiveEntryVerdict(
-    ctx: Context,
-    archiveUri: Uri,
-    archiveName: String?,
-    entry: ArchiveEntryInfo,
-    session: StagedArchiveSession? = null,
-): NdsVerdict = settleArchiveEntryVerdictDetailed(
-    ctx, archiveUri, archiveName, entry, session,
-).verdict
-
 // One entry's settle outcome: its verdict, and the extraction
 // refusal when the settling extraction itself refused (null for a
 // settled verdict and for a sniff that merely failed).
@@ -471,6 +458,19 @@ internal data class SettledArchiveEntry(
     val verdict: NdsVerdict,
     val refused: ArchiveExtract.Refused? = null,
 )
+
+// The settled outcome for one archive entry: the prefix
+// classification when it settles, otherwise the full native sniff of
+// the extracted entry. A failed sniff stays Unknown. Used for the
+// pick-time settle in scanSettledArchive (which stamps the outcome
+// on the entry, so batch prep never pays it again), batch prep's
+// settle of an entry no scan tried, and the single-entry retry; the
+// service reuses a carried NdsInfo and sniffs its own extracted temp
+// only for a prefix-settled (info-less) verdict. A failed extraction
+// settles Unknown for this entry alone -- never a throw that aborts
+// a whole scan -- and rides along as the refusal so callers can show
+// its plain reason (batch prep's skipped entries, the single-entry
+// retry).
 
 internal suspend fun settleArchiveEntryVerdictDetailed(
     ctx: Context,
@@ -522,12 +522,14 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
 // so batch prep never re-scans the archive per entry. Only supported
 // inputs are indexed, matching what the pickers accept. Each
 // surviving entry's verdict is settled here, once, and stored on the
-// entry: composition, the format rows, naming and batch prep then
-// all read the stored verdict instead of paying another
-// classification per use. The retained prefix bytes are dropped once
-// the verdict settles; only an entry whose settling sniff failed
-// (verdict still Unknown) keeps them, for the settling sniff's .cia
-// re-check at batch prep.
+// entry with the settle's outcome (settleTried/settleRefused):
+// composition, the format rows, naming and batch prep then all read
+// the stored verdict instead of paying another classification per
+// use -- an entry the scan already tried and left Unknown is never
+// extracted again by prep to rediscover the same outcome. The
+// retained prefix bytes are dropped once the verdict settles; only
+// an entry still Unknown keeps them, for a later re-settle's prefix
+// test (the single-entry retry).
 suspend fun scanSettledArchive(
     ctx: Context,
     uri: Uri,
@@ -549,7 +551,10 @@ suspend fun scanSettledArchive(
             is ArchiveScan.Entries -> {
                 val out = mutableListOf<ArchiveEntryInfo>()
                 for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
-                    val verdict = settleArchiveEntryVerdict(ctx, uri, archiveName, entry, ownedSession)
+                    val settled = settleArchiveEntryVerdictDetailed(
+                        ctx, uri, archiveName, entry, ownedSession,
+                    )
+                    val verdict = settled.verdict
                     out += ArchiveEntryInfo(
                         entry.name,
                         entry.size,
@@ -557,6 +562,8 @@ suspend fun scanSettledArchive(
                         prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
                         verdict = verdict,
                         kind = entry.kind,
+                        settleTried = true,
+                        settleRefused = settled.refused,
                     )
                 }
                 ArchiveScan.Entries(

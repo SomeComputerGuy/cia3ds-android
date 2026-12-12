@@ -96,13 +96,19 @@ fun spaceHeadroomMultiplier(
 // settled verdict charges what it settled as -- a full sniff's info
 // carries isTwlCia, a prefix-settled Nds carries none, so a .cia
 // name is its only signal and is charged as DSiWare. Unknown charges
-// its worst case by name: a .cia as DSiWare (the TWL multiplier wins
-// in spaceHeadroomMultiplier), any other name at the plain base.
+// its true worst case: false-to-false, the plain base with the
+// staging probe eligible. It must not charge a .cia name as DSiWare:
+// the TWL base already counts its staged CIA, so it suppresses both
+// the staging extra and the callers' staging probe -- and an Unknown
+// pipe-backed plain .cia then reads 3.0x while its settled peak (base
+// + staged copy) is 4.0x. As false-to-false it reads the same 3.0x
+// without staging and the true 4.0x with it, which also covers every
+// other way an Unknown can settle (TWL 3.0x, NDS 2.5x, plain 3.0x).
 fun spaceFlagsForVerdict(verdict: NdsVerdict, isCiaName: Boolean): Pair<Boolean, Boolean> =
     when (verdict) {
         NdsVerdict.NotNds -> false to false
         is NdsVerdict.Nds -> true to (verdict.info?.isTwlCia ?: isCiaName)
-        NdsVerdict.Unknown -> false to isCiaName
+        NdsVerdict.Unknown -> false to false
     }
 
 fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
@@ -113,7 +119,8 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // The destination side is one input-sized output file -- a trimmed
 // NDS output is smaller, a rebuilt NCSD streamed to the destination
 // is the input's own size, a rebuilt CIA is about the input CIA
-// (native/jni/nds_jni.cpp:525, cia3ds_jni.cpp:1055,1164) -- and the
+// (the nativeDecryptCia / nativeProcessNds jobs write the output) --
+// and the
 // cache side takes the rest of the multiplier total: the staged
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts (region files and, after makerom, the
