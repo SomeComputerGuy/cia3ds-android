@@ -31,6 +31,9 @@
     <string name="incoming_unsupported">That file isn\'t a .cia/.3ds/.cci/.nds/.dsi/.srl or .zip.</string>
 
     <string name="single_pick">Choose a file</string>
+    <string name="add_files">Add files</string>
+    <string name="clear_all">Clear all</string>
+    <string name="already_in_list">Already in the list: %1$s</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
     <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or a .zip containing them.</string>
