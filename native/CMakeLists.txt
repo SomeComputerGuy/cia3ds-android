@@ -38,11 +38,6 @@ add_compile_options(
     $<$<CONFIG:Release>:-ffunction-sections>
     $<$<CONFIG:Release>:-fdata-sections>
 )
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_compile_options($<$<CONFIG:Release>:-march=armv8-a+crypto+aes>)
-elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
-    add_compile_options($<$<CONFIG:Release>:-mfpu=neon>)
-endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
 # CIA3DS_HW_AES must be a global definition: the vendored mbedtls aes.h
@@ -100,9 +95,6 @@ target_include_directories(toolchain_static PUBLIC
     ${MBEDTLS_ROOT}/include
 )
 target_link_libraries(toolchain_static PUBLIC fmt_static mbedtls_static)
-target_compile_definitions(toolchain_static PUBLIC
-    FMT_HEADER_ONLY=0
-)
 
 #-----------------------------------------------------------------------------
 # libbroadon-es (placeholder Dummy.cpp; needed to satisfy ctrtool's include).
