@@ -23,15 +23,16 @@
  * cia3ds_jni.cpp. */
 extern std::atomic<bool> g_cancel;
 
-/* Serializes the entry points that run a job or extract/preview with
- * ctrtool (nativeDecryptCia, nativeProcessNds, nativePreview): they
- * share g_cancel, the process-global stdout/stderr redirection in
- * StdoutCapture, and fixed staging dirs under tmpDir. nativeCancel
- * never takes it (it only stores to the atomic, so it can interrupt
- * a running job). The slow (staging/extraction) paths of
- * nativeNdsInfo -- the pipe staging and the TWL extraction -- take
- * the lock likewise; only the pread sniff of a regular fd (and the
- * prefix tests nativeIsTwlCia/nativeIsNdsRomPrefix) touch none of
- * that state and stay lock-free.
+/* Serializes every entry point that runs a job or extracts/previews
+ * with ctrtool -- nativeDecryptCia, nativeProcessNds, nativePreview,
+ * and the slow (staging/extraction) paths of nativeNdsInfo (its TWL
+ * extraction and its pipe staging): they share g_cancel, the
+ * process-global stdout/stderr redirection in StdoutCapture, and
+ * fixed staging dirs under tmpDir. nativeCancel never takes it (it
+ * only stores to the atomic, so it can interrupt a running job).
+ * Everything else stays lock-free because it touches none of that
+ * state: the pure pread sniffs (nativeCiaProfile, and
+ * nativeNdsInfo's regular-fd path) and the prefix tests
+ * (nativeIsTwlCia/nativeIsNdsRomPrefix).
  * Defined in cia3ds_jni.cpp. */
 extern std::mutex g_process_mutex;

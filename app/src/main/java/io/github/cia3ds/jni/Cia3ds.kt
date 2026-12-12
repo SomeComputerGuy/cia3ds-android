@@ -274,7 +274,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // plain coroutine check before the call: nativeCiaProfile
     // never reads the job cancel flag (g_cancel), so there is no
     // stale flag to clear and no nativeJobMutex to take for it --
-    // the native side serializes on g_process_mutex regardless.
+    // and it takes no native process lock either: a pure pread
+    // sniff touching none of the shared job state (see
+    // cancel_flag.h).
     suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
         try {
             currentCoroutineContext().ensureActive()
