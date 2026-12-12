@@ -37,8 +37,8 @@
     <string name="already_in_list">Already in the list: %1$s</string>
     <string name="action_clear">Clear</string>
     <string name="action_back">Back</string>
-    <string name="single_pick_help">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file, several files at once, or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file) containing them.</string>
-    <string name="single_pick_rejected_other">Pick a .cia/.3ds/.cci/.nds/.dsi/.srl file or an archive (.zip, .7z, .rar, a .tar (also compressed, like .tar.gz or .tgz) or a single .gz, .bz2, .xz, .zst or .lzma file).</string>
+    <string name="single_pick_hint">Pick a game, several games, or an archive.</string>
+    <string name="single_pick_rejected_other">That isn\'t a supported game or archive.</string>
     <string name="single_save_as">Decrypt and save…</string>
     <string name="single_trim_save_as">Trim and save…</string>
     <string name="single_done">Done. Decrypted file ready.</string>
@@ -60,6 +60,12 @@
     <string name="nds_trim">Trim</string>
     <string name="format_desc_nds_trim_help">Trim: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
     <string name="format_help">What do these formats mean?</string>
+    <string name="accepted_formats_help">Accepted formats</string>
+    <string name="accepted_formats_title">Accepted Formats:</string>
+    <string name="accepted_formats_3ds">• 3DS: .cia, .3ds, .cci</string>
+    <string name="accepted_formats_nds">• DS / DSi: .nds, .dsi, .srl</string>
+    <string name="accepted_formats_archives">• Archives: .zip, .7z, .rar, .tar, .tar.gz, .tgz</string>
+    <string name="accepted_formats_compressed">• Compressed files: .gz, .bz2, .xz, .zst, .lzma</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
     <string name="batch_archive_no_files">No .cia/.3ds/.cci/.nds/.dsi/.srl files found in this archive.</string>
