@@ -35,8 +35,17 @@ struct JniCallbacks : ArchiveCallbacks {
             if (env->ExceptionCheck()) env->ExceptionClear();
             return 0;
         }
-        if (!name.empty())
+        bool failed = false;
+        if (!name.empty()) {
             env->SetByteArrayRegion(arr, 0, (jsize)name.size(), (const jbyte *)name.data());
+            failed = env->ExceptionCheck() == JNI_TRUE;
+        }
+        if (failed) {
+            env->DeleteLocalRef(arr);
+            env->ExceptionClear();
+            prefixFailed = true;
+            return 0;
+        }
         jint want = env->CallIntMethod(callback, prefixMid, arr);
         env->DeleteLocalRef(arr);
         if (env->ExceptionCheck()) {
@@ -116,22 +125,43 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         env->DeleteLocalRef(cls);
         return nullptr;
     }
+    auto set_int = [&](jfieldID field, jint value) {
+        env->SetIntField(result, field, value);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
+    };
     auto set_long = [&](jfieldID field, jlong value) {
         env->SetLongField(result, field, value);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
     };
     auto set_string = [&](jfieldID field, const std::string &value) {
         jstring js = message_string(env, value);
-        if (js != nullptr) {
-            env->SetObjectField(result, field, js);
-            env->DeleteLocalRef(js);
-        } else if (env->ExceptionCheck()) {
+        if (js == nullptr) {
+            if (!env->ExceptionCheck()) return true;
             env->ExceptionClear();
+            return false;
         }
+        env->SetObjectField(result, field, js);
+        bool failed = env->ExceptionCheck() == JNI_TRUE;
+        env->DeleteLocalRef(js);
+        if (failed) env->ExceptionClear();
+        return !failed;
     };
-    env->SetIntField(result, fStatus, (jint)outcome.status);
-    set_string(fMessage, outcome.message);
-    set_long(fNeeded, (jlong)outcome.neededBytes);
-    set_long(fLimit, (jlong)outcome.limitBytes);
+    if (!set_int(fStatus, (jint)outcome.status) ||
+        !set_string(fMessage, outcome.message) ||
+        !set_long(fNeeded, (jlong)outcome.neededBytes) ||
+        !set_long(fLimit, (jlong)outcome.limitBytes)) {
+        env->DeleteLocalRef(result);
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
 
     if (outcome.status == ArchiveStatus::OK) {
         jclass byteArrayCls = env->FindClass("[B");
@@ -256,22 +286,43 @@ jobject make_extract_result(JNIEnv *env,
         env->DeleteLocalRef(cls);
         return nullptr;
     }
+    auto set_int = [&](jfieldID field, jint value) {
+        env->SetIntField(result, field, value);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
+    };
     auto set_long = [&](jfieldID field, jlong value) {
         env->SetLongField(result, field, value);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
     };
     auto set_string = [&](jfieldID field, const std::string &value) {
         jstring js = message_string(env, value);
-        if (js != nullptr) {
-            env->SetObjectField(result, field, js);
-            env->DeleteLocalRef(js);
-        } else if (env->ExceptionCheck()) {
+        if (js == nullptr) {
+            if (!env->ExceptionCheck()) return true;
             env->ExceptionClear();
+            return false;
         }
+        env->SetObjectField(result, field, js);
+        bool failed = env->ExceptionCheck() == JNI_TRUE;
+        env->DeleteLocalRef(js);
+        if (failed) env->ExceptionClear();
+        return !failed;
     };
-    env->SetIntField(result, fStatus, (jint)outcome.status);
-    set_string(fMessage, outcome.message);
-    set_long(fNeeded, (jlong)outcome.neededBytes);
-    set_long(fLimit, (jlong)outcome.limitBytes);
+    if (!set_int(fStatus, (jint)outcome.status) ||
+        !set_string(fMessage, outcome.message) ||
+        !set_long(fNeeded, (jlong)outcome.neededBytes) ||
+        !set_long(fLimit, (jlong)outcome.limitBytes)) {
+        env->DeleteLocalRef(result);
+        env->DeleteLocalRef(cls);
+        return nullptr;
+    }
     env->DeleteLocalRef(cls);
     return result;
 }
