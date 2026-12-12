@@ -76,6 +76,13 @@ const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 // pick is replaced/cleared or the job ends).
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 
+// The same cache dir under its pre-archive name: when the zip-only
+// reader's temps joined the other archive formats the dir was
+// renamed, and older versions' orphaned temps stayed behind in the
+// old one, outside every sweep of the new one. A sweep takes this
+// dir too (its contents, then the dir itself).
+const val LEGACY_ARCHIVE_TMP_DIR_NAME = "cia3ds-zip-tmp"
+
 // One non-directory archive entry from a pick-time scan: its name,
 // its uncompressed size in bytes (from the reader's header where it
 // has one, counted while reading where it has not, so entries
@@ -686,7 +693,9 @@ class StagedArchiveSession {
 }
 
 // Deletes every archive temp (staged copies and entry temps) left
-// in ARCHIVE_TMP_DIR_NAME. The session that owned a live stage
+// in ARCHIVE_TMP_DIR_NAME, and every leftover of the pre-rename
+// LEGACY_ARCHIVE_TMP_DIR_NAME the same way, deleting that dir
+// itself once empty. The session that owned a live stage
 // deletes it in close() and entry temps in their owners' finally,
 // so anything still here at a sweep is orphaned by a process
 // death mid-scan/prep/job -- files nothing else will ever delete,
@@ -695,11 +704,16 @@ class StagedArchiveSession {
 // and cancelling the previous scan first makes it race-free) and
 // again at service job start as the backstop.
 internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
-    val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
     val sparedPaths = spare.map { it.absolutePath }.toSet()
-    tmpRoot.listFiles()?.forEach { file ->
-        if (file.absolutePath !in sparedPaths) {
-            runCatching { file.delete() }
+    for (dirName in listOf(ARCHIVE_TMP_DIR_NAME, LEGACY_ARCHIVE_TMP_DIR_NAME)) {
+        val tmpRoot = File(ctx.cacheDir, dirName)
+        tmpRoot.listFiles()?.forEach { file ->
+            if (file.absolutePath !in sparedPaths) {
+                runCatching { file.delete() }
+            }
+        }
+        if (dirName == LEGACY_ARCHIVE_TMP_DIR_NAME) {
+            runCatching { tmpRoot.delete() }
         }
     }
 }
