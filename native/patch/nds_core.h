@@ -53,6 +53,15 @@ struct NdsInfo {
                                // the 0x88 Download Play signature block
                                // when one follows it
     bool trim_available = false;
+    /* True for a DS-mode dump of a DSi-enhanced (unitcode 2) cart: the
+     * 0x210 total size runs past the end of the file while the 0x80 NDS
+     * used size fits, so the DSi area (ARM9i/ARM7i -- the modcrypt
+     * areas) is not in this file at all. The sniff then folds used_size
+     * and trim_size back to the 0x80 size (plus the Download Play
+     * signature block when present) and reports modcrypt NONE, no
+     * areas in this file; process logs the fallback and refuses a
+     * modcrypt op on such a dump. */
+    bool dsi_area_missing = false;
     /* True when the sniff stopped before judging the secure/modcrypt
      * areas because the file is shorter than they need (the 0x4000
      * header, or the secure words at 0x4000 when the ARM9 offset is
@@ -92,11 +101,15 @@ enum NdsSniffWants {
  * fields when the banner was wanted and lies inside the file
  * (secure at its NONE default, modcrypt at UNCHECKED); an IO-error
  * 22 out holds whatever was filled before the failing read, with
- * io_errno set to that read's errno (0 when none is available). The
- * info previews pass both wants; a process entry passes
- * NDS_SNIFF_WANT_MODCRYPT only with the modcrypt ops bit, so a job
- * that will not toggle the areas pays no AES+SHA1 pass (and no
- * banner read) and out.modcrypt stays UNCHECKED (not a finding). */
+ * io_errno set to that read's errno (0 when none is available). A
+ * unitcode-2 ROM whose 0x210 total size runs past the file while its
+ * 0x80 NDS used size fits is a DS-mode dump: the sniff returns it
+ * complete at the 0x80 size with dsi_area_missing set (and modcrypt
+ * NONE when wanted; see the field). The info previews pass both
+ * wants; a process entry passes NDS_SNIFF_WANT_MODCRYPT only with
+ * the modcrypt ops bit, so a job that will not toggle the areas pays
+ * no AES+SHA1 pass (and no banner read) and out.modcrypt stays
+ * UNCHECKED (not a finding). */
 int nds_sniff_fd(int fd, NdsInfo &out, int wants);
 
 /* The header-only half of the sniff's ROM test, for callers holding
@@ -114,10 +127,12 @@ std::string nds_format_info(const NdsInfo &info);
  * before its 0x4000 header or the secure words its header needs)
  * or a file shorter than the used size its header claims
  * (trim_size > file_size). Returns 0 when the sniffed file is
- * complete, else logs the reason (when log is non-null) and returns
- * 23. nds_process_staged runs it before opening the staged file;
- * the ops-0 direct copy in the JNI layer, which never stages, runs
- * it on the sniff info it already holds. */
+ * complete (logging the DS-mode-dump fallback note when
+ * info.dsi_area_missing explains why the 0x210 size was folded back
+ * to the 0x80 one), else logs the reason (when log is non-null) and
+ * returns 23. nds_process_staged runs it before opening the staged
+ * file; the ops-0 direct copy in the JNI layer, which never stages,
+ * runs it on the sniff info it already holds. */
 int nds_check_complete(const NdsInfo &info,
                        const std::function<void(const std::string &)> &log);
 
