@@ -5,7 +5,7 @@ plugins {
 }
 
 // Package the repo-root license texts as assets so the About screen can
-// show both full texts. Releases ship only the APK, so a "see COPYING"
+// show the full texts. Releases ship only the APK, so a "see COPYING"
 // pointer in the app would reach nobody. The repo-root files stay the
 // one copy of each text; these generated assets are copies of them.
 // The subclass only adds the output directory AGP's
