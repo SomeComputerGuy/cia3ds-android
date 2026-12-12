@@ -218,12 +218,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var pickedArchiveUri by mutableStateOf<Uri?>(null)
     var pickedArchiveName by mutableStateOf<String?>(null)
     var archiveEntries by mutableStateOf<List<ArchiveEntryInfo>>(emptyList())
-    // The names the settled scan dropped as unsupported (see
-    // ArchiveScan.Entries.skippedEntryNames): the tile counts them
-    // beside the entries kept and the log names them, so an archive
-    // holding other files never reads as holding fewer than it
-    // does. Cleared with every new input and every refused scan.
-    var archiveSkippedEntryNames by mutableStateOf<List<String>>(emptyList())
+    // How many entries the settled scan dropped as unsupported
+    // (see ArchiveScan.Entries.skippedEntryNames): the tile counts
+    // them beside the entries kept, and the publish-time log line
+    // names them -- only their count is held here, not the names
+    // themselves, however many the archive held. Cleared with
+    // every new input and every refused scan.
+    var archiveSkippedEntryCount by mutableStateOf(0)
     var archiveScanning by mutableStateOf(false)
     // Why the last archive scan refused the whole archive (see
     // ArchiveScan.Refused): the left block's bottom shows that
@@ -471,6 +472,26 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // on every Settings/About round-trip and on the portrait/
     // landscape branch switch, both of which uncompose the card.
     val controlsScrollState = ScrollState(0)
+    // The portrait controls card's measured heights: the scroll
+    // content's full height (recorded as it lays out inside its
+    // verticalScroll column, where it is measured whole whatever
+    // the viewport shows) and the pinned per-pick messages' height
+    // below it. The portrait split sizes the card from them --
+    // the height its content needs, capped -- instead of a fixed
+    // share that can leave the last row half-cut at the fold.
+    // Held here for the same reason as the scroll states above: a
+    // composition-local holder resets on every Settings/About
+    // round-trip, returning the first frame to the weighted share
+    // and the jump that sizing was added to remove. Each height
+    // is tagged with the width bucket (single-column: below
+    // 600dp) it was measured at, and a value measured in the other
+    // bucket is ignored until that layout re-measures: heights
+    // taken at one layout's card width do not size the other's
+    // card. Zero (unmeasured) keeps the weighted share.
+    var controlsContentHeightPx by mutableStateOf(0)
+    var controlsContentHeightSingleColumn by mutableStateOf(false)
+    var pickMessagesHeightPx by mutableStateOf(0)
+    var pickMessagesHeightSingleColumn by mutableStateOf(false)
     // The format rows' and the idle pick row's help-dialog
     // visibility, held here for the same reason as the scroll
     // states above: a composition-local flag dies when the 600dp
@@ -677,7 +698,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         pickedArchiveUri = null
         pickedArchiveName = null
         archiveEntries = emptyList()
-        archiveSkippedEntryNames = emptyList()
+        archiveSkippedEntryCount = 0
         archiveScanning = false
         archiveScanRefusal = null
         archiveEntryRefusalText = null
@@ -1569,7 +1590,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     when (scan) {
                         is ArchiveScan.Entries -> {
                             archiveEntries = scan.entries
-                            archiveSkippedEntryNames = scan.skippedEntryNames
+                            archiveSkippedEntryCount = scan.skippedEntryNames.size
                             archiveStagedBytes = scan.stagedArchiveBytes
                             archiveScanRefusal = null
                             if (scan.skippedEntryNames.isNotEmpty()) {
@@ -1593,7 +1614,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         }
                         is ArchiveScan.Refused -> {
                             archiveEntries = emptyList()
-                            archiveSkippedEntryNames = emptyList()
+                            archiveSkippedEntryCount = 0
                             archiveStagedBytes = 0L
                             archiveScanRefusal = scan
                         }
@@ -1605,7 +1626,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 Log.e(TAG, "archive scan failed", t)
                 if (inputGeneration == scanGeneration) {
                     archiveEntries = emptyList()
-                    archiveSkippedEntryNames = emptyList()
+                    archiveSkippedEntryCount = 0
                     archiveScanRefusal = ArchiveScan.Refused(ArchiveRefusal.Unreadable)
                 }
             } finally {
@@ -2149,7 +2170,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var pickedArchiveUri by state::pickedArchiveUri
     var pickedArchiveName by state::pickedArchiveName
     var archiveEntries by state::archiveEntries
-    var archiveSkippedEntryNames by state::archiveSkippedEntryNames
+    var archiveSkippedEntryCount by state::archiveSkippedEntryCount
     var archiveScanning by state::archiveScanning
     var archiveScanRefusal by state::archiveScanRefusal
     var archiveEntryRefusalText by state::archiveEntryRefusalText
@@ -2198,24 +2219,13 @@ fun DecryptScreen(state: DecryptUiState) {
     // dialog below); the dialog's Stop does the old stop icon's job.
     var showStopDialog by remember { mutableStateOf(false) }
 
-    // Measured height (px) of the controls scroll content, recorded
-    // as it lays out inside its verticalScroll column (where it is
-    // measured at its full height, whatever the viewport shows).
-    // The portrait split below sizes the controls card from it --
-    // the height its content needs, capped -- instead of a fixed
-    // share that can leave the last row half-cut at the fold.
-    // Zero until the first layout, which keeps the old weighted
-    // share for that first frame.
-    var controlsContentHeightPx by remember { mutableStateOf(0) }
-
-    // Measured height (px) of the pinned per-pick messages below
-    // the scrolling content (see pickMessages in the controls
-    // card), recorded the same way as the content height above:
-    // the portrait split adds it to the height the card is sized
-    // to, so the messages stay above the fold there instead of
-    // squeezing the scrolling tiles and rows. Zero (no messages)
-    // until the first layout, as above.
-    var pickMessagesHeightPx by remember { mutableStateOf(0) }
+    // The measured portrait-card heights live on the state (see
+    // DecryptUiState) so they survive composition leaving and the
+    // 600dp branch switch, tagged with the bucket measured at.
+    var controlsContentHeightPx by state::controlsContentHeightPx
+    var controlsContentHeightSingleColumn by state::controlsContentHeightSingleColumn
+    var pickMessagesHeightPx by state::pickMessagesHeightPx
+    var pickMessagesHeightSingleColumn by state::pickMessagesHeightSingleColumn
 
     val isBatch = when (inputMode) {
         InputMode.Archive -> archiveEntryCount > 1
@@ -2633,9 +2643,11 @@ fun DecryptScreen(state: DecryptUiState) {
                             stringResource(R.string.accepted_formats_3ds),
                             stringResource(R.string.accepted_formats_nds),
                             stringResource(R.string.accepted_formats_archives),
+                            stringResource(R.string.accepted_formats_compressed_archives),
                             stringResource(R.string.accepted_formats_compressed),
                         ),
                         onDismiss = { showAcceptedFormatsHelp = false },
+                        hangingIndent = true,
                     )
                 }
             }
@@ -2676,13 +2688,13 @@ fun DecryptScreen(state: DecryptUiState) {
                     subtitle = when {
                         archiveScanning -> stringResource(R.string.archive_scanning)
                         archiveRefused || archiveEmpty -> ""
-                        archiveSkippedEntryNames.isNotEmpty() ->
+                        archiveSkippedEntryCount > 0 ->
                             pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount) +
                                 ", " +
                                 pluralStringResource(
                                     R.plurals.archive_skipped_entries,
-                                    archiveSkippedEntryNames.size,
-                                    archiveSkippedEntryNames.size,
+                                    archiveSkippedEntryCount,
+                                    archiveSkippedEntryCount,
                                 )
                         else -> pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
@@ -2950,8 +2962,11 @@ fun DecryptScreen(state: DecryptUiState) {
                         // column had when it held the tiles itself.
                         Box(
                             Modifier.onSizeChanged { size ->
-                                if (size.height != controlsContentHeightPx) {
+                                if (size.height != controlsContentHeightPx ||
+                                    controlsContentHeightSingleColumn != singleColumn
+                                ) {
                                     controlsContentHeightPx = size.height
+                                    controlsContentHeightSingleColumn = singleColumn
                                 }
                             },
                         ) {
@@ -2972,8 +2987,11 @@ fun DecryptScreen(state: DecryptUiState) {
                         Modifier
                             .fillMaxWidth()
                             .onSizeChanged { size ->
-                                if (size.height != pickMessagesHeightPx) {
+                                if (size.height != pickMessagesHeightPx ||
+                                    pickMessagesHeightSingleColumn != singleColumn
+                                ) {
                                     pickMessagesHeightPx = size.height
+                                    pickMessagesHeightSingleColumn = singleColumn
                                 }
                             },
                     ) {
@@ -3053,9 +3071,19 @@ fun DecryptScreen(state: DecryptUiState) {
                 // Until the content measures (first frame) the
                 // weighted share below stands in.
                 val density = LocalDensity.current
-                val controlsCardModifier = if (controlsContentHeightPx > 0) {
+                // A height measured in the wide layout is ignored
+                // here: the weighted share stands in until this
+                // layout re-measures.
+                val controlsCardModifier = if (controlsContentHeightPx > 0 &&
+                    controlsContentHeightSingleColumn == singleColumn
+                ) {
                     val contentHeight = with(density) { controlsContentHeightPx.toDp() }
-                    val messagesHeight = with(density) { pickMessagesHeightPx.toDp() }
+                    val messagesHeightPx = if (pickMessagesHeightSingleColumn == singleColumn) {
+                        pickMessagesHeightPx
+                    } else {
+                        0
+                    }
+                    val messagesHeight = with(density) { messagesHeightPx.toDp() }
                     val needed = contentHeight + messagesHeight + 16.dp +
                         if (showInputButton) 56.dp else 0.dp
                     Modifier
@@ -3227,7 +3255,7 @@ fun DecryptScreen(state: DecryptUiState) {
         // Forward only: the name lookup and install run on
         // IO in the state (acceptPickedUris), generation-guarded.
         incomingUriState.value = null
-        state.acceptPickedUris(listOf(uri), R.string.incoming_unsupported)
+        state.acceptPickedUris(listOf(uri), R.string.single_pick_rejected_other)
     }
 }
 
@@ -3723,9 +3751,16 @@ private fun PreviewCard(
                                 )
                             }
                         } else if (unsupported) {
+                            // Decorative, like the game and archive
+                            // icons above: the tile's subtitle already
+                            // carries the verdict ("Not a supported
+                            // game or archive", "Not identified yet"),
+                            // so the X itself announces nothing --
+                            // least of all a verdict the subtitle
+                            // does not say.
                             Icon(
                                 imageVector = Icons.Filled.Cancel,
-                                contentDescription = stringResource(R.string.unsupported_file),
+                                contentDescription = null,
                                 tint = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -4155,9 +4190,17 @@ private fun HelpButton(contentDescription: String, onClick: () -> Unit) {
 }
 
 // The dialog every ? opens: its title, one paragraph per help
-// line, and the usual OK dismiss.
+// line, and the usual OK dismiss. With hangingIndent, a line
+// starting "• " is a bullet: the bullet stands alone and the
+// text after it wraps under itself, not under the bullet, at a
+// narrow width.
 @Composable
-private fun HelpDialog(title: String, help: List<String>, onDismiss: () -> Unit) {
+private fun HelpDialog(
+    title: String,
+    help: List<String>,
+    onDismiss: () -> Unit,
+    hangingIndent: Boolean = false,
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
@@ -4166,7 +4209,21 @@ private fun HelpDialog(title: String, help: List<String>, onDismiss: () -> Unit)
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                help.forEach { line ->
+                    if (hangingIndent && line.startsWith("• ")) {
+                        Row {
+                            Text("•", style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = line.substring(2),
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Text(line, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
             }
         },
     )
