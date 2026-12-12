@@ -292,9 +292,8 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
 
 // Heading string resource to generated asset name (app/build.gradle.kts)
 // for every vendored third-party text compiled into libcia3ds.so.
-// mbedTLS ships its short LICENSE pointer as an asset too, but the
-// Apache text below is the full license; libblz's GPL text is the
-// COPYING shown above.
+// mbedTLS's full Apache text is shown below; ndstool's and libblz's
+// GPL text is the COPYING shown above.
 private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_project_ctr to "Project_CTR-LICENSE",
     R.string.about_license_libyaml to "libyaml-LICENSE",
@@ -303,5 +302,4 @@ private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_libnintendo_n3ds to "libnintendo-n3ds-LICENSE",
     R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
     R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
-    R.string.about_license_ndstool to "ndstool-COPYING",
 )

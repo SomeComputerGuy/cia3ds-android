@@ -13,9 +13,10 @@ plugins {
 // so the flat assets cannot collide: Project_CTR's MIT text (the
 // makerom/LICENSE file covers ctrtool too), libyaml's, libfmt's,
 // libtoolchain's, libnintendo-n3ds's and libbroadon-es's MIT texts,
-// mbedTLS's Apache-2.0 pointer and full Apache text, and ndstool's
-// GPL-3.0 copy. libblz has no license file of its own (a GPL-3.0-or-later
-// header in blz.c); the root COPYING above is its full text.
+// and mbedTLS's full Apache text. ndstool's vendored COPYING is
+// identical to the root COPYING and libblz has no license file of its
+// own (a GPL-3.0-or-later header in blz.c), so the root COPYING is
+// the full GPL text for both and ships once, above.
 // The subclass only adds the output directory AGP's
 // addGeneratedSourceDirectory needs to wire: it sets this property to
 // build/generated/assets/syncLicenseAssets and makes the asset tasks
@@ -30,34 +31,29 @@ abstract class SyncLicenseAssets : Sync() {
     abstract val outputDir: DirectoryProperty
 }
 
+// Source file to asset name for every text above. Sync silently
+// skips a missing source, so fail configuration here instead of
+// shipping an APK without a notice after a re-vendor renames one.
+val licenseAssets = listOf(
+    rootProject.file("COPYING") to "COPYING",
+    rootProject.file("LICENSE") to "LICENSE",
+    rootProject.file("native/third_party/Project_CTR/makerom/LICENSE") to "Project_CTR-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/makerom/deps/libyaml/LICENSE") to "libyaml-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE.rst") to "libfmt-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libtoolchain/LICENSE") to "libtoolchain-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE") to "libnintendo-n3ds-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE") to "libbroadon-es-LICENSE",
+    rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt") to "mbedTLS-APACHE-2.0",
+)
+licenseAssets.forEach { (file, _) ->
+    require(file.isFile) { "license file not found: $file" }
+}
+
 val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
-    from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
-    from(rootProject.file("native/third_party/Project_CTR/makerom/LICENSE")) {
-        rename("LICENSE", "Project_CTR-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/makerom/deps/libyaml/LICENSE")) {
-        rename("LICENSE", "libyaml-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libfmt/LICENSE.rst")) {
-        rename("LICENSE.rst", "libfmt-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libtoolchain/LICENSE")) {
-        rename("LICENSE", "libtoolchain-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libnintendo-n3ds/LICENSE")) {
-        rename("LICENSE", "libnintendo-n3ds-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libbroadon-es/LICENSE")) {
-        rename("LICENSE", "libbroadon-es-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/LICENSE")) {
-        rename("LICENSE", "mbedTLS-LICENSE")
-    }
-    from(rootProject.file("native/third_party/Project_CTR/ctrtool/deps/libmbedtls/apache-2.0.txt")) {
-        rename("apache-2.0.txt", "mbedTLS-APACHE-2.0")
-    }
-    from(rootProject.file("native/third_party/ndstool/COPYING")) {
-        rename("COPYING", "ndstool-COPYING")
+    licenseAssets.forEach { (file, name) ->
+        from(file) {
+            rename(file.name, name)
+        }
     }
     into(outputDir)
 }
