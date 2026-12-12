@@ -1582,8 +1582,14 @@ fun DecryptScreen(state: DecryptUiState) {
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
-        val showNdsRow = if (isBatch) batchHasNds else state.isNds()
-        val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
+        // A refused archive scan has no entries to convert, so
+        // neither format row applies to it: without this the
+        // non-batch default below showed the 3DS row (and the tile
+        // its "0 files inside" subtitle) under the refusal text.
+        val archiveRefused = inputMode == InputMode.Archive && archiveScanRefusal != null
+        val showNdsRow = if (archiveRefused) false else if (isBatch) batchHasNds else state.isNds()
+        val showThreeDsRow =
+            if (archiveRefused) false else if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
         val useNdsForAction = !isBatch && showNdsRow
         // Every job needs the bound service; single jobs
         // run through it too. previewLoading gates the
@@ -1749,10 +1755,10 @@ fun DecryptScreen(state: DecryptUiState) {
             } else if (inputMode == InputMode.Archive) {
                 PreviewCard(
                     title = pickedArchiveName ?: "?",
-                    subtitle = if (archiveScanning) {
-                        stringResource(R.string.archive_scanning)
-                    } else {
-                        pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
+                    subtitle = when {
+                        archiveScanning -> stringResource(R.string.archive_scanning)
+                        archiveRefused -> ""
+                        else -> pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
                     icon = null,
                     reserveIconSlot = false,
