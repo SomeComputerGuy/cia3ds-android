@@ -97,6 +97,7 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
 import io.github.cia3ds.service.SkippedArchiveEntry
+import io.github.cia3ds.service.skippedArchiveEntryText
 import io.github.cia3ds.service.buildBatchItemsForDirect
 import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
@@ -106,6 +107,8 @@ import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveRefusal
+import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.ArchiveScan
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPickedName
@@ -195,8 +198,35 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // The staged-archive copy the scan needed to read this archive
     // (a pipe-backed 7z), 0 when it needed none: the single/batch
     // space charges ride it on the cache side (see SpaceCheck),
-    // once per job -- the first archive item carries it.
+    // once per job -- the service charges it when the first
+    // archive item actually reaches extraction.
     var archiveStagedBytes by mutableStateOf(0L)
+    // The one staged-copy session for this pick, owned here from
+    // its scan through batch prep's settle retry and handed into
+    // its service job on the archive items: one staged copy per
+    // pick, not per phase. Deleted (closed) when the pick is
+    // replaced/cleared (resetForNewInput) -- the job that took it
+    // closes it at job end, and this later close is a no-op -- or
+    // when a new scan supersedes it. Null between picks.
+    private var archiveSession: StagedArchiveSession? = null
+    // The pick's staged session, created on first use: the scan
+    // that starts a pick is its first use.
+    private fun archiveSessionOrCreate(): StagedArchiveSession =
+        archiveSession ?: StagedArchiveSession().also { archiveSession = it }
+
+    // What the space preflights still owe for this pick's stage:
+    // nothing while its session already holds the staged copy
+    // (its bytes are already out of the cache volume's free
+    // total, and the service charges it the same way), else the
+    // scan-time stage size it will have to make again.
+    private fun pendingArchiveStageBytes(): Long {
+        val uri = pickedArchiveUri ?: return 0L
+        return if ((archiveSession?.stagedBytesFor(uri) ?: 0L) > 0L) {
+            0L
+        } else {
+            archiveStagedBytes
+        }
+    }
     var multiPickEntries by mutableStateOf<List<MultiPickEntryInfo>>(emptyList())
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
@@ -226,6 +256,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // cached preview instead.
     var singlePreviewFetched by mutableStateOf(false)
     private var singleSniffJob: Job? = null
+    // The archive scan (and its single-entry retry): held like
+    // singleSniffJob so a reset/re-pick cancels the superseded
+    // scan instead of letting it stage and settle to completion
+    // beside its replacement (the generation guard alone only
+    // drops its result, not its work).
+    private var archiveScanJob: Job? = null
     var archiveGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
@@ -413,6 +449,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        archiveScanJob?.cancel()
+        archiveScanJob = null
+        // The pick's staged copy ends with the pick: a replaced
+        // archive's stage is deleted here, not left for the next
+        // scan's sweep (a job that took the session has already
+        // closed it; close is idempotent).
+        archiveSession?.close()
+        archiveSession = null
         singleFileUri = null
         singleFileName = null
         singleFileSize = -1L
@@ -548,7 +592,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
                         archiveUri, pickedArchiveName ?: "archive", entry.name, entry.index,
-                        entry.kind,
+                        entry.kind, session = archiveSession,
                     ),
                     output = outUri,
                     displayName = "${pickedArchiveName ?: "archive"} / $entryBase",
@@ -808,7 +852,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             spaceName.isCiaName(),
         )
         val fromArchive = inputMode == InputMode.Archive
-        val stagedArchiveBytes = if (fromArchive) archiveStagedBytes else 0L
+        val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
         val threeDsRomName = spaceName.isThreeDsRomName()
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
@@ -863,7 +907,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         val totalBytes = spaceCandidates.sumOf { it.second }
         val fromArchive = inputMode == InputMode.Archive
-        val stagedArchiveBytes = if (fromArchive) archiveStagedBytes else 0L
+        val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
@@ -917,10 +961,33 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startArchiveScan(uri: Uri, archiveName: String?) {
         val scanGeneration = inputGeneration
         archiveScanning = true
-        viewModelScope.launch {
+        // A superseded scan is cancelled, not just generation-
+        // dropped: it would otherwise keep staging/settling to
+        // completion beside its replacement (two staged copies,
+        // a spurious NotEnoughSpace between them). The cancelled
+        // scan's own finally is generation-guarded, so it cannot
+        // clear this scan's spinner either.
+        archiveScanJob?.cancel()
+        // This pick's one staged session, fresh for the new pick
+        // (resetForNewInput already closed any previous pick's;
+        // the close here covers a scan relaunched without a
+        // reset). The sweep inside the scan job below then takes
+        // whatever a process death left behind.
+        archiveSession?.close()
+        val session = archiveSessionOrCreate()
+        archiveScanJob = viewModelScope.launch {
             try {
                 val scan = withContext(Dispatchers.IO) {
-                    scanSettledArchive(appContext, uri, archiveName)
+                    // Orphaned archive temps from a process death
+                    // mid-scan/prep (a staged .stage and its entry
+                    // temps nothing else deletes), swept before
+                    // this scan stages afresh -- the job-start
+                    // sweep alone would leave them eating cache
+                    // across picks that never start a job. No job
+                    // or prep is live here (the input gates), and
+                    // the previous scan was cancelled above.
+                    sweepArchiveTmpDir(appContext)
+                    scanSettledArchive(appContext, uri, archiveName, session)
                 }
                 if (inputGeneration == scanGeneration) {
                     when (scan) {
@@ -1135,10 +1202,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val retryGeneration = inputGeneration
         archiveScanning = true
         archiveEntryRefusalText = null
-        viewModelScope.launch {
+        // Held in archiveScanJob like the scan itself: a reset
+        // cancels the retry too, and a relaunch replaces it.
+        archiveScanJob?.cancel()
+        val session = archiveSessionOrCreate()
+        archiveScanJob = viewModelScope.launch {
             try {
                 val settled = withContext(Dispatchers.IO) {
-                    settleArchiveEntryVerdictDetailed(appContext, archiveUri, pickedArchiveName, entry)
+                    settleArchiveEntryVerdictDetailed(appContext, archiveUri, pickedArchiveName, entry, session)
                 }
                 if (inputGeneration != retryGeneration) return@launch
                 val verdict = settled.verdict
@@ -1197,7 +1268,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
         val capturedGrouped = archiveGrouped
-        val capturedStagedBytes = archiveStagedBytes
+        // The pick's staged session, captured for prep's settle
+        // retry (prep does not close a caller session; dispatch
+        // hands it to the service job on the items).
+        val capturedSession = archiveSession
         // Check the service before preparation: prep creates
         // output files, so it must not run when there is no service
         // to hand the work to. The start button is disabled until
@@ -1236,7 +1310,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             ndsFormat = capturedNdsFormat,
                             archiveGrouped = capturedGrouped,
                             template = template,
-                            stagedArchiveBytes = capturedStagedBytes,
+                            session = capturedSession,
                         )
                     } else {
                         ArchiveBatchPrep(
@@ -1273,14 +1347,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // the rest of the batch dispatches.
                 archivePrepSkipped = prep.skipped
                 if (prep.skipped.isNotEmpty()) {
-                    prep.skipped.forEach { skipped ->
+                    // One count line plus the first few entries,
+                    // not a log line per skipped entry: a hostile
+                    // archive can skip entries by the thousand.
+                    Log.e(TAG, "ERR: batch prep skipped ${prep.skipped.size} archive entries")
+                    prep.skipped.take(ARCHIVE_PREP_SKIPPED_SHOWN_COUNT).forEach { skipped ->
                         Log.e(
                             TAG,
                             "ERR: batch prep skipped ${skipped.entryName}: " +
-                                archiveRefusalText(
-                                    appContext, skipped.reason,
-                                    skipped.neededBytes, skipped.limitBytes,
-                                ),
+                                skippedArchiveEntryText(appContext, skipped),
                         )
                     }
                 }
@@ -1673,9 +1748,9 @@ fun DecryptScreen(state: DecryptUiState) {
                 )
             }
             if (inputMode == InputMode.Archive) {
-                if (archiveScanning) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+                // No loose progress line above the tile: its
+                // scanning progress bar sits inside the tile
+                // (PreviewCard's scanning, below).
                 archiveScanRefusal?.let { refused ->
                     Text(
                         archiveRefusalText(
@@ -1693,13 +1768,27 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
                 if (archivePrepSkipped.isNotEmpty()) {
-                    Text(
-                        archivePrepSkipped.joinToString("\n") { skipped ->
-                            "${skipped.entryName}: " + archiveRefusalText(
-                                ctx, skipped.reason,
-                                skipped.neededBytes, skipped.limitBytes,
+                    // The first few skipped entries plus one
+                    // "+N more" line: a hostile archive can skip
+                    // entries by the thousand, and the tile must
+                    // not measure/draw one line per entry.
+                    val skippedLines = archivePrepSkipped
+                        .take(ARCHIVE_PREP_SKIPPED_SHOWN_COUNT)
+                        .map { skipped ->
+                            "${skipped.entryName}: " + skippedArchiveEntryText(ctx, skipped)
+                        } +
+                        if (archivePrepSkipped.size > ARCHIVE_PREP_SKIPPED_SHOWN_COUNT) {
+                            listOf(
+                                stringResource(
+                                    R.string.archive_prep_skipped_more,
+                                    archivePrepSkipped.size - ARCHIVE_PREP_SKIPPED_SHOWN_COUNT,
+                                ),
                             )
-                        },
+                        } else {
+                            emptyList()
+                        }
+                    Text(
+                        skippedLines.joinToString("\n"),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -1762,6 +1851,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     },
                     icon = null,
                     reserveIconSlot = false,
+                    scanning = archiveScanning,
                     clear = clear,
                 )
                 MetadataLine(metadata)
@@ -2523,6 +2613,10 @@ private fun PreviewCard(
     loading: Boolean = false,
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
+    // A scan progress bar along the tile's bottom edge, inside
+    // the card: the archive tile's scanning state, never a loose
+    // line above the tile.
+    scanning: Boolean = false,
     clear: ClearAction? = null,
 ) {
     // Wrapped once per distinct bitmap: asImageBitmap() per
@@ -2600,6 +2694,9 @@ private fun PreviewCard(
                     )
                 }
             }
+        }
+        if (scanning) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
     }
 }
@@ -2782,6 +2879,12 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val TAG = "cia3ds-ui"
+
+// How many prep-skipped entries the archive tile lists (and the
+// prep log names) before collapsing the rest into one "+N more"
+// line: an archive of up to MAX_ARCHIVE_ENTRIES corrupt entries
+// must not become thousands of lines of tile text.
+private const val ARCHIVE_PREP_SKIPPED_SHOWN_COUNT = 3
 
 // An output-format heading with a help button at its right edge: the
 // per-format explanations live in a dialog instead of under the chips.

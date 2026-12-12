@@ -68,8 +68,9 @@ const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 // The cache directory every archive temp lives in: extracted-entry
 // temps (one at a time per service item, deleted by their owner)
 // and the staged copy a pipe-backed 7z is scanned/extracted from
-// (held by one StagedArchiveSession per scan-settle session or
-// service job and deleted when that session/job ends).
+// (held by the one StagedArchiveSession a pick owns from its scan
+// through batch prep and into its service job, deleted when the
+// pick is replaced/cleared or the job ends).
 const val ARCHIVE_TMP_DIR_NAME = "cia3ds-archive-tmp"
 
 // One non-directory archive entry from a pick-time scan: its name,
@@ -299,7 +300,7 @@ internal suspend fun readArchiveHeadBytes(ctx: Context, uri: Uri, maxBytes: Int 
 // detected kind is stamped on every entry (see ArchiveEntryInfo)
 // so later extracts never re-read the head bytes; session, when
 // given, holds the one staged copy a pipe-backed archive needs
-// for the caller's whole scan-settle session instead of staging
+// for the caller's whole pick instead of staging
 // per call.
 suspend fun scanArchive(
     ctx: Context,
@@ -509,19 +510,28 @@ internal suspend fun settleArchiveEntryVerdictDetailed(
 // the verdict settles; only an entry whose settling sniff failed
 // (verdict still Unknown) keeps them, for the settling sniff's .cia
 // re-check at batch prep.
-suspend fun scanSettledArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveScan {
-    // One staged copy for the whole scan-settle session: a
-    // pipe-backed archive is staged once here and every settling
-    // extraction reuses it, instead of a fresh whole-archive copy
-    // per unsettled entry. Deleted when the session ends.
-    val session = StagedArchiveSession()
+suspend fun scanSettledArchive(
+    ctx: Context,
+    uri: Uri,
+    archiveName: String?,
+    session: StagedArchiveSession? = null,
+): ArchiveScan {
+    // One staged copy for the whole pick: the caller-owned session
+    // (when given) is staged once here and every settling
+    // extraction -- here, at batch prep's retry and in the service
+    // job -- reuses it, instead of a fresh whole-archive copy per
+    // phase. A caller-supplied session is NOT closed here: its
+    // owner deletes it when the pick is replaced/cleared or its
+    // job ends. With no session the scan owns a local one and
+    // closes it, as before.
+    val ownedSession = session ?: StagedArchiveSession()
     try {
-        return when (val scan = scanArchive(ctx, uri, archiveName, session)) {
+        return when (val scan = scanArchive(ctx, uri, archiveName, ownedSession)) {
             is ArchiveScan.Refused -> scan
             is ArchiveScan.Entries -> {
                 val out = mutableListOf<ArchiveEntryInfo>()
                 for (entry in scan.entries.filter { it.name.isSupportedInputName() }) {
-                    val verdict = settleArchiveEntryVerdict(ctx, uri, archiveName, entry, session)
+                    val verdict = settleArchiveEntryVerdict(ctx, uri, archiveName, entry, ownedSession)
                     out += ArchiveEntryInfo(
                         entry.name,
                         entry.size,
@@ -531,11 +541,19 @@ suspend fun scanSettledArchive(ctx: Context, uri: Uri, archiveName: String?): Ar
                         kind = entry.kind,
                     )
                 }
-                ArchiveScan.Entries(out, stagedArchiveBytes = scan.stagedArchiveBytes)
+                ArchiveScan.Entries(
+                    out,
+                    stagedArchiveBytes = maxOf(
+                        scan.stagedArchiveBytes,
+                        ownedSession.stagedBytesFor(uri),
+                    ),
+                )
             }
         }
     } finally {
-        session.close()
+        if (session == null) {
+            ownedSession.close()
+        }
     }
 }
 
@@ -548,18 +566,39 @@ internal sealed interface ArchiveStaging {
     data class Refused(val reason: ArchiveRefusal) : ArchiveStaging
 }
 
-// The one staged copy a pipe-backed archive needs per scan-settle
-// session or service job: stageArchiveToCache runs once per archive
-// uri (a refusal is memoized with it, so a dozen entries never
+// The one staged copy a pipe-backed archive needs for one pick:
+// owned by the caller from its scan through batch prep's settle
+// retry and handed into the service job (on the job's archive
+// items), so the archive is copied to cache once per pick, not
+// once per phase. stageArchiveToCache runs once per archive uri
+// (a refusal is memoized with it, so a dozen entries never
 // re-copy or re-refuse the same archive), every scan/extract in
-// the session reads the same staged file, and close() deletes it
-// when the session or job ends. With no session the readers stage
-// for the one call and delete in their own finally, as before.
+// the pick reads the same staged file, and close() deletes it
+// when the pick is replaced/cleared or the job ends. close() is
+// idempotent (the pick still holds the reference after its job
+// has closed it, and resets after that must stay harmless). With
+// no session the readers stage for the one call and delete in
+// their own finally, as before.
 class StagedArchiveSession {
     private val byUri = mutableMapOf<String, ArchiveStaging>()
 
     internal suspend fun stageFor(ctx: Context, uri: Uri): ArchiveStaging =
         byUri.getOrPut(uri.toString()) { stageArchiveToCache(ctx, uri) }
+
+    // The staged copy's length for this uri, 0 when this session
+    // holds none for it (never staged, staging refused, or already
+    // closed): the service's cue that the job's stage does not
+    // exist yet and still has to be charged for, and batch prep's
+    // anticipatory charge for a stage the settle retry just made.
+    internal fun stagedBytesFor(uri: Uri): Long =
+        (byUri[uri.toString()] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
+
+    // The staged files this session currently holds, for a sweep
+    // that must spare a live stage (the service job's start sweep
+    // would otherwise delete the pick's stage from under the
+    // session that is about to read it).
+    internal fun stagedFiles(): Set<File> =
+        byUri.values.filterIsInstance<ArchiveStaging.Staged>().map { it.file }.toSet()
 
     internal fun close() {
         byUri.values.forEach { staging ->
@@ -571,6 +610,25 @@ class StagedArchiveSession {
     }
 }
 
+// Deletes every archive temp (staged copies and entry temps) left
+// in ARCHIVE_TMP_DIR_NAME. The session that owned a live stage
+// deletes it in close() and entry temps in their owners' finally,
+// so anything still here at a sweep is orphaned by a process
+// death mid-scan/prep/job -- files nothing else will ever delete,
+// occupying cache across picks. Swept when a new archive scan
+// starts (the input gates guarantee no job or prep is live then,
+// and cancelling the previous scan first makes it race-free) and
+// again at service job start as the backstop.
+internal fun sweepArchiveTmpDir(ctx: Context, spare: Set<File> = emptySet()) {
+    val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
+    val sparedPaths = spare.map { it.absolutePath }.toSet()
+    tmpRoot.listFiles()?.forEach { file ->
+        if (file.absolutePath !in sparedPaths) {
+            runCatching { file.delete() }
+        }
+    }
+}
+
 // A pipe-backed archive a reader can only serve with seek (7z) is
 // staged to one cache file for the duration of the single call that
 // asked: copied under ARCHIVE_TMP_DIR_NAME and deleted by the
@@ -579,7 +637,11 @@ class StagedArchiveSession {
 // providers that hand out pipes commonly report no size, so the
 // reported-size check alone would let the copy fill the volume --
 // and a copy that does not fit refuses NotEnoughSpace instead of
-// reading as a generic unreadable archive. CancellationException
+// reading as a generic unreadable archive. The cap is checked
+// before each chunk is written (a chunk crossing it would fail
+// ENOSPC inside the write instead), and an ENOSPC write anyway
+// (the volume shrank after the measurement) maps to the same
+// refusal. CancellationException
 // propagates (and the partial stage is deleted first).
 internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging {
     val tmpRoot = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME)
@@ -605,16 +667,21 @@ internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging
                     currentCoroutineContext().ensureActive()
                     val read = stream.read(buf)
                     if (read <= 0) break
-                    out.write(buf, 0, read)
-                    written += read
-                    if (written > capBytes) {
+                    // Refuse before writing a chunk that would
+                    // cross the cap: a write past the free space
+                    // measured at the start fails ENOSPC inside
+                    // write itself, before any post-write check
+                    // could run -- and read as Unreadable.
+                    if (written + read > capBytes) {
                         runCatching { stage.delete() }
                         Log.w(
                             TAG,
-                            "archive staging refused: exceeded $capBytes free bytes in cache",
+                            "archive staging refused: needs more than $capBytes free bytes in cache",
                         )
                         return ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
                     }
+                    out.write(buf, 0, read)
+                    written += read
                 }
             }
         }
@@ -624,9 +691,28 @@ internal suspend fun stageArchiveToCache(ctx: Context, uri: Uri): ArchiveStaging
         throw t
     } catch (t: Throwable) {
         runCatching { stage.delete() }
-        Log.w(TAG, "archive staging failed", t)
-        ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
+        // Free space can still shrink between the measurement at
+        // the start and a write (another app, a concurrent temp):
+        // a write that then fails ENOSPC is the same not-enough-
+        // space refusal, never a generic Unreadable.
+        if (isNoSpaceError(t)) {
+            Log.w(TAG, "archive staging refused: cache volume full", t)
+            ArchiveStaging.Refused(ArchiveRefusal.NotEnoughSpace)
+        } else {
+            Log.w(TAG, "archive staging failed", t)
+            ArchiveStaging.Refused(ArchiveRefusal.Unreadable)
+        }
     }
 }
+
+// Whether this failure is the cache volume filling up (ENOSPC from
+// a write): the errno text at any depth of the cause chain, since
+// providers and streams wrap it differently.
+private fun isNoSpaceError(t: Throwable): Boolean =
+    generateSequence(t as Throwable?) { it.cause }.any { cause ->
+        val message = cause.message ?: return@any false
+        message.contains("ENOSPC", ignoreCase = true) ||
+            message.contains("No space left", ignoreCase = true)
+    }
 
 private const val TAG = "cia3ds-archive"

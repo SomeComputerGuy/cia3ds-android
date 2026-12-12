@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import io.github.cia3ds.R
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.NdsOutputFormat
@@ -14,6 +15,8 @@ import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveRefusal
+import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.archiveGroupedBaseName
@@ -185,13 +188,24 @@ private fun createBatchOutputFile(
 // (sanitised) entry name and the plain refusal that stopped its
 // settling extraction -- shown to the user with the batch's other
 // news instead of only a logcat line. A settling sniff that merely
-// failed (no extraction refusal) rides as Unreadable.
+// failed (no extraction refusal) rides as Unreadable. An entry
+// whose output file could not be created carries its plain reason
+// in plainReason instead (reason stays Unreadable unused): output
+// creation is not an archive refusal, and the entry must still be
+// reported rather than dropped silently.
 data class SkippedArchiveEntry(
     val entryName: String,
     val reason: ArchiveRefusal,
     val neededBytes: Long = 0L,
     val limitBytes: Long = 0L,
+    val plainReason: String? = null,
 )
+
+// The one plain text for a skipped entry: its recorded plain
+// reason when it carries one, else its archive refusal's message.
+fun skippedArchiveEntryText(ctx: Context, skipped: SkippedArchiveEntry): String =
+    skipped.plainReason
+        ?: archiveRefusalText(ctx, skipped.reason, skipped.neededBytes, skipped.limitBytes)
 
 // Batch prep for an archive: the items created, and the entries
 // skipped with their reasons (see SkippedArchiveEntry).
@@ -225,11 +239,18 @@ suspend fun buildBatchItemsForArchive(
     ndsFormat: NdsOutputFormat,
     archiveGrouped: Boolean,
     template: String,
-    stagedArchiveBytes: Long = 0L,
+    session: StagedArchiveSession? = null,
 ): ArchiveBatchPrep {
     val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
+    // The pick's one staged copy: the caller's session settles
+    // this prep's retries off the same stage its scan made, and
+    // rides on the created items into the service job. A
+    // caller-supplied session is not closed here (its owner
+    // deletes it with the pick / at job end); a local one serves
+    // this prep alone and is closed below.
+    val ownedSession = session ?: StagedArchiveSession()
     try {
         val targetDir: DocumentFile = if (archiveGrouped) {
             // Reuse an existing grouped folder found in the same
@@ -284,7 +305,7 @@ suspend fun buildBatchItemsForArchive(
             // caller can show it instead of silently dropping it.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry)
+                val settled = settleArchiveEntryVerdictDetailed(ctx, archiveUri, archiveName, entry, ownedSession)
                 verdict = settled.verdict
                 if (verdict == NdsVerdict.Unknown) {
                     skipped += SkippedArchiveEntry(
@@ -305,12 +326,25 @@ suspend fun buildBatchItemsForArchive(
                 template = template,
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
-            ) ?: continue
+            )
+            if (outFile == null) {
+                // Output creation refused (a bad templated name
+                // or a provider error): report the entry like
+                // every other skipped entry instead of dropping
+                // it from the batch and its counts silently.
+                skipped += SkippedArchiveEntry(
+                    entryName = entry.name,
+                    reason = ArchiveRefusal.Unreadable,
+                    plainReason = ctx.getString(R.string.archive_prep_output_failed),
+                )
+                continue
+            }
             createdFiles += outFile
             out.add(
                 BatchItem(
                     source = BatchSource.ArchiveEntry(
                         archiveUri, archiveName, entryName, entry.index, entry.kind,
+                        session = ownedSession,
                     ),
                     output = outFile.uri,
                     displayName = "$archiveName / $entryFileName",
@@ -318,12 +352,17 @@ suspend fun buildBatchItemsForArchive(
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
                     isThreeDsRom = entryName.isThreeDsRomName(),
-                    // The staged archive copy is charged once per
-                    // job, not per item: the first created item
-                    // carries it and the service's pre-extract check
-                    // gates the job's one stage on it (see
-                    // StagedArchiveSession in the service).
-                    stagedArchiveBytes = if (out.isEmpty()) stagedArchiveBytes else 0L,
+                    // Every archive item carries the job's one
+                    // staged-copy charge (the stage this prep's
+                    // settle may have just made, or the pick scan
+                    // made before it): the service charges it on
+                    // the first archive item that actually reaches
+                    // extraction and clears it once its session
+                    // holds the stage -- a positional stamp on the
+                    // first created item would lose the charge
+                    // entirely when that item failed its
+                    // pre-extract space check before extracting.
+                    stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
                 )
             )
         }
@@ -332,6 +371,10 @@ suspend fun buildBatchItemsForArchive(
         createdFiles.forEach { runCatching { it.delete() } }
         createdDir?.let { runCatching { it.delete() } }
         throw t
+    } finally {
+        if (session == null) {
+            ownedSession.close()
+        }
     }
 }
 

@@ -31,6 +31,7 @@ import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
 import io.github.cia3ds.util.StagedArchiveSession
+import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.inputExtensionOf
@@ -196,6 +197,23 @@ class DecryptionService : Service() {
         val completedCount = AtomicInteger(0)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val thisJob = coroutineContext[Job]!!
+            // The job's one staged archive copy: the pick's own
+            // session when its items carry one (the stage its scan
+            // and prep already made, deleted here at job end --
+            // the pick's later close on reset is then a no-op),
+            // else a fresh one for this job alone.
+            val stagedSession = (items.firstNotNullOfOrNull { item ->
+                (item.source as? BatchSource.ArchiveEntry)?.session
+            }) ?: StagedArchiveSession()
+            // The job's pending staged-copy charge, held here: an
+            // archive item that passes its pre-extract check with
+            // the charge still pending consumes it (its extraction
+            // then stages, or finds the pick's stage already made);
+            // one that fails that check before extracting -- or an
+            // extract that fails before any stage exists -- leaves
+            // it pending for the next archive item, instead of a
+            // prep-time stamp on the first created item losing it.
+            var pendingStagedBytes = 0L
             val engine = try {
                 Cia3ds.get(this@DecryptionService)
             } catch (t: Throwable) {
@@ -219,6 +237,10 @@ class DecryptionService : Service() {
                 stopForegroundCompat()
                 postDoneNotification(failedResults)
                 stopSelf()
+                // The job ends here without running: its staged
+                // copy ends with it (the pick's own close on a
+                // later reset is then a no-op).
+                stagedSession.close()
                 return@launch
             }
             val tmpRoot = cacheDir.resolve("cia3ds-archive-tmp").apply { mkdirs() }
@@ -227,8 +249,13 @@ class DecryptionService : Service() {
             // stale here: startBatch's guards mean no batch or
             // native job is active, and pick-time entry temps are
             // deleted by their own finally before the batch they
-            // feed can start.
-            tmpRoot.listFiles()?.forEach { runCatching { it.delete() } }
+            // feed can start. The one exception spared is this
+            // job's own staged copy when the pick handed its
+            // session in: the stage is live, not orphaned. (A new
+            // archive scan sweeps the same dir at pick time; this
+            // is the backstop for a job started from a pick whose
+            // process died after the scan.)
+            sweepArchiveTmpDir(this@DecryptionService, stagedSession.stagedFiles())
             val results = mutableListOf<BatchResult>()
             var failed = 0
             val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
@@ -257,13 +284,11 @@ class DecryptionService : Service() {
             _batchLog.value = batchLog
             LogStream.start(this@DecryptionService)
             LogStream.append("== batch start: ${items.size} item(s) ==")
-            // The job's one staged archive copy (see
-            // StagedArchiveSession): a pipe-backed archive is
-            // staged once for the whole job and every item's
-            // extraction reads it, instead of a fresh whole-archive
-            // copy per item. Deleted in the finally below, on every
-            // exit including cancellation.
-            val stagedSession = StagedArchiveSession()
+            // The job's one staged archive copy (stagedSession,
+            // above): a pipe-backed archive is staged once for
+            // the pick and every extraction reads it, instead of
+            // a fresh whole-archive copy per item. Deleted in the
+            // finally below, on every exit including cancellation.
             try {
                 items.forEachIndexed { index, item ->
                     ensureActive()
@@ -337,12 +362,13 @@ class DecryptionService : Service() {
                     // fromArchive only at the pre-extract charge:
                     // once the temp exists its bytes are already out
                     // of the free total. The staged copy a
-                    // pipe-backed archive needed at scan time also
-                    // rides that pre-extract charge, on the job's
-                    // first archive item only (item's
-                    // stagedArchiveBytes, stamped by batch prep):
-                    // the stage is made once per job (see
-                    // stagedSession) and charged once.
+                    // pipe-backed archive needed also rides that
+                    // pre-extract charge, as the job's pending
+                    // charge (pendingStagedBytes): charged on the
+                    // first archive item that actually reaches
+                    // extraction, cleared once the session holds
+                    // the stage, and carried over items that fail
+                    // before extracting.
                     fun spaceCharge(
                         verdict: NdsVerdict,
                         fromArchive: Boolean,
@@ -394,8 +420,9 @@ class DecryptionService : Service() {
                                 // Charge the full archive peak (the
                                 // extracted temp in cache included,
                                 // as the UI's peak preflight does,
-                                // plus any staged-archive copy the
-                                // scan needed) before writing any of
+                                // plus the job's pending staged-copy
+                                // charge while its session holds no
+                                // stage yet) before writing any of
                                 // it. The temp
                                 // lands in cache, so without this a
                                 // job started past a low-space
@@ -403,9 +430,22 @@ class DecryptionService : Service() {
                                 // the disk filled -- would write
                                 // gigabytes into cache until ENOSPC
                                 // and report only a generic extract
-                                // failure.
+                                // failure. A session already holding
+                                // the stage (the pick staged it)
+                                // needs no charge: its bytes are
+                                // already out of the free total.
+                                pendingStagedBytes = maxOf(
+                                    pendingStagedBytes,
+                                    item.stagedArchiveBytes,
+                                )
+                                val stagedCharge =
+                                    if (stagedSession.stagedBytesFor(src.archiveUri) > 0L) {
+                                        0L
+                                    } else {
+                                        pendingStagedBytes
+                                    }
                                 val (preExtractCacheBytes, preExtractDestBytes) =
-                                    spaceCharge(item.verdict, fromArchive = true, stagedArchiveBytes = item.stagedArchiveBytes)
+                                    spaceCharge(item.verdict, fromArchive = true, stagedArchiveBytes = stagedCharge)
                                 val preExtractLow = checkSpace(
                                     preExtractCacheBytes,
                                     preExtractDestBytes,
@@ -424,6 +464,14 @@ class DecryptionService : Service() {
                                     src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
                                     kind = src.kind, session = stagedSession,
                                 )
+                                // The stage now exists: the pending
+                                // charge is spent. An extract that
+                                // failed before staging anything
+                                // leaves it pending for the next
+                                // archive item.
+                                if (stagedSession.stagedBytesFor(src.archiveUri) > 0L) {
+                                    pendingStagedBytes = 0L
+                                }
                                 // Take ownership of the temp before
                                 // the next cancellation point: a
                                 // cancel during extraction deletes
@@ -1003,12 +1051,12 @@ data class BatchItem(
     val isCia: Boolean = false,
     val isThreeDsRom: Boolean = false,
     // The staged archive copy's bytes when reading this job's
-    // archive needed one at scan time (a pipe-backed 7z), else 0:
-    // charged on the cache side of the pre-extract space check
-    // only (see runItem), where the stage could occupy cache again
-    // during extraction. Stamped on the job's first archive item
-    // only (batch prep): the stage is made and charged once per
-    // job, not per item.
+    // archive needed one at scan/prep time (a pipe-backed 7z),
+    // else 0: every archive item carries it as the job's pending
+    // charge source, and the service charges it on the first
+    // archive item that actually reaches extraction (see
+    // runItem), clearing it once the job's session holds the
+    // stage. Charged once per job, not per item.
     val stagedArchiveBytes: Long = 0L,
 )
 
@@ -1018,13 +1066,17 @@ sealed interface BatchSource {
     // name derives a raw single-file entry's name), with the entry's
     // scan name and its index among the archive's non-directory
     // entries, and the reader kind the scan detected (null when no
-    // scan stamped one: detected again at extract time).
+    // scan stamped one: detected again at extract time). session
+    // is the pick's one staged-copy session, handed to the job so
+    // its extractions reuse the stage the scan/prep made (null
+    // when no pick session exists: the job stages its own).
     data class ArchiveEntry(
         val archiveUri: Uri,
         val archiveName: String,
         val entryName: String,
         val entryIndex: Int,
         val kind: ArchiveKind? = null,
+        val session: StagedArchiveSession? = null,
     ) : BatchSource
 }
 
