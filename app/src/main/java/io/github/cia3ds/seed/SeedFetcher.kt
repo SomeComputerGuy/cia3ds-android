@@ -149,13 +149,14 @@ class SeedFetcher(private val appCtx: Context) {
             ?: return true
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
-        // INTERNET alone is not reachability: a captive portal (or
-        // a radio with no upstream) advertises it while every
-        // request stalls to its timeout. VALIDATED is the system's
-        // own proof the network reaches the internet; without it
-        // the bundled seeddb is the answer, immediately.
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        // VALIDATED would also require Android's probe of
+        // connectivitycheck.gstatic.com to succeed, which fails on
+        // networks that block Google but reach the CDN. The 5 s
+        // connect/read timeouts above plus breaking after the first
+        // IOException bound a dead or captive network to one short
+        // attempt, so INTERNET alone is enough here; no active
+        // network or no INTERNET capability still means offline.
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     private fun cdnSocketFactory(): SSLSocketFactory? {
