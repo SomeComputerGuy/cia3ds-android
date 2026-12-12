@@ -21,5 +21,5 @@
 
 # CiaProfileResult is constructed and filled from native code too
 # (nativeCiaProfile: FindClass + no-arg ctor + GetFieldID
-# titleId/kind/version/alreadyDecrypted/isNcsd).
+# kind/alreadyDecrypted/isNcsd).
 -keep class io.github.cia3ds.jni.Cia3ds$CiaProfileResult { *; }

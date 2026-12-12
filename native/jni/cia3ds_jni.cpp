@@ -490,6 +490,29 @@ const char *kind_to_suffix(CiaKind k) {
     }
 }
 
+/* Fill the sniff fields PreviewResult and CiaProfileResult share
+ * (kind, alreadyDecrypted, isNcsd) from one sniff: nativePreview
+ * and nativeCiaProfile both build their result objects this way,
+ * so the field ids are looked up (and null-checked) exactly once
+ * here instead of in two copies that drift apart. */
+void fill_sniff_fields(JNIEnv *env, jclass cls, jobject result,
+                       const SniffedMetadata &sniffed, CiaKind kind) {
+    jfieldID fk = env->GetFieldID(cls, "kind", "Ljava/lang/String;");
+    if (fk) {
+        jstring js = env->NewStringUTF(kind_to_suffix(kind));
+        env->SetObjectField(result, fk, js);
+        env->DeleteLocalRef(js);
+    }
+    if (sniffed.already_decrypted) {
+        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
+        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+    }
+    if (sniffed.is_3ds) {
+        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
+        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
+    }
+}
+
 constexpr size_t kSmdhSize       = 0x36C0;
 constexpr size_t kSmdhTitleBase  = 0x08;
 constexpr size_t kSmdhTitleStride = 0x200;
@@ -1335,22 +1358,15 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
     auto set_string = [&](const char *field, const std::string &val) {
         jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
+        if (!f) return;
         jstring js = env->NewStringUTF(val.c_str());
         env->SetObjectField(result, f, js);
         env->DeleteLocalRef(js);
     };
     set_string("name", parsed ? name : std::string());
     set_string("titleId", sniffed.title_id);
-    set_string("kind", kind_to_suffix(kind));
     set_string("version", sniffed.title_version.empty() ? "0" : sniffed.title_version);
-    if (sniffed.already_decrypted) {
-        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
-        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
-    }
-    if (sniffed.is_3ds) {
-        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
-        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
-    }
+    fill_sniff_fields(env, cls, result, sniffed, kind);
 
     if (parsed && icon.size() == (size_t)kIconDim * kIconDim * 4) {
         jbyteArray arr = env->NewByteArray((jsize)icon.size());
@@ -1364,7 +1380,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
 
 /* The header-only 3DS profile behind the already-decrypted
  * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
- * alone -- title, kind, decrypted state, NCSD-or-CIA -- with no
+ * alone -- kind, decrypted state, NCSD-or-CIA -- with no
  * staging copy, ctrtool run or seed fetch, so deciding a skip
  * never pays for the pipeline it skips. Null when the sniff
  * cannot settle (a pipe fd cannot be pread, or the file is not
@@ -1393,26 +1409,7 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
     jobject result = env->NewObject(cls, ctor);
     if (!result) return nullptr;
 
-    auto set_string = [&](const char *field, const std::string &val) {
-        jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
-        if (!f) return;
-        jstring js = env->NewStringUTF(val.c_str());
-        env->SetObjectField(result, f, js);
-        env->DeleteLocalRef(js);
-    };
-    set_string("titleId", sniffed.title_id);
-    set_string("kind", kind_to_suffix(kind));
-    set_string("version",
-               sniffed.title_version.empty() ? std::string("0")
-                                             : sniffed.title_version);
-    if (sniffed.already_decrypted) {
-        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
-        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
-    }
-    if (sniffed.is_3ds) {
-        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
-        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
-    }
+    fill_sniff_fields(env, cls, result, sniffed, kind);
     return result;
 }
 

@@ -89,6 +89,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.CiaProfile
+import io.github.cia3ds.jni.CiaProfileAttempt
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.GamePreview
@@ -122,7 +123,6 @@ import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
-import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.multiPickSplit
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.scanSettledZip
@@ -573,6 +573,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun isNds(): Boolean = effectiveNdsVerdict() is NdsVerdict.Nds
 
+    // The profile fields of a fetched preview, as the header-only
+    // CiaProfile the already-decrypted decision and the batch
+    // items carry: the preview already sniffed this file, so its
+    // profile is handed along instead of sniffing the same uri
+    // again downstream.
+    private fun GamePreview.toCiaProfile(): CiaProfile = CiaProfile(
+        kind = kind,
+        alreadyDecrypted = alreadyDecrypted,
+        isNcsd = isNcsd,
+    )
+
     // The single-file already-decrypted decision on what the
     // pick-time sniff/preview already settled: an NDS verdict
     // carrying its info decides directly; a 3DS single file
@@ -588,15 +599,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             else -> singleFileName
         } ?: return false
         val profile = if (inputMode == InputMode.SingleFile) {
-            gamePreview?.let { p ->
-                CiaProfile(
-                    titleId = p.titleId,
-                    kind = p.kind,
-                    version = p.version,
-                    alreadyDecrypted = p.alreadyDecrypted,
-                    isNcsd = p.isNcsd,
-                )
-            }
+            gamePreview?.toCiaProfile()
         } else {
             null
         }
@@ -679,7 +682,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     inputSizeBytes = inputBytes,
                     verdict = ndsVerdict,
                     isCia = name.isCiaName(),
-                    isThreeDsRom = name.isThreeDsRomName(),
+                    // The fetched preview's profile when one
+                    // exists: preview already sniffed this file,
+                    // so the service decides the no-op from it
+                    // instead of sniffing the same uri again. No
+                    // preview fetched (or none settled) is
+                    // NotTried, and the service sniffs once.
+                    ciaProfile = gamePreview?.let {
+                        CiaProfileAttempt.Settled(it.toCiaProfile())
+                    } ?: CiaProfileAttempt.NotTried,
                 )
             }
             InputMode.Zip -> {
@@ -697,7 +708,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // authoritatively only for a prefix-settled one.
                     verdict = entry.verdict,
                     isCia = entry.name.isCiaName(),
-                    isThreeDsRom = entry.name.isThreeDsRomName(),
                 )
             }
             InputMode.MultiPick -> return
@@ -941,7 +951,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         )
         val fromZip = inputMode == InputMode.Zip
         val singleUri = singleFileUri
-        val threeDsRomName = spaceName.isThreeDsRomName()
         // Snapshot both formats at the tap, like PreparedBatch
         // already did: the pending events carry them to dispatch,
         // so a chip change while the check (or the wait for a
@@ -949,7 +958,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // the preflight never charged for.
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
-        val useNcsdRebuild = capturedFormat.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
@@ -959,15 +967,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // A zip entry's extracted temp is charged as
                     // zipTemp; a direct file is charged for the
                     // staged copy only when its fd kind forces the
-                    // native side to stage it (pipe/streaming).
-                    needsStaging = if (fromZip) {
-                        false
-                    } else {
+                    // native side to stage it (pipe/streaming) --
+                    // and only when this charge would use it: the
+                    // multiplier ignores staging for NDS/TWL (and
+                    // under zipTemp), so an NDS/TWL or zip input
+                    // never pays for the probe.
+                    needsStaging = if (!fromZip && !spaceIsNds && !spaceIsTwlCia) {
                         singleUri?.let { inputNeedsStaging(appContext, it) } ?: false
+                    } else {
+                        false
                     },
                     zipTemp = fromZip,
-                    threeDsRomName = threeDsRomName,
-                    useNcsdRebuild = useNcsdRebuild,
                 )
                 resolveSpaceVolumes(appContext, outUri)
                     .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
@@ -1036,7 +1046,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // Format snapshot at the tap, as in onSingleOutputPicked.
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
-        val useNcsdRebuild = capturedFormat.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 // Items run one at a time, so the upfront need is
@@ -1056,15 +1065,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // prep creates no output for it and the
                     // service will not run it.
                     val candProfile = cand.uri?.let { multiPickPreviews[it] }
-                        ?.let { p ->
-                            CiaProfile(
-                                titleId = p.titleId,
-                                kind = p.kind,
-                                version = p.version,
-                                alreadyDecrypted = p.alreadyDecrypted,
-                                isNcsd = p.isNcsd,
-                            )
-                        }
+                        ?.toCiaProfile()
                     if (alreadyDecryptedNoOp(
                             cand.verdict, cand.name, format, ndsFormat, candProfile,
                         )
@@ -1079,12 +1080,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         cand.size,
                         isNds = entryIsNds,
                         isTwlCia = entryIsTwlCia,
-                        needsStaging = cand.uri?.let {
-                            inputNeedsStaging(appContext, it)
-                        } ?: false,
+                        // Probed only when this charge would use
+                        // it: the multiplier ignores staging for
+                        // NDS/TWL (and under zipTemp, where a zip
+                        // candidate carries no uri anyway), so
+                        // those candidates never pay for the probe.
+                        needsStaging = if (!entryIsNds && !entryIsTwlCia) {
+                            cand.uri?.let {
+                                inputNeedsStaging(appContext, it)
+                            } ?: false
+                        } else {
+                            false
+                        },
                         zipTemp = fromZip,
-                        threeDsRomName = cand.name.isThreeDsRomName(),
-                        useNcsdRebuild = useNcsdRebuild,
                     )
                     peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
                     peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
@@ -1367,7 +1375,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             null
         }
         val multiSnapshot = if (inputMode == InputMode.MultiPick) {
-            multiPickEntries.toList()
+            // Hand prep the profile each tile preview already
+            // settled, where one fetched: prep decides its no-op
+            // from it instead of sniffing the same uri again, and
+            // the settled attempt rides on to the BatchItem so the
+            // service does not sniff it a third time either. An
+            // entry whose preview never fetched (or settled null)
+            // stays NotTried and prep sniffs it, as before.
+            multiPickEntries.map { entry ->
+                val preview = multiPickPreviews[entry.uri]
+                if (preview != null) {
+                    entry.copy(
+                        ciaProfile = CiaProfileAttempt.Settled(preview.toCiaProfile())
+                    )
+                } else {
+                    entry
+                }
+            }
         } else {
             null
         }
