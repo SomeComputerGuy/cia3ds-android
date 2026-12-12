@@ -3,9 +3,6 @@ package io.github.cia3ds.util
 import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import io.github.cia3ds.jni.Cia3ds
-import io.github.cia3ds.jni.NdsSniffResult
-import io.github.cia3ds.jni.NdsVerdict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,45 +13,44 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
-// Leading bytes of a .cia entry kept during the pick-time scan for
-// the DSiWare test: the CIA header, cert chain and ticket plus the
-// TMD title id (tmd_off + sig size + 0x0C, title id 8 bytes --
-// native sniff_cia_twl_prefix) fit well inside this for ordinary
-// cert chains, which are a few KiB; a prefix that does not settle it
-// falls back to the full sniff of the extracted entry. The prefix is
-// dropped once the entry's verdict settles (see scanSettledZip); only
-// an unsettled entry keeps its bytes for a later re-check.
-const val CIA_PREFIX_BYTES = 16 * 1024
+// The zip reader behind Archives: today's zip code, behaviour
+// unchanged for readable zips, plus the two refusals a readable
+// scan must not fold into an empty or partial index -- an encrypted
+// entry (ArchiveRefusal.Encrypted) and an entry whose compression
+// method java.util.zip cannot read (ArchiveRefusal.Unsupported,
+// e.g. Deflate64, LZMA/bzip2/zstd-in-zip, AES). Those surface from
+// the scan entry points as a ZipScanRefusal, which scanZipArchive
+// folds into ArchiveScan.Refused; every other corrupt-entry
+// behaviour (partial index on the streaming fallback, central
+// directory first) is the old one.
 
-// Leading bytes of a plain-ROM (.nds/.dsi/.srl) entry kept for the
-// header-only ROM test: the logo CRC and unitcode the sniff checks
-// first live inside the first 0x160 bytes (native nds_core.h).
-const val NDS_HEADER_PREFIX_BYTES = 0x160
+// A zip scan refused for one of the two reasons above, carrying
+// the refusal Archives reports. Raised inside the streaming and
+// seekable scans alike so neither path can read a refused archive
+// as merely empty.
+internal class ZipScanRefusal(val refusal: ArchiveRefusal) : Exception(refusal.name)
 
-// One non-directory zip entry from a pick-time scan: its name, its
-// uncompressed size in bytes (from the central directory on the
-// seekable path, counted while streaming on the fallback path, so
-// entries whose local header carries no size still report their true
-// size), its index among the archive's non-directory entries in scan
-// order -- the identity extraction uses, so entries with duplicate
-// names stay distinct and entries the UI filters out keep the index
-// extraction counts to -- and, for .cia entries CIA_PREFIX_BYTES of
-// leading bytes, for plain-ROM entries NDS_HEADER_PREFIX_BYTES,
-// otherwise null. verdict is the classification the pick-time settle
-// stamps on the entry (see scanSettledZip); the raw scan leaves it
-// Unknown, as does any prefix that settles nothing. The index keeps
-// the prefix bytes only while the verdict is Unknown, for the
-// settling sniff's re-check.
-class ZipEntryInfo(
-    val name: String,
-    val size: Long,
-    val index: Int,
-    val prefix: ByteArray? = null,
-    val verdict: NdsVerdict = NdsVerdict.Unknown,
-)
+// Which refusal a zip reader failure is, by the reader's own error
+// text where the failure is not already typed: an encrypted entry
+// or an unreadable compression method, and null for anything else
+// (the old partial-index behaviour on a corrupt entry stands then).
+// The reader is the platform's own, so its messages are the stable
+// signal available; the method check in the scans catches the
+// unsupported-method case before any data is read, and the
+// encrypted case is the one message that survives.
+internal fun zipRefusalForMessage(message: String?): ArchiveRefusal? {
+    val text = message?.lowercase() ?: return null
+    return when {
+        "encrypt" in text -> ArchiveRefusal.Encrypted
+        "compression" in text || "method" in text -> ArchiveRefusal.Unsupported
+        else -> null
+    }
+}
 
 // A ZipFile over a seekable SAF descriptor, with the descriptor kept
 // open for its lifetime. ZipFile needs a real file; /proc/self/fd/<fd>
@@ -89,13 +85,7 @@ private fun openSeekableZip(ctx: Context, uri: Uri): SeekableZip? {
     }
 }
 
-private fun keepBytesFor(entryName: String): Int = when {
-    entryName.isCiaName() -> CIA_PREFIX_BYTES
-    entryName.isNdsRomName() -> NDS_HEADER_PREFIX_BYTES
-    else -> 0
-}
-
-private suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
+internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArray {
     val buf = ByteArrayOutputStream()
     val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
     var remaining = keepBytes
@@ -113,14 +103,17 @@ private suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteArr
 // read through (ZipInputStream must decompress-skip skipped entries
 // anyway) so sizes are counted, not taken from local headers. A corrupt
 // entry stops the scan and the entries gathered so far are returned,
-// matching the old listing behaviour. This is the fallback for providers
-// whose descriptor cannot seek; scanZip prefers the central directory.
-// Suspends so a pick-time scan of a pipe-hosted zip stays cancellable
-// between chunks: abandoning the pick must not keep inflating the whole
+// matching the old listing behaviour -- except an encrypted entry or
+// one whose compression method this reader cannot read, which refuse
+// the whole archive (ZipScanRefusal) instead of reading as a short
+// list. This is the fallback for providers whose descriptor cannot
+// seek; scanZipArchive prefers the central directory. Suspends so a
+// pick-time scan of a pipe-hosted zip stays cancellable between
+// chunks: abandoning the pick must not keep inflating the whole
 // archive to its end. CancellationException propagates (never folded
 // into the partial index a corrupt entry returns).
-suspend fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
-    val out = mutableListOf<ZipEntryInfo>()
+internal suspend fun scanZipEntries(input: InputStream): List<ArchiveEntryInfo> {
+    val out = mutableListOf<ArchiveEntryInfo>()
     try {
         ZipInputStream(input).use { zin ->
             val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -128,6 +121,9 @@ suspend fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
             while (entry != null) {
                 currentCoroutineContext().ensureActive()
                 if (!entry.isDirectory) {
+                    if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
+                        throw ZipScanRefusal(ArchiveRefusal.Unsupported)
+                    }
                     var size = 0L
                     var prefix: ByteArray? = null
                     val keepBytes = keepBytesFor(entry.name)
@@ -141,12 +137,17 @@ suspend fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
                         if (read <= 0) break
                         size += read
                     }
-                    out.add(ZipEntryInfo(entry.name, size, out.size, prefix))
+                    out.add(ArchiveEntryInfo(entry.name, size, out.size, prefix))
                 }
                 zin.closeEntry()
                 entry = zin.nextEntry
             }
         }
+    } catch (e: ZipScanRefusal) {
+        throw e
+    } catch (e: ZipException) {
+        zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
+        // Corrupt entry: return what was gathered, as before.
     } catch (e: CancellationException) {
         throw e
     } catch (_: Throwable) {
@@ -161,7 +162,7 @@ suspend fun scanZipEntries(input: InputStream): List<ZipEntryInfo> {
 // Identity is the index, not the name: an archive holding two
 // entries under one name extracts each entry's own bytes. Fallback
 // for providers whose descriptor cannot seek.
-suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
+internal suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStream): Boolean {
     ZipInputStream(input).use { zin ->
         var index = 0
         var entry = zin.nextEntry
@@ -193,7 +194,7 @@ suspend fun extractZipEntry(input: InputStream, entryIndex: Int, out: OutputStre
 // copyTo would keep it going (wake lock held, notification up) long
 // after the user cancelled. CancellationException propagates; the
 // caller deletes the partial output.
-private suspend fun InputStream.copyToCancellable(out: OutputStream) {
+internal suspend fun InputStream.copyToCancellable(out: OutputStream) {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
     while (true) {
         currentCoroutineContext().ensureActive()
@@ -207,7 +208,7 @@ private suspend fun InputStream.copyToCancellable(out: OutputStream) {
 // without writing it, checking for cancellation between chunks --
 // the skip half of extractZipEntry, with the same bounds on cancel
 // latency as copyToCancellable.
-private suspend fun InputStream.discardCancellable() {
+internal suspend fun InputStream.discardCancellable() {
     val buf = ByteArray(DEFAULT_BUFFER_SIZE)
     while (true) {
         currentCoroutineContext().ensureActive()
@@ -215,53 +216,74 @@ private suspend fun InputStream.discardCancellable() {
     }
 }
 
-// The entry index over a SAF-readable zip uri. Throws IOException
-// when the uri cannot be opened at all -- an unreadable zip is a
-// failed scan, not an empty one, and the caller reports it as such
-// instead of telling the user the archive holds nothing. A seekable
-// descriptor is read through its central directory (sizes included,
-// only the retained prefixes are inflated); anything else falls
-// back to the streaming scan, whose partial result on a corrupt
-// entry still stands. Suspends so both paths stay cancellable (per
-// entry on the seekable path, per chunk on the streaming fallback);
-// CancellationException propagates instead of reading as an
-// empty/corrupt archive.
-suspend fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
+// The entry index over a SAF-readable zip uri, as the one zip scan
+// Archives delegates to. Throws IOException when the uri cannot be
+// opened at all -- an unreadable zip is a refused scan
+// (ArchiveRefusal.Unreadable), not an empty one, and the caller
+// reports it as such instead of telling the user the archive holds
+// nothing. A seekable descriptor is read through its central
+// directory (sizes included, only the retained prefixes are
+// inflated; every other entry is probed for one byte so an
+// encrypted entry refuses here rather than at extraction); anything
+// else falls back to the streaming scan, whose partial result on a
+// corrupt entry still stands. Suspends so both paths stay
+// cancellable (per entry on the seekable path, per chunk on the
+// streaming fallback); CancellationException propagates instead of
+// reading as an empty/corrupt archive.
+internal suspend fun scanZipArchive(ctx: Context, uri: Uri): ArchiveScan {
     openSeekableZip(ctx, uri)?.let { seekable ->
         val scanned = try {
             seekable.use { zip ->
-                val out = mutableListOf<ZipEntryInfo>()
+                val out = mutableListOf<ArchiveEntryInfo>()
                 for ((index, entry) in zip.entries.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     if (entry.size < 0) throw IOException("zip entry without size: ${entry.name}")
+                    if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
+                        throw ZipScanRefusal(ArchiveRefusal.Unsupported)
+                    }
                     val keepBytes = keepBytesFor(entry.name)
-                    out += ZipEntryInfo(
+                    out += ArchiveEntryInfo(
                         entry.name,
                         entry.size,
                         index,
                         prefix = if (keepBytes > 0) {
                             zip.open(entry).use { readPrefixBytes(it, keepBytes) }
                         } else {
+                            // Probe one byte: the general-purpose
+                            // encryption flag is not exposed on
+                            // ZipEntry, and reading is the only way
+                            // the platform reader surfaces it before
+                            // extraction would.
+                            zip.open(entry).use { it.read() }
                             null
                         },
                     )
                 }
                 out
             }
+        } catch (e: ZipScanRefusal) {
+            throw e
+        } catch (e: ZipException) {
+            zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
+            null
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             null
         }
-        if (scanned != null) return scanned
+        if (scanned != null) return ArchiveScan.Entries(scanned, stagedArchiveBytes = 0L)
     }
     val input = ctx.contentResolver.openInputStream(uri)
         ?: throw IOException("could not open zip: $uri")
-    return input.use { scanZipEntries(it) }
+    return try {
+        ArchiveScan.Entries(input.use { scanZipEntries(it) }, stagedArchiveBytes = 0L)
+    } catch (e: ZipScanRefusal) {
+        ArchiveScan.Refused(e.refusal)
+    }
 }
 
 // Extracts the entry at entryIndex to a fresh temp file under tmpRoot
-// (the shared cia3ds-zip-tmp cache dir by default). The temp file is
+// (the shared cia3ds-archive-tmp cache dir by default). The temp file is
 // named by UUID alone plus the entry's sanitised extension: the raw
 // entry name can exceed the 255-byte filename limit (a long CJK name
 // from a Windows archiver), and the name is only ever shown in logs,
@@ -271,12 +293,12 @@ suspend fun scanZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
 // enumeration index); a pipe-backed provider falls back to the
 // streaming skip. Cancelling the caller aborts the copy between
 // chunks, deletes the partial temp and propagates.
-suspend fun extractZipEntryToTemp(
+internal suspend fun extractZipEntryToTemp(
     ctx: Context,
     zipUri: Uri,
     entryIndex: Int,
     entryName: String,
-    tmpRoot: File = File(ctx.cacheDir, "cia3ds-zip-tmp"),
+    tmpRoot: File = File(ctx.cacheDir, ARCHIVE_TMP_DIR_NAME),
 ): File? {
     val extension = entryName.substringAfterLast('/').substringAfterLast('.', "")
         .filter { it.isLetterOrDigit() }.take(10)
@@ -318,87 +340,4 @@ suspend fun extractZipEntryToTemp(
         return null
     }
     return tmp
-}
-
-// The name/prefix classification for one zip entry: a plain-ROM entry
-// whose retained header bytes pass the ROM-header test is Nds (with no
-// info -- a prefix test produces none), one whose full 0x160 header
-// fails it is NotNds (the full sniff starts with the same test, so the
-// verdicts agree), and a plain-ROM entry shorter than the header is
-// Unknown; a .cia is decided by the TWL prefix test, Unknown when the
-// prefix settles nothing; anything else is NotNds. The one prefix
-// classifier: settling, batch prep and naming all read verdicts made
-// here (or by the full sniff in settleZipEntryVerdict).
-fun classifyZipEntryPrefix(ctx: Context, entry: ZipEntryInfo): NdsVerdict = when {
-    entry.name.isNdsRomName() -> {
-        val prefix = entry.prefix
-        if (prefix == null || prefix.size < NDS_HEADER_PREFIX_BYTES) {
-            NdsVerdict.Unknown
-        } else when (runCatching { Cia3ds.get(ctx).isNdsRomPrefix(prefix) }.getOrNull()) {
-            true -> NdsVerdict.Nds()
-            false -> NdsVerdict.NotNds
-            null -> NdsVerdict.Unknown
-        }
-    }
-    entry.name.isCiaName() -> when (
-        entry.prefix?.let { runCatching { Cia3ds.get(ctx).isTwlCia(it) }.getOrNull() }
-    ) {
-        1 -> NdsVerdict.Nds()
-        0 -> NdsVerdict.NotNds
-        else -> NdsVerdict.Unknown
-    }
-    else -> NdsVerdict.NotNds
-}
-
-// The settled verdict for one zip entry: the prefix classification
-// when it settles, otherwise the full native sniff of the extracted
-// entry. A failed sniff stays Unknown. Used for the pick-time settle
-// in scanSettledZip and batch prep's retry of any entry still
-// Unknown; the service reuses a carried NdsInfo and sniffs its own
-// extracted temp only for a prefix-settled (info-less) verdict.
-suspend fun settleZipEntryVerdict(ctx: Context, zipUri: Uri, entry: ZipEntryInfo): NdsVerdict {
-    val verdict = classifyZipEntryPrefix(ctx, entry)
-    if (verdict != NdsVerdict.Unknown) return verdict
-    val tmp = extractZipEntryToTemp(ctx, zipUri, entry.index, entry.name)
-        ?: return NdsVerdict.Unknown
-    return try {
-        when (val sniff = Cia3ds.get(ctx).ndsInfo(Uri.fromFile(tmp))) {
-            is NdsSniffResult.Nds -> NdsVerdict.Nds(sniff.info)
-            NdsSniffResult.NotNds -> NdsVerdict.NotNds
-            is NdsSniffResult.Failed -> NdsVerdict.Unknown
-        }
-    } catch (t: Throwable) {
-        // ndsInfo already folds its own failures into Failed and lets
-        // CancellationException through; this catch is the engine
-        // load (Cia3ds.get) failing before the sniff could run.
-        if (t is CancellationException) throw t
-        NdsVerdict.Unknown
-    } finally {
-        runCatching { tmp.delete() }
-    }
-}
-
-// Pick-time zip index: one scan of the archive, kept in UI state so
-// batch prep never re-scans the zip per entry. Only supported inputs
-// are indexed, matching what the pickers accept. Each surviving
-// entry's verdict is settled here, once, and stored on the entry:
-// composition, the format rows, naming and batch prep then all read
-// the stored verdict instead of paying another classification per
-// use. The retained prefix bytes are dropped once the verdict
-// settles; only an entry whose settling sniff failed (verdict still
-// Unknown) keeps them, for the settling sniff's .cia re-check at
-// batch prep.
-suspend fun scanSettledZip(ctx: Context, uri: Uri): List<ZipEntryInfo> {
-    val out = mutableListOf<ZipEntryInfo>()
-    for (entry in scanZip(ctx, uri).filter { it.name.isSupportedInputName() }) {
-        val verdict = settleZipEntryVerdict(ctx, uri, entry)
-        out += ZipEntryInfo(
-            entry.name,
-            entry.size,
-            entry.index,
-            prefix = if (verdict == NdsVerdict.Unknown) entry.prefix else null,
-            verdict = verdict,
-        )
-    }
-    return out
 }

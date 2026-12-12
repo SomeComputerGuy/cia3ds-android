@@ -21,7 +21,7 @@ const val SPACE_HEADROOM_MULTIPLIER = 3.0
 const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.5
 const val TWL_CIA_SPACE_HEADROOM_MULTIPLIER = 3.0
-const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
+const val ARCHIVE_TEMP_EXTRA_MULTIPLIER = 1.0
 
 // The one headroom chooser, beside the constants it selects among.
 // isNds is the caller's sniff verdict for the input (never a name
@@ -47,23 +47,24 @@ const val ZIP_TEMP_EXTRA_MULTIPLIER = 1.0
 // makerom rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
 // already-decrypted conversion), so cache 2.0x + destination
 // output 1.0x = 3.0; a pipe-backed input adds its one staged
-// input copy on top of the cache peak (the fromZip charge below
-// covers that shape for zip inputs). The NCSD streaming rebuild
+// input copy on top of the cache peak (the fromArchive charge below
+// covers that shape for archive inputs). The NCSD streaming rebuild
 // keeps 4.0: same partitions + one partition's regions at peak
 // (2.0x direct-fd), + 1.0x staged pipe copy = 3.0x cache, + the
-// 1.0x streamed destination. fromZip adds one extracted-zip temp
-// copy of the input
-// on top of the base peak in every branch -- false once that temp
-// already exists (its bytes are already out of the free-space
-// total). threeDsRomName + useNcsdRebuild pick the NCSD rebuild
-// multiplier. spaceChargeBytes splits that total per volume (see
-// below); the split sums back to the multiplier, so a job whose
-// staging and destination share one volume is charged exactly the
-// multiplier as before.
+// 1.0x streamed destination. fromArchive adds one extracted-archive
+// temp copy of the input on top of the base peak in every branch --
+// false once that temp already exists (its bytes are already out of
+// the free-space total). threeDsRomName + useNcsdRebuild pick the
+// NCSD rebuild multiplier. spaceChargeBytes splits that total per
+// volume (see below); the split sums back to the multiplier, so a
+// job whose staging and destination share one volume is charged
+// exactly the multiplier as before (plus any stagedArchiveBytes the
+// caller passes, which rides on the cache side on top of the
+// split).
 fun spaceHeadroomMultiplier(
     isNds: Boolean,
     isTwlCia: Boolean = false,
-    fromZip: Boolean = false,
+    fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
 ): Double {
@@ -73,7 +74,7 @@ fun spaceHeadroomMultiplier(
         threeDsRomName && useNcsdRebuild -> NCSD_SPACE_HEADROOM_MULTIPLIER
         else -> SPACE_HEADROOM_MULTIPLIER
     }
-    return if (fromZip) base + ZIP_TEMP_EXTRA_MULTIPLIER else base
+    return if (fromArchive) base + ARCHIVE_TEMP_EXTRA_MULTIPLIER else base
 }
 
 // The one verdict-to-charge mapping, next to the multiplier it feeds:
@@ -105,32 +106,38 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts (region files and, after makerom, the
 // partitions are freed as consumed, so they are not on top of
-// that peak), plus the zip temp when fromZip (a cache copy,
-// already inside that rest). A negative input size is the
-// unknown sentinel (the provider reported no size): it charges
-// nothing, so the check reads Unknown and proceeds -- never a
-// fabricated 0-byte input the gate would pass as measured.
+// that peak), plus the archive temp when fromArchive (a cache copy,
+// already inside that rest), plus stagedArchiveBytes when the
+// caller staged its archive to a cache file to read it (the stage
+// copy's real length, on the cache side on top of the split). A
+// negative input size is the unknown sentinel (the provider
+// reported no size): it charges nothing for the input, so the
+// check reads Unknown and proceeds -- never a fabricated 0-byte
+// input the gate would pass as measured; a staged length is a
+// measured copy either way, so it still charges.
 fun spaceChargeBytes(
     inputSizeBytes: Long,
     isNds: Boolean,
     isTwlCia: Boolean = false,
-    fromZip: Boolean = false,
+    fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
+    stagedArchiveBytes: Long = 0L,
 ): Pair<Long, Long> {
-    if (inputSizeBytes < 0L) return 0L to 0L
+    val staged = stagedArchiveBytes.coerceAtLeast(0L)
+    if (inputSizeBytes < 0L) return staged to 0L
     val totalNeededBytes = spaceNeededBytes(
         inputSizeBytes,
         spaceHeadroomMultiplier(
             isNds = isNds,
             isTwlCia = isTwlCia,
-            fromZip = fromZip,
+            fromArchive = fromArchive,
             threeDsRomName = threeDsRomName,
             useNcsdRebuild = useNcsdRebuild,
         ),
     )
     val destNeededBytes = minOf(inputSizeBytes, totalNeededBytes).coerceAtLeast(0L)
-    return (totalNeededBytes - destNeededBytes) to destNeededBytes
+    return (totalNeededBytes - destNeededBytes + staged) to destNeededBytes
 }
 
 // One volume's free bytes and filesystem id (statvfs f_fsid, null
@@ -147,7 +154,7 @@ private fun fsidOf(path: String): Long? =
 // fd resolution instead of paying it per check. Resolving is the
 // expensive part (see resolveSpaceVolumes); checking is then just
 // arithmetic on the snapshot. The one case a snapshot goes stale
-// mid-item is a zip extraction writing its temp into the cache
+// mid-item is an archive extraction writing its temp into the cache
 // volume; the service drops and re-resolves after a successful
 // extract, so no check ever gates on free space the temp already
 // took.
