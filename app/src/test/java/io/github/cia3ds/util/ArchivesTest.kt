@@ -558,6 +558,35 @@ class ArchivesTest {
         }
         // Exactly at the cap scans fine.
         assertEquals(2, scanSeekable(bytes, maxEntries = 3).size - 1)
+
+        // Directories count against the cap too, as the native core
+        // counts every header: dir + two files is three entries
+        // seen, past a cap of 2, in both scans.
+        val withDir = zipBytesOf(
+            "dir/" to ByteArray(0),
+            "a.txt" to ByteArray(1),
+            "b.txt" to ByteArray(1),
+        )
+        try {
+            scanSeekable(withDir, maxEntries = 2)
+            fail("seekable scan past the entry cap (directories counted) must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
+        }
+        try {
+            runBlocking { scanZipEntries(ByteArrayInputStream(withDir), maxEntries = 2) }
+            fail("streaming scan past the entry cap (directories counted) must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
+        }
+        // Three entries seen under a cap of 3 scan fine, and the
+        // directory is of course not listed.
+        assertEquals(
+            1,
+            runBlocking {
+                scanZipEntries(ByteArrayInputStream(withDir), maxEntries = 3)
+            }.size - 1,
+        )
     }
 
     @Test

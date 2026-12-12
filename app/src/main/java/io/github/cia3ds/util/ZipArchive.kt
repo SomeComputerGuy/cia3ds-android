@@ -105,7 +105,8 @@ internal suspend fun readPrefixBytes(input: InputStream, keepBytes: Int): ByteAr
 // anyway) so sizes are counted, not taken from local headers. Entry
 // names go through sanitizeArchiveEntryName (the native reader's
 // policy, fallbackBase its fallback), the index refuses past
-// maxEntries entries and past maxEntryBytes counted for one entry
+// maxEntries entries seen (directories included, as the native core
+// counts every header) and past maxEntryBytes counted for one entry
 // (EntryTooLarge: the drain aborts there instead of inflating a
 // bomb entry to its end just to count it), and retained prefixes
 // stop once the aggregate
@@ -130,16 +131,23 @@ internal suspend fun scanZipEntries(
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
+    var headersSeen = 0
     try {
         ZipInputStream(input).use { zin ->
             val scratch = ByteArray(DEFAULT_BUFFER_SIZE)
             var entry = zin.nextEntry
             while (entry != null) {
                 currentCoroutineContext().ensureActive()
+                // Every entry counts against the cap, directories
+                // included -- the native core counts every header
+                // the same way, so a million empty directories
+                // refuses TooManyEntries here too instead of
+                // spinning nextEntry unbounded.
+                headersSeen += 1
+                if (headersSeen > maxEntries) {
+                    throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
+                }
                 if (!entry.isDirectory) {
-                    if (out.size >= maxEntries) {
-                        throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
-                    }
                     if (entry.method != ZipEntry.STORED && entry.method != ZipEntry.DEFLATED) {
                         throw ZipScanRefusal(ArchiveRefusal.Unsupported)
                     }
@@ -293,8 +301,9 @@ internal suspend fun InputStream.discardCancellable() {
 // size stands, the prefix is dropped, and extraction fails that one
 // entry later -- instead of discarding a good index for one bad
 // entry's first byte; an encryption failure refuses the whole
-// archive. Names are sanitised as in the streaming scan, entries
-// past maxEntries refuse TooManyEntries, an entry whose declared
+// archive. Names are sanitised as in the streaming scan, every
+// entry seen (directories included) counts against maxEntries and
+// past it refuses TooManyEntries, an entry whose declared
 // size is past maxEntryBytes refuses EntryTooLarge, and retained
 // prefixes stop once prefixBudgetBytes is spent. Suspends so the
 // scan stays cancellable per entry.
@@ -307,14 +316,19 @@ internal suspend fun scanSeekableZipEntries(
 ): List<ArchiveEntryInfo> {
     val out = mutableListOf<ArchiveEntryInfo>()
     var retainedPrefixBytes = 0
+    var headersSeen = 0
     val entries = zip.entries()
     while (entries.hasMoreElements()) {
         val entry = entries.nextElement()
         currentCoroutineContext().ensureActive()
-        if (entry.isDirectory) continue
-        if (out.size >= maxEntries) {
+        // Every entry counts against the cap, directories
+        // included, mirroring the streaming scan and the native
+        // core's every-header accounting.
+        headersSeen += 1
+        if (headersSeen > maxEntries) {
             throw ZipScanRefusal(ArchiveRefusal.TooManyEntries)
         }
+        if (entry.isDirectory) continue
         if (entry.size < 0) throw IOException("zip entry without size: ${entry.name}")
         if (entry.size > maxEntryBytes) {
             throw ZipScanRefusal(ArchiveRefusal.EntryTooLarge)

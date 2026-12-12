@@ -21,11 +21,10 @@ import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-// The one archive abstraction: every picked archive -- zip today,
-// the libarchive formats beside it -- is scanned, settled and
-// extracted through here, so the UI, batch prep, the service and
-// Pack (an archive holding exactly one ROM) all read the same
-// entries and refusals. ZipArchive and NativeArchive are the two
+// The one archive abstraction: every picked archive is scanned,
+// settled and extracted through here, so the UI, batch prep and
+// the service all read the same entries and refusals whichever
+// reader served them. ZipArchive and NativeArchive are the two
 // readers behind it; nothing here knows which one served an entry
 // beyond the head-bytes choice in detectArchiveKind.
 
@@ -46,19 +45,21 @@ const val NDS_HEADER_PREFIX_BYTES = 0x160
 
 // The most entries one archive scan indexes, whichever reader serves
 // it: past this the whole archive refuses TooManyEntries instead of
-// materialising an unbounded index from an untrusted file. The
-// native core enforces the same cap (maxEntries in archive_core.h);
-// the zip reader enforces it here, so both readers refuse hostile
-// indexes the same way.
+// materialising an unbounded index from an untrusted file. Both
+// readers count every entry against it -- directories included,
+// as the native core counts every header -- and the native reader
+// receives this value on every call (ArchiveNative.nativeScan /
+// nativeExtract), so both readers refuse hostile indexes the
+// same way from this one constant.
 const val MAX_ARCHIVE_ENTRIES = 10000
 
 // The most uncompressed bytes one archive entry may hold, whichever
 // reader serves it: past this the whole archive refuses
-// EntryTooLarge. The native core enforces the same cap
-// (maxEntryBytes in archive_core.h); the zip reader enforces it
-// here -- declared size in the seekable scan, counted size in the
-// streaming scan, and the same bound again at extraction -- so both
-// readers refuse a bomb entry the same way.
+// EntryTooLarge. The zip reader enforces it here -- declared size
+// in the seekable scan, counted size in the streaming scan, and
+// the same bound again at extraction -- and the native reader
+// receives this value on every call, so both readers refuse a
+// bomb entry the same way.
 const val MAX_ARCHIVE_ENTRY_BYTES = 16L * 1024 * 1024 * 1024
 
 // Aggregate budget for the prefix bytes one scan retains across all
@@ -669,6 +670,16 @@ class StagedArchiveSession {
 
     internal fun stagedBytesForKey(key: String): Long =
         (byUri[key] as? ArchiveStaging.Staged)?.file?.length() ?: 0L
+
+    // The staged copy itself for this uri, null when this session
+    // holds none for it (never staged, staging refused, or already
+    // closed): a reader that would otherwise reopen the provider
+    // uri and re-ask whether it needs seek can read the copy the
+    // session already holds instead.
+    internal fun stagedFileFor(uri: Uri): File? = stagedFileForKey(uri.toString())
+
+    internal fun stagedFileForKey(key: String): File? =
+        (byUri[key] as? ArchiveStaging.Staged)?.file
 
     // The staged files this session currently holds, for a sweep
     // that must spare a live stage (the service job's start sweep
