@@ -663,6 +663,29 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                 emit("ERR: modcrypt pass failed (IO error)");
                 return 22;
             }
+            /* The areas are decrypted now, so clear header 0x1C bit1
+             * ("Modcrypted", GBATEK) in the staged file and in the hdr
+             * snapshot, then recompute the header CRC over the changed
+             * header (0x1C lies in its 0x000..0x15D range). Readers key
+             * the modcrypt decrypt off that bit alone -- melonDS's
+             * DSi direct boot and nds-bootstrap decrypt the areas
+             * whenever it is set, with no state check -- so leaving it
+             * set would have them re-encrypt the plain areas. The
+             * area descriptors at 0x220..0x22F stay as they are: with
+             * bit1 clear no reader uses them. The already-decrypted
+             * no-op above deliberately does not clear the bit. */
+            if (hdr[0x1C] & 0x02) {
+                uint8_t flags = hdr[0x1C] & ~0x02;
+                if (!pwrite_full(fd, &flags, sizeof(flags), 0x1C)) {
+                    emit("ERR: clearing the modcrypt header flag failed");
+                    return 22;
+                }
+                hdr[0x1C] = flags;
+                if (!fix_header_crc(fd, hdr)) {
+                    emit("ERR: fixing the header CRC failed");
+                    return 22;
+                }
+            }
             emit("modcrypt areas done");
         }
     }
