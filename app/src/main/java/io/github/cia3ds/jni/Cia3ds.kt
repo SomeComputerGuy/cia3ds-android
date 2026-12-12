@@ -915,14 +915,17 @@ data class NdsInfo(
     // Every area the sniff can judge is already decrypted (or has
     // no area to decrypt) and at least one area actually is
     // decrypted: the secure area is decrypted or absent, and a
-    // DSi family's modcrypt areas are decrypted or absent. An
-    // unknown anywhere applicable is no finding of decrypted, and
-    // a ROM with no decryptable area at all (homebrew) does not
-    // count either.
+    // DSi family's modcrypt areas are absent. Modcrypt Decrypted
+    // does not count as done: that state exists only with header
+    // 0x1C bit1 still set over plain areas, which bit-keyed
+    // readers would re-encrypt; opsFor requests the modcrypt op
+    // for it so the flag gets cleared (the output then re-sniffs
+    // modcrypt None, which does count). An unknown anywhere
+    // applicable is no finding of decrypted, and a ROM with no
+    // decryptable area at all (homebrew) does not count either.
     val alreadyDecrypted: Boolean
         get() = (secure == NdsAreaState.Decrypted || secure == NdsAreaState.None) &&
-            (!family.isDsi || modcrypt == NdsAreaState.Decrypted ||
-                modcrypt == NdsAreaState.None) &&
+            (!family.isDsi || modcrypt == NdsAreaState.None) &&
             (secure == NdsAreaState.Decrypted || modcrypt == NdsAreaState.Decrypted)
 
     companion object {
@@ -981,9 +984,14 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
         if (info.secure != NdsAreaState.None && info.secure != NdsAreaState.Decrypted) {
             ops = ops or Cia3ds.NDS_OP_SECURE_DECRYPT
         }
-        // Encrypted only: an unknown state cannot be verified from
-        // the header digests, so its areas must not be toggled.
-        if (info.family.isDsi && info.modcrypt == NdsAreaState.Encrypted) {
+        // Encrypted needs the area XOR; Decrypted (plain areas with
+        // 0x1C bit1 still set) needs only the header-flag clear the
+        // native side runs for that state. An unknown state cannot
+        // be verified from the header digests, so its areas must
+        // not be toggled.
+        if (info.family.isDsi &&
+            (info.modcrypt == NdsAreaState.Encrypted ||
+                info.modcrypt == NdsAreaState.Decrypted)) {
             ops = ops or Cia3ds.NDS_OP_MODCRYPT_DECRYPT
         }
         if (trimmed) ops = ops or Cia3ds.NDS_OP_TRIM

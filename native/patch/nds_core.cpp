@@ -646,13 +646,26 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
 
     /* Modcrypt: AES-CTR, so the transform is its own inverse. The
      * state detected from the header digests (see nds_sniff_fd) makes
-     * an already-decrypted request a logged no-op; an unverifiable
-     * (unknown) state was refused above, before anything mutated.
-     * The header fields it reads (0x300, 0x314, 0x350) sit in the
-     * preserved DSi extension. */
+     * an already-decrypted request skip the area XOR: its areas are
+     * plain already, and XORing them would encrypt them. An
+     * unverifiable (unknown) state was refused above, before
+     * anything mutated. Both states then run the same header tail:
+     * DECRYPTED is only reachable with header 0x1C bit1 set
+     * (nds_modcrypt_areas gates on it), so plain areas under a set
+     * bit -- a pre-bit-clear output of this app, or another tool's
+     * decrypt that left the bit -- must have the bit cleared and the
+     * header CRC recomputed exactly as after a fresh decrypt.
+     * Readers key the modcrypt decrypt off that bit alone (melonDS's
+     * DSi direct boot and nds-bootstrap decrypt the areas whenever
+     * it is set, with no state check), so leaving it set would have
+     * them re-encrypt the plain areas. The area descriptors at
+     * 0x220..0x22F stay as they are: with bit1 clear no reader uses
+     * them. The header fields the pass reads (0x300, 0x314, 0x350)
+     * sit in the preserved DSi extension. */
     if (ops & NDS_OP_MODCRYPT_DECRYPT) {
         if (info.modcrypt == NDS_MODCRYPT_STATE_DECRYPTED) {
-            emit("modcrypt areas already decrypted; nothing to do");
+            emit("modcrypt areas already decrypted; clearing the "
+                 "modcrypt header flag");
         } else {
             emit("decrypting modcrypt areas");
             ModcryptProgress mp{&progress, &cancelled};
@@ -663,31 +676,25 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
                 emit("ERR: modcrypt pass failed (IO error)");
                 return 22;
             }
-            /* The areas are decrypted now, so clear header 0x1C bit1
-             * ("Modcrypted", GBATEK) in the staged file and in the hdr
-             * snapshot, then recompute the header CRC over the changed
-             * header (0x1C lies in its 0x000..0x15D range). Readers key
-             * the modcrypt decrypt off that bit alone -- melonDS's
-             * DSi direct boot and nds-bootstrap decrypt the areas
-             * whenever it is set, with no state check -- so leaving it
-             * set would have them re-encrypt the plain areas. The
-             * area descriptors at 0x220..0x22F stay as they are: with
-             * bit1 clear no reader uses them. The already-decrypted
-             * no-op above deliberately does not clear the bit. */
-            if (hdr[0x1C] & 0x02) {
-                uint8_t flags = hdr[0x1C] & ~0x02;
-                if (!pwrite_full(fd, &flags, sizeof(flags), 0x1C)) {
-                    emit("ERR: clearing the modcrypt header flag failed");
-                    return 22;
-                }
-                hdr[0x1C] = flags;
-                if (!fix_header_crc(fd, hdr)) {
-                    emit("ERR: fixing the header CRC failed");
-                    return 22;
-                }
-            }
-            emit("modcrypt areas done");
         }
+        /* The areas are decrypted now (or already were), so clear
+         * header 0x1C bit1 ("Modcrypted", GBATEK) in the staged file
+         * and in the hdr snapshot when it is set, then recompute the
+         * header CRC over the changed header (0x1C lies in its
+         * 0x000..0x15D range). */
+        if (hdr[0x1C] & 0x02) {
+            uint8_t flags = hdr[0x1C] & ~0x02;
+            if (!pwrite_full(fd, &flags, sizeof(flags), 0x1C)) {
+                emit("ERR: clearing the modcrypt header flag failed");
+                return 22;
+            }
+            hdr[0x1C] = flags;
+            if (!fix_header_crc(fd, hdr)) {
+                emit("ERR: fixing the header CRC failed");
+                return 22;
+            }
+        }
+        emit("modcrypt areas done");
     }
 
     if (cancelled_now()) return 13;

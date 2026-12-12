@@ -72,9 +72,13 @@ class NoOpDecisionTest {
     }
 
     @Test
-    fun dsiModcryptMustBeDecryptedOrAbsentToSkip() {
+    fun dsiModcryptAbsentToSkipDecryptedNeedsFlagRepair() {
         val dsi = NdsFamily.DsiOnly
-        assertTrue(
+        // Decrypted modcrypt areas still carry header 0x1C bit1, so
+        // they are not done: the modcrypt op opsFor requests for
+        // that state clears the flag (and the output re-sniffs
+        // modcrypt None, which does skip below).
+        assertFalse(
             ndsNoOp(
                 ndsInfo(family = dsi, modcrypt = NdsAreaState.Decrypted),
                 "game.dsi",
