@@ -66,7 +66,7 @@ private class NativeExtractCallback(private val job: Job?) : ArchiveCallback {
 // is read from its current position and stays the caller's; the
 // same call runs again on a staged file when the first answers
 // NEEDS_SEEK -- staged for this call alone, or held by session for
-// the caller's whole scan-settle session (deleted then, not here;
+// the caller's whole pick (deleted when the pick/job ends, not here;
 // its length rides back as stagedArchiveBytes for the space
 // charges). A CANCELLED answer re-throws the caller's
 // cancellation; every other non-OK status refuses whole.
