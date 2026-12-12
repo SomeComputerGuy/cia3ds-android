@@ -18,6 +18,7 @@ import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Locale
+import java.util.UUID
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -53,17 +54,33 @@ class SeedFetcher(private val appCtx: Context) {
 
             val cached = File(seedDir, "$tid.bin")
             if (cached.exists()) {
-                when (cached.length()) {
-                    16L -> {
+                // Judge the cache by what is actually read, not by
+                // length() alone: the length can say 16 while the
+                // read returns a short array (a writer truncating
+                // the file in place, which writers no longer do --
+                // see writeCachedSeed -- or the file changing under
+                // us), and only exactly 16 read bytes may be handed
+                // on as the seed. The file length is kept only for
+                // the corrupt-cache message when nothing could be
+                // read at all.
+                val cachedLength = cached.length()
+                val cachedBytes: ByteArray? = try {
+                    cached.readBytes()
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    null
+                }
+                when (cachedBytes?.size) {
+                    16 -> {
                         log("seed: cache hit for $tid")
-                        return@withContext cached.readBytes()
+                        return@withContext cachedBytes
                     }
-                    0L -> {
+                    0 -> {
                         log("seed: cache says no CDN seed for $tid")
                         return@withContext null
                     }
                     else -> {
-                        log("seed: corrupt cache for $tid (${cached.length()} bytes), re-fetching")
+                        log("seed: corrupt cache for $tid (${cachedBytes?.size ?: cachedLength} bytes), re-fetching")
                         cached.delete()
                     }
                 }
@@ -112,8 +129,24 @@ class SeedFetcher(private val appCtx: Context) {
                             200 -> {
                                 val bytes = conn.inputStream.use { it.readBytes() }
                                 if (bytes.size == 16) {
-                                    cached.writeBytes(bytes)
                                     log("seed: got per-title seed from CDN ($country)")
+                                    // Caching is best-effort and its
+                                    // failure is its own, not the
+                                    // fetch's: the seeds dir may have
+                                    // been cleared mid-job or the
+                                    // cache may be full, and neither
+                                    // may discard a seed already in
+                                    // hand, pose as a fetch failure,
+                                    // or note the CDN unreachable
+                                    // (only a connection-level error
+                                    // in the catch below does that).
+                                    try {
+                                        writeCachedSeed(cached, bytes)
+                                    } catch (t: Throwable) {
+                                        if (t is CancellationException) throw t
+                                        Log.w("SeedFetcher", "could not cache seed for $tid", t)
+                                        log("seed: could not cache seed for $tid; using the fetched seed")
+                                    }
                                     return@withContext bytes
                                 }
                                 Log.w("SeedFetcher", "bad response size ${bytes.size} from $country")
@@ -154,12 +187,39 @@ class SeedFetcher(private val appCtx: Context) {
 
             if (allCountriesReturned404) {
                 log("seed: not on CDN; no seed fetched")
-                try { cached.createNewFile() } catch (_: Throwable) {}
+                try {
+                    seedDir.mkdirs()
+                    cached.createNewFile()
+                } catch (_: Throwable) {}
             } else {
                 log("seed: CDN unreachable for $tid; no seed fetched (no negative cache written)")
             }
             null
         }
+
+    // Writes one cached seed by writing a temp file in the seeds
+    // dir and renaming it over the cache file, the way
+    // ensureSeedDb writes seeddb.bin: a concurrent reader only
+    // ever opens the old file or the complete new one, never a
+    // half-written one. The temp name is unique per write because
+    // two fetches of the same title can race, and the seeds dir
+    // is re-created first because Clear cache can remove it after
+    // this fetcher was constructed. Throws on failure (and drops
+    // the temp file); the caller logs it and uses the fetched
+    // bytes anyway.
+    private fun writeCachedSeed(cached: File, bytes: ByteArray) {
+        seedDir.mkdirs()
+        val tmp = File(seedDir, "${cached.name}.${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(cached)) {
+                throw IOException("could not rename ${tmp.name} over ${cached.name}")
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
 
     private fun isOnline(): Boolean {
         val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
