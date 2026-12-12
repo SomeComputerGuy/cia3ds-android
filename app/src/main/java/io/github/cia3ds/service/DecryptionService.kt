@@ -855,6 +855,15 @@ class DecryptionService : Service() {
                                     output = outputUri,
                                     ops = ndsFormat.opsFor(sniffedInfo),
                                     originalName = item.displayName,
+                                    // The size this item already
+                                    // carries (pick query or archive
+                                    // scan stamp): native's staging
+                                    // hint, not a provider query per
+                                    // item -- an archive item's
+                                    // file:// temp has no provider
+                                    // to ask, and needs none.
+                                    inputSizeBytes = item.inputSizeBytes
+                                        .takeIf { it > 0 } ?: -1L,
                                 )
                             } else {
                                 engine.decryptAsFlow(

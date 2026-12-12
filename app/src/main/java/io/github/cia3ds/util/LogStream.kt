@@ -14,6 +14,13 @@ import kotlinx.coroutines.runBlocking
 object LogStream {
     @Volatile private var writer: PrintWriter? = null
 
+    // Whether the once-per-process rotation (rotateOnceLocked)
+    // has run. Guarded by this object's lock like everything
+    // else that touches the log files: every caller of the paths
+    // that rotate (readableFile, start, and writeUiLine through
+    // readableFile) already runs synchronized on LogStream.
+    private var rotated = false
+
     // The serial dispatcher UI log lines are written on:
     // parallelism 1, so queued lines land in call order, one at a
     // time. The scope is this object's own and never cancelled: a
@@ -31,14 +38,28 @@ object LogStream {
         return dir.resolve("previous.log")
     }
 
-    // At process start: the previous process's current.log (a
-    // finished job's log, or a crashed job's partial one) becomes
-    // previous.log, so reopening the app never wipes the log the
-    // user may still want to save. No new current.log is started
-    // here: a job start (start) creates it, and until then
-    // Save/Copy fall back to previous.log (readableFile).
-    @Synchronized
-    fun rotateAtProcessStart(ctx: Context) {
+    // The once-per-process rotation, run lazily by the first
+    // readableFile or start call instead of from
+    // Application.onCreate: that callback runs on the main thread
+    // before the first frame, and the rotation is filesystem work
+    // (mkdirs, stats, a rename -- with a whole-log copyTo when the
+    // rename refuses) that has no business there. Both lazy
+    // callers already run on IO (the service's job threads, the
+    // log menu's IO reads, the serial UI-line dispatcher), so the
+    // rotation happens on a thread allowed to do it, still
+    // exactly once per process and still before anything can
+    // read or overwrite the files (see the call sites). Call
+    // only with this object's lock held.
+    //
+    // The previous process's current.log (a finished job's log,
+    // or a crashed job's partial one) becomes previous.log, so
+    // reopening the app never wipes the log the user may still
+    // want to save. No new current.log is started here: a job
+    // start (start) creates it, and until then Save/Copy fall
+    // back to previous.log (readableFile).
+    private fun rotateOnceLocked(ctx: Context) {
+        if (rotated) return
+        rotated = true
         if (writer != null) return
         val cur = file(ctx)
         if (!cur.exists() || cur.length() == 0L) return
@@ -56,6 +77,11 @@ object LogStream {
     // current file (which may not exist yet).
     @Synchronized
     fun readableFile(ctx: Context): File {
+        // The first Save/Copy read of the process rotates the
+        // previous process's log aside before judging which file
+        // to offer, so the offer never serves the unrotated
+        // current.log the next job would truncate.
+        rotateOnceLocked(ctx)
         val cur = file(ctx)
         if (cur.exists() && cur.length() > 0) return cur
         val prev = previousFile(ctx)
@@ -74,6 +100,13 @@ object LogStream {
     fun start(ctx: Context, header: List<String>) {
         drainUiLines()
         synchronized(this) {
+            // Rotate the previous process's log aside before the
+            // truncate below (a no-op once any readableFile or
+            // earlier start already rotated this process): the
+            // drained UI lines above either landed in the writer
+            // being replaced or, with no writer open, appended
+            // through readableFile -- which rotates itself.
+            rotateOnceLocked(ctx)
             runCatching { writer?.flush(); writer?.close() }
             val f = file(ctx)
             runCatching { f.parentFile?.mkdirs() }
