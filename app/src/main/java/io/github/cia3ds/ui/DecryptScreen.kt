@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -2700,6 +2701,7 @@ fun DecryptScreen(state: DecryptUiState) {
                             title = entry.name,
                             subtitle = stringResource(R.string.multi_pick_verdict_unsettled),
                             icon = null,
+                            unsupported = true,
                             clear = ClearAction(
                                 onClick = onClear,
                                 enabled = tileClearEnabled,
@@ -2721,13 +2723,15 @@ fun DecryptScreen(state: DecryptUiState) {
                                     R.string.multi_pick_skipped_unsupported_reason
                                 }
                             ),
-                            // The archive reason is longer than a
-                            // narrow tile is wide: let it wrap to
-                            // two lines whole instead of ellipsising
-                            // mid-word ("...on its own inst...").
-                            subtitleMaxLines = if (skipped.isArchive) 2 else 1,
+                            // Both skipped reasons are longer than
+                            // a narrow tile is wide: let them wrap
+                            // to two lines whole instead of
+                            // ellipsising mid-word ("...on its own
+                            // inst...").
+                            subtitleMaxLines = 2,
                             icon = null,
                             reserveIconSlot = false,
+                            unsupported = !skipped.isArchive,
                             archiveIcon = if (skipped.isArchive) {
                                 archiveIconKindOf(skipped.name)
                             } else {
@@ -3579,6 +3583,11 @@ private fun PreviewCard(
     // A plain game tile passes neither.
     archiveIcon: ArchiveIconKind? = null,
     archiveBadge: Boolean = false,
+    // An unsupported (or unidentified) file's tile: a red X in
+    // the icon slot, at the game icons' size and place, instead
+    // of an empty slot. Takes the slot over an archive icon --
+    // the skipped-archive tiles that keep theirs never set it.
+    unsupported: Boolean = false,
 ) {
     // Wrapped once per distinct bitmap: asImageBitmap() per
     // recomposition would re-wrap every tile icon on each tick.
@@ -3603,7 +3612,7 @@ private fun PreviewCard(
                 // card is text-only without a banner icon. An archive
                 // tile's format icon takes the same slot at the same
                 // size, scanning or settled.
-                if (icon != null || reserveIconSlot || archiveIcon != null) {
+                if (icon != null || reserveIconSlot || archiveIcon != null || unsupported) {
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -3629,6 +3638,13 @@ private fun PreviewCard(
                                         .size(22.dp),
                                 )
                             }
+                        } else if (unsupported) {
+                            Icon(
+                                imageVector = Icons.Filled.Cancel,
+                                contentDescription = stringResource(R.string.unsupported_file),
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.fillMaxSize(),
+                            )
                         } else if (archiveIcon != null) {
                             ArchiveFormatIcon(
                                 archiveIcon,
