@@ -45,9 +45,8 @@ elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
 endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
-# Android bionic does not ship libiconv. Define a tiny shim that passes UTF-8 through
-# unchanged, which is sufficient for makerom's only use of iconv (filename conversion).
-add_compile_definitions(CIA3DS_BUILD=1)
+# CIA3DS_HW_AES must be a global definition: the vendored mbedtls aes.h
+# changes mbedtls_aes_context layout under it, so every target must agree.
 add_compile_definitions(CIA3DS_HW_AES=1)
 # 64-bit off_t on armeabi-v7a too: without this bionic's off_t is 32-bit and
 # every explicit file offset past 2 GiB truncates (lseek/pread/fseeko in our
@@ -64,8 +63,10 @@ set(MAKEROM_ROOT ${CTR_ROOT}/makerom)
 
 #-----------------------------------------------------------------------------
 # Vendored mbedTLS 2.x (the 3DSGuy fork shipped under ctrtool/deps/libmbedtls).
-# Used by libtoolchain (ctrtool side). makerom ships its own copy of crypto
-# code under makerom/src/crypto.c, so we only need this single mbedtls.
+# The single copy used by both ctrtool (via libtoolchain) and makerom
+# (makerom_static links mbedtls_static): makerom's own byte-identical copy
+# under makerom/deps/libmbedtls is not built -- compiling it too would put
+# duplicate mbedtls symbols in the .so, resolved only by archive order.
 #-----------------------------------------------------------------------------
 set(MBEDTLS_ROOT ${CTRTOOL_ROOT}/deps/libmbedtls)
 file(GLOB MBEDTLS_SOURCES "${MBEDTLS_ROOT}/src/*.c")
@@ -156,22 +157,17 @@ target_compile_definitions(ctrtool_static PRIVATE main=ctrtool_main)
 target_compile_options(ctrtool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
-# makerom: vendored mbedtls (separate copy under makerom/deps/libmbedtls),
-# libblz, libyaml, plus its src/. Built into a static lib with renamed main().
+# makerom: libblz, libyaml, plus its src/. Built into a static lib with
+# renamed main(). It links the single mbedtls_static above.
+#
+# iconv: makerom's oschar.c includes the NDK <iconv.h> and calls iconv(),
+# but bionic has no libiconv. Nobody includes patch/iconv_shim.h for
+# makerom; the shim works by link-time symbols -- patch/iconv_shim.c in
+# the cia3ds target below provides UTF-8-passthrough
+# iconv_open/iconv/iconv_close. The only iconv conversions are oschar.c's
+# UTF-16 helpers, reached only from makerom's RomFS directory code
+# (romfs_fs.c), which our -i partition rebuild never calls.
 #-----------------------------------------------------------------------------
-set(MAKEROM_MBEDTLS_ROOT ${MAKEROM_ROOT}/deps/libmbedtls)
-file(GLOB MAKEROM_MBEDTLS_SOURCES "${MAKEROM_MBEDTLS_ROOT}/library/*.c")
-if(NOT MAKEROM_MBEDTLS_SOURCES)
-    file(GLOB MAKEROM_MBEDTLS_SOURCES "${MAKEROM_MBEDTLS_ROOT}/src/*.c")
-endif()
-add_library(makerom_mbedtls_static STATIC ${MAKEROM_MBEDTLS_SOURCES})
-target_compile_options(makerom_mbedtls_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
-target_include_directories(makerom_mbedtls_static PUBLIC
-    ${MAKEROM_MBEDTLS_ROOT}/include
-)
-target_include_directories(makerom_mbedtls_static PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(makerom_mbedtls_static PUBLIC cia3ds_hw_aes_static)
-
 set(BLZ_ROOT ${MAKEROM_ROOT}/deps/libblz)
 file(GLOB BLZ_SOURCES "${BLZ_ROOT}/src/*.c")
 add_library(blz_static STATIC ${BLZ_SOURCES})
@@ -191,8 +187,7 @@ target_compile_definitions(yaml_static PRIVATE
     YAML_VERSION_STRING="0.2.5"
 )
 
-# Build makerom proper. oschar.c uses iconv(); patch it via a wrapper header
-# defined in patch/iconv_shim.h that supplies a UTF-8-passthrough no-op.
+# Build makerom proper.
 file(GLOB MAKEROM_SOURCES "${MAKEROM_ROOT}/src/*.c")
 list(REMOVE_ITEM MAKEROM_SOURCES "${MAKEROM_ROOT}/src/makerom.c")
 add_library(makerom_static STATIC
@@ -201,19 +196,17 @@ add_library(makerom_static STATIC
 )
 target_include_directories(makerom_static PUBLIC
     ${MAKEROM_ROOT}/src
-    ${MAKEROM_MBEDTLS_ROOT}/include
+    ${MBEDTLS_ROOT}/include
     ${BLZ_ROOT}/include
     ${YAML_ROOT}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/patch
 )
 target_link_libraries(makerom_static PUBLIC
-    makerom_mbedtls_static
+    mbedtls_static
     blz_static
     yaml_static
 )
 target_compile_definitions(makerom_static PRIVATE
     main=makerom_main
-    NO_ICONV=1
 )
 target_compile_options(makerom_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 

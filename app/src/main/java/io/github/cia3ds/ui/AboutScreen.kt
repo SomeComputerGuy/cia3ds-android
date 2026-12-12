@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,6 +65,21 @@ fun AboutScreen() {
             // composition, where every recomposition would re-trim
             // the full COPYING text on the main thread.
             licenses.map { (name, _) -> readLicenseAsset(ctx, name)?.trim() }
+        }
+    }
+    // The vendored third-party texts ship as the same generated assets
+    // (see app/build.gradle.kts), loaded the same way only while the
+    // section is shown. Null map: still loading; a null entry: that
+    // asset could not be read.
+    val thirdPartyLicenseTexts = produceState<Map<Int, String?>?>(null, fullLicenseShown) {
+        if (!fullLicenseShown) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            thirdPartyLicenseAssets.associate { (titleRes, asset) ->
+                titleRes to readLicenseAsset(ctx, asset)?.trim()
+            }
         }
     }
     val scroll = rememberScrollState()
@@ -160,6 +176,30 @@ fun AboutScreen() {
                             labelRes = license.second,
                             text = if (texts == null) "" else text ?: loadFailed,
                         )
+                    }
+                    val thirdPartyTexts = thirdPartyLicenseTexts.value
+                    for ((titleRes, _) in thirdPartyLicenseAssets) {
+                        key(titleRes) {
+                            val boxScroll = rememberScrollState()
+                            Text(
+                                stringResource(titleRes),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(240.dp)
+                                    .verticalScroll(boxScroll),
+                            ) {
+                                val text = thirdPartyTexts?.get(titleRes)
+                                Text(
+                                    text ?: if (thirdPartyTexts != null) loadFailed else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -260,3 +300,19 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
     runCatching {
         ctx.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }.getOrNull()
+
+// Heading string resource to generated asset name (app/build.gradle.kts)
+// for every vendored third-party text compiled into libcia3ds.so.
+// mbedTLS ships its short LICENSE pointer as an asset too, but the
+// Apache text below is the full license; libblz's GPL text is the
+// COPYING shown above.
+private val thirdPartyLicenseAssets = listOf(
+    R.string.about_license_project_ctr to "Project_CTR-LICENSE",
+    R.string.about_license_libyaml to "libyaml-LICENSE",
+    R.string.about_license_libfmt to "libfmt-LICENSE",
+    R.string.about_license_libtoolchain to "libtoolchain-LICENSE",
+    R.string.about_license_libnintendo_n3ds to "libnintendo-n3ds-LICENSE",
+    R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
+    R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
+    R.string.about_license_ndstool to "ndstool-COPYING",
+)

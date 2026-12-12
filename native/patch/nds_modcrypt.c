@@ -302,8 +302,8 @@ static const uint8_t kHmacSha1Key[64] = {
  * areas in turn, through the same modcrypt_xor_segment) to another.
  * Sets *stored_match / *decrypted_match when a form's digest equals
  * the 20 bytes at header+digest_off. Returns 0,
- * or -1 on a read/crypto failure (caller treats the binary as no
- * evidence). */
+ * or -1 on a read/crypto failure (caller fails the whole detect
+ * with EIO; no verdict is drawn from partial evidence). */
 static int binary_digest_matches(int fd, const uint8_t *header,
                                  uint32_t region_off, uint32_t region_size,
                                  const struct NdsModcryptArea areas[2],

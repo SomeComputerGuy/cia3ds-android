@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.NdsVerdict
@@ -18,10 +19,11 @@ sealed interface SpaceCheckResult {
 private const val TAG = "cia3ds-space"
 
 const val SPACE_HEADROOM_MULTIPLIER = 3.0
-const val NCSD_SPACE_HEADROOM_MULTIPLIER = 4.0
+const val NCSD_SPACE_HEADROOM_MULTIPLIER = 3.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.5
 const val TWL_CIA_SPACE_HEADROOM_MULTIPLIER = 3.0
 const val ARCHIVE_TEMP_EXTRA_MULTIPLIER = 1.0
+const val EXTRA_COPY_MULTIPLIER = 1.0
 
 // The one headroom chooser, beside the constants it selects among.
 // isNds is the caller's sniff verdict for the input (never a name
@@ -45,25 +47,41 @@ const val ARCHIVE_TEMP_EXTRA_MULTIPLIER = 1.0
 // Measured with the host driver on real dumps (direct fd, no
 // staging copy) the work dir peaks at 2.0x the input for the
 // makerom rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
-// already-decrypted conversion), so cache 2.0x + destination
-// output 1.0x = 3.0; a pipe-backed input adds its one staged
-// input copy on top of the cache peak (the fromArchive charge below
-// covers that shape for archive inputs). The NCSD streaming rebuild
-// keeps 4.0: same partitions + one partition's regions at peak
-// (2.0x direct-fd), + 1.0x staged pipe copy = 3.0x cache, + the
-// 1.0x streamed destination. fromArchive adds one extracted-archive
-// temp copy of the input on top of the base peak in every branch --
-// false once that temp already exists (its bytes are already out of
-// the free-space total). threeDsRomName + useNcsdRebuild pick the
+// already-decrypted conversion; the NCSD streaming rebuild peaks
+// at the same 2.0x direct-fd: same partitions + one partition's
+// regions), so cache 2.0x + destination output 1.0x = 3.0 for both
+// the plain and the NCSD branch.
+//
+// needsStaging charges the one staged input copy the native side
+// makes -- and retains for the whole job -- whenever it cannot be
+// handed the input fd directly (try_fd_path in
+// native/jni/jni_util.h: a pipe or otherwise non-seekable /
+// non-regular fd; see inputNeedsStaging): +1.0x in cache, on top
+// of the direct-fd peaks above. It is charged only where the base
+// excludes that copy (plain 3DS and NCSD): the NDS base already
+// counts its staged copy (nativeProcessNds stages a regular fd
+// too whenever an op applies, and the pipe stage is that same
+// copy), and the TWL base already counts the staged CIA beside
+// the extracted SRL, so charging it again there would double-count
+// the same bytes. zipTemp is the extracted-entry temp copy at the
+// pre-extract peak (a zip entry's temp, or any archive entry's
+// staged temp): it exists alongside the whole job peak (the
+// native side stages its own copy from it where it stages at
+// all), so it adds +1.0x in every branch -- false once that temp
+// already exists (its bytes are already out of the free-space
+// total). fromArchive is that same archive-temp charge under its
+// archive-branch name. threeDsRomName + useNcsdRebuild pick the
 // NCSD rebuild multiplier. spaceChargeBytes splits that total per
 // volume (see below); the split sums back to the multiplier, so a
 // job whose staging and destination share one volume is charged
-// exactly the multiplier as before (plus any stagedArchiveBytes the
-// caller passes, which rides on the cache side on top of the
+// exactly the multiplier as before (plus any stagedArchiveBytes
+// the caller passes, which rides on the cache side on top of the
 // split).
 fun spaceHeadroomMultiplier(
     isNds: Boolean,
     isTwlCia: Boolean = false,
+    needsStaging: Boolean = false,
+    zipTemp: Boolean = false,
     fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
@@ -74,7 +92,12 @@ fun spaceHeadroomMultiplier(
         threeDsRomName && useNcsdRebuild -> NCSD_SPACE_HEADROOM_MULTIPLIER
         else -> SPACE_HEADROOM_MULTIPLIER
     }
-    return if (fromArchive) base + ARCHIVE_TEMP_EXTRA_MULTIPLIER else base
+    val extra = when {
+        zipTemp || fromArchive -> EXTRA_COPY_MULTIPLIER
+        needsStaging && !isNds && !isTwlCia -> EXTRA_COPY_MULTIPLIER
+        else -> 0.0
+    }
+    return base + extra
 }
 
 // The one verdict-to-charge mapping, next to the multiplier it feeds:
@@ -106,19 +129,22 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts (region files and, after makerom, the
 // partitions are freed as consumed, so they are not on top of
-// that peak), plus the archive temp when fromArchive (a cache copy,
+// that peak), plus the archive temp when zipTemp/fromArchive and
+// the pipe-staged input copy where needsStaging (cache copies,
 // already inside that rest), plus stagedArchiveBytes when the
-// caller staged its archive to a cache file to read it (the stage
-// copy's real length, on the cache side on top of the split). A
-// negative input size is the unknown sentinel (the provider
-// reported no size): it charges nothing for the input, so the
-// check reads Unknown and proceeds -- never a fabricated 0-byte
-// input the gate would pass as measured; a staged length is a
-// measured copy either way, so it still charges.
+// caller staged its archive to a cache file to read it (the
+// stage copy's real length, on the cache side on top of the
+// split). A negative input size is the unknown sentinel (the
+// provider reported no size): it charges nothing for the input,
+// so the check reads Unknown and proceeds -- never a fabricated
+// 0-byte input the gate would pass as measured; a staged length
+// is a measured copy either way, so it still charges.
 fun spaceChargeBytes(
     inputSizeBytes: Long,
     isNds: Boolean,
     isTwlCia: Boolean = false,
+    needsStaging: Boolean = false,
+    zipTemp: Boolean = false,
     fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
@@ -131,6 +157,8 @@ fun spaceChargeBytes(
         spaceHeadroomMultiplier(
             isNds = isNds,
             isTwlCia = isTwlCia,
+            needsStaging = needsStaging,
+            zipTemp = zipTemp,
             fromArchive = fromArchive,
             threeDsRomName = threeDsRomName,
             useNcsdRebuild = useNcsdRebuild,
@@ -149,19 +177,45 @@ private fun fsidOf(path: String): Long? =
     runCatching { Os.statvfs(path).f_fsid }.getOrNull()
 
 // The (cache, destination) volumes resolved once, so every space
-// check for one item -- the service checks pre-extract, pre-sniff
-// and post-sniff -- reuses the same StatFs / DocumentsProvider /
-// fd resolution instead of paying it per check. Resolving is the
-// expensive part (see resolveSpaceVolumes); checking is then just
-// arithmetic on the snapshot. The one case a snapshot goes stale
-// mid-item is an archive extraction writing its temp into the cache
-// volume; the service drops and re-resolves after a successful
-// extract, so no check ever gates on free space the temp already
-// took.
+// check for one batch -- the service checks pre-extract, pre-sniff
+// and post-sniff for every item -- reuses the same resolution
+// instead of paying it per check or per item. Resolving is the
+// expensive part (see resolveSpaceVolumes: a provider query and
+// an fd open on the destination side); checking is then just
+// arithmetic on the snapshot. The snapshots go stale only where
+// bytes move: an archive extraction writes its temp into the cache
+// volume, each finished item's output shrinks the destination,
+// and each item's temp deletion frees cache again. refreshed()
+// re-reads only the StatFs of the paths the volumes were resolved
+// from (local syscalls, no provider round-trip; a side resolved
+// through a transient fd keeps its snapshot, having no path to
+// re-read), so the service refreshes after an extract and at each
+// item boundary instead of re-resolving the destination volume
+// per item.
 class SpaceVolumes internal constructor(
     private val cacheVolume: SpaceVolume?,
     private val destVolume: SpaceVolume?,
+    private val cachePath: String? = null,
+    private val destPath: String? = null,
 ) {
+    // A copy of these volumes with free space re-read from the
+    // paths they were resolved from. A path that no longer
+    // resolves keeps the snapshot it had.
+    fun refreshed(): SpaceVolumes {
+        fun fresh(volume: SpaceVolume?, path: String?): SpaceVolume? {
+            if (volume == null || path == null) return volume
+            val available = runCatching { StatFs(path).availableBytes }.getOrNull()
+                ?: return volume
+            return volume.copy(availableBytes = available)
+        }
+        return SpaceVolumes(
+            fresh(cacheVolume, cachePath),
+            fresh(destVolume, destPath),
+            cachePath,
+            destPath,
+        )
+    }
+
     fun checkFreeSpace(
         cacheNeededBytes: Long,
         destNeededBytes: Long,
@@ -215,12 +269,16 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
         .onFailure { Log.w(TAG, "StatFs(cache) failed", it) }
         .getOrNull()?.let { SpaceVolume(it, fsidOf(ctx.cacheDir.path)) }
 
-    val destVolume = destinationUri?.let { volumeForUri(ctx, it) }
+    val (destVolume, destPath) = destinationUri?.let { volumeForUri(ctx, it) }
+        ?: (null to null)
 
-    return SpaceVolumes(cacheVolume, destVolume)
+    return SpaceVolumes(cacheVolume, destVolume, ctx.cacheDir.path, destPath)
 }
 
-private fun volumeForUri(ctx: Context, uri: Uri): SpaceVolume? {
+// The destination volume and the local path it was resolved from
+// (null when resolved through a transient fd, whose /proc path
+// dies with the fd): the path is what refreshed() re-StatFs'es.
+private fun volumeForUri(ctx: Context, uri: Uri): Pair<SpaceVolume?, String?> {
     runCatching {
         val doc = if (DocumentsContractTreeId(uri)) {
             DocumentFile.fromTreeUri(ctx, uri)
@@ -235,18 +293,18 @@ private fun volumeForUri(ctx: Context, uri: Uri): SpaceVolume? {
             val f = java.io.File(candidate)
             if (f.exists()) {
                 val avail = StatFs(f.path).availableBytes
-                if (avail > 0) return SpaceVolume(avail, fsidOf(f.path))
+                if (avail > 0) return SpaceVolume(avail, fsidOf(f.path)) to f.path
             }
         }
     }.onFailure { Log.w(TAG, "volumeForUri tree path failed", it) }
 
     runCatching {
         ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            return volumeFromFd(pfd)
+            return volumeFromFd(pfd) to null
         }
     }.onFailure { Log.w(TAG, "volumeForUri fd path failed", it) }
 
-    return null
+    return null to null
 }
 
 private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
@@ -258,6 +316,32 @@ private fun volumeFromFd(pfd: ParcelFileDescriptor): SpaceVolume? {
 private fun DocumentsContractTreeId(uri: Uri): Boolean {
     val segments = uri.pathSegments
     return segments.size >= 2 && segments[0] == "tree"
+}
+
+// Whether the native side will stage a whole copy of this input
+// into the cache work dir instead of reading it by fd: the same
+// first checks its try_fd_path makes (native/jni/jni_util.h) --
+// the fd must be a regular file and seekable -- so a pipe or
+// other streaming-provider fd needs staging and a regular file
+// does not. The native /proc/self/fd open probe is not repeated:
+// an fd this process just opened opens by path. An input that
+// cannot be opened or stat'ed here is charged as staging (the
+// safe side: the job fails to open it anyway, and an uncharged
+// pipe copy is the ENOSPC-mid-job failure this charge exists to
+// prevent). Callers run this on IO: opening the input is a
+// provider round-trip, and once per item (its result goes into
+// the space charge), never per check.
+fun inputNeedsStaging(ctx: Context, uri: Uri): Boolean {
+    val pfd = runCatching { ctx.contentResolver.openFileDescriptor(uri, "r") }
+        .getOrNull() ?: return true
+    pfd.use { pfd ->
+        val stat = runCatching { Os.fstat(pfd.fileDescriptor) }.getOrNull()
+            ?: return true
+        if (!OsConstants.S_ISREG(stat.st_mode)) return true
+        runCatching { Os.lseek(pfd.fileDescriptor, 0, OsConstants.SEEK_CUR) }
+            .getOrElse { return true }
+        return false
+    }
 }
 
 fun formatBytes(bytes: Long): String {

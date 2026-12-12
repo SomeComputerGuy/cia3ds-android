@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "io_util.h"
 #include "log.h"
 
 /* JNI plumbing shared by cia3ds_jni.cpp and nds_jni.cpp: the progress
@@ -144,6 +145,47 @@ struct SeedFetcher {
     }
 };
 
+/* Per-call sniff cancel token: the Kotlin side owns an atomic flag
+ * set from invokeOnCompletion of a bare child job of the sniff
+ * caller, and this poller asks it between chunks. Distinct from
+ * g_cancel (the job
+ * flag in cancel_flag.h): cancelling a sniff must not poison a job
+ * queued behind it on g_process_mutex, so the sniff wrapper never
+ * sets g_cancel -- the native side polls both. */
+struct CancelPoller {
+    JNIEnv *env;
+    jobject callback;
+    jmethodID isCancelled;
+
+    bool cancelled() const {
+        if (!callback || !isCancelled) return false;
+        jboolean r = env->CallBooleanMethod(callback, isCancelled);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return r == JNI_TRUE;
+    }
+};
+
+inline CancelPoller cancel_poller(JNIEnv *env, jobject callback) {
+    CancelPoller poller{env, callback, nullptr};
+    if (callback) {
+        jclass cls = env->GetObjectClass(callback);
+        if (!cls) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetObjectClass for isCancelled failed");
+            return poller;
+        }
+        poller.isCancelled = env->GetMethodID(cls, "isCancelled", "()Z");
+        if (!poller.isCancelled && env->ExceptionCheck()) {
+            env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_ERROR, "cia3ds-jni",
+                                "GetMethodID on isCancelled failed");
+        }
+        env->DeleteLocalRef(cls);
+    }
+    return poller;
+}
+
 inline SeedFetcher seed_fetcher(JNIEnv *env, jobject callback) {
     SeedFetcher fetcher{env, callback, nullptr};
     if (callback) {
@@ -241,12 +283,6 @@ inline bool prepare_work_dir(const std::string &tmp_dir, const std::string &work
     struct stat st;
     return stat(work.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
-
-/* Closes an fd the caller opened itself on scope exit. */
-struct FdGuard {
-    int fd = -1;
-    ~FdGuard() { if (fd >= 0) ::close(fd); }
-};
 
 /* Hands a tool a /proc/self/fd/<dup> path to inFd instead of a
  * staged copy, when inFd is a seekable regular file whose fd path

@@ -12,10 +12,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.documentfile.provider.DocumentFile
@@ -141,11 +142,15 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                     }
                 },
             ) { innerPadding ->
+                // Scaffold's content padding already includes the
+                // window insets (no bottom bar, so its bottom is
+                // exactly the navigation-bar inset): adding
+                // navigationBarsPadding() on top would double it
+                // and leave a dead band under the bottom bar.
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
-                        .navigationBarsPadding(),
+                        .padding(innerPadding),
                 ) {
                     when (screen) {
                         Screen.Decrypt -> DecryptScreen(decryptState)
@@ -246,7 +251,26 @@ private fun LogMenu() {
                                         raf.seek(start)
                                         val buf = ByteArray((raf.length() - start).toInt())
                                         raf.readFully(buf)
-                                        String(buf, Charsets.UTF_8)
+                                        // A tail cut lands at an
+                                        // arbitrary byte: start at
+                                        // the next line boundary so
+                                        // the paste never begins
+                                        // mid-line (or mid-UTF-8
+                                        // character), and mark the
+                                        // truncation for whoever
+                                        // reads the pasted log.
+                                        val tailStart = if (start > 0) {
+                                            val nl = buf.indexOf('\n'.code.toByte())
+                                            if (nl >= 0) nl + 1 else buf.size
+                                        } else {
+                                            0
+                                        }
+                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                        if (start > 0) {
+                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                        } else {
+                                            tail
+                                        }
                                     }
                                 }.getOrNull()
                             }
@@ -270,35 +294,55 @@ private val TOP_BAR_HEIGHT = 48.dp
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
-    TopAppBar(
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Image(
-                    painter = painterResource(R.drawable.app_logo),
-                    contentDescription = null,
-                    modifier = Modifier.size(28.dp).clip(CircleShape),
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleMedium)
-            }
-        },
-        expandedHeight = TOP_BAR_HEIGHT,
-        actions = {
-            IconButton(onClick = onSettings) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = stringResource(R.string.nav_settings),
-                )
-            }
-            LogMenu()
-            IconButton(onClick = onAbout) {
-                Icon(
-                    imageVector = Icons.Filled.Info,
-                    contentDescription = stringResource(R.string.nav_about),
-                )
-            }
-        },
-    )
+    // Under 380dp of bar width the app name at titleMedium no longer
+    // fits beside the logo and the three 48dp actions (at 320dp the
+    // title slot is ~125dp for ~138dp of titleMedium glyphs, so it
+    // ellipsized to "CIA/NDS Decr..."), so there it drops to
+    // titleSmall with a smaller logo instead of wrapping. Keyed on
+    // the bar's own width, not the screen's, so a narrow split-screen
+    // pane counts too. The one-line ellipsis stays as the safety net
+    // for larger font scales.
+    BoxWithConstraints {
+        val compactTitle = maxWidth < 380.dp
+        TopAppBar(
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(R.drawable.app_logo),
+                        contentDescription = null,
+                        modifier = Modifier.size(if (compactTitle) 20.dp else 28.dp).clip(CircleShape),
+                    )
+                    Spacer(Modifier.width(if (compactTitle) 4.dp else 10.dp))
+                    Text(
+                        stringResource(R.string.app_name),
+                        style = if (compactTitle) {
+                            MaterialTheme.typography.titleSmall
+                        } else {
+                            MaterialTheme.typography.titleMedium
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            expandedHeight = TOP_BAR_HEIGHT,
+            actions = {
+                IconButton(onClick = onSettings) {
+                    Icon(
+                        imageVector = Icons.Filled.Settings,
+                        contentDescription = stringResource(R.string.nav_settings),
+                    )
+                }
+                LogMenu()
+                IconButton(onClick = onAbout) {
+                    Icon(
+                        imageVector = Icons.Filled.Info,
+                        contentDescription = stringResource(R.string.nav_about),
+                    )
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

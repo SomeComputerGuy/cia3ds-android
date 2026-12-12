@@ -50,13 +50,18 @@ object LogStream {
         return cur
     }
 
+    // header is the caller's already-built session header (the
+    // same list its BatchLog opened with): the header's volatile
+    // lines (start time, free RAM/storage) are computed once per
+    // job, so the in-app log and the saved log file start with
+    // identical lines instead of two readings taken moments apart.
     @Synchronized
-    fun start(ctx: Context) {
+    fun start(ctx: Context, header: List<String>) {
         runCatching { writer?.flush(); writer?.close() }
         val f = file(ctx)
         runCatching { f.parentFile?.mkdirs() }
         writer = runCatching { PrintWriter(FileWriter(f, false), false) }.getOrNull()
-        SessionInfo.header().forEach { line -> this.append(line) }
+        header.forEach { line -> this.append(line) }
     }
 
     @Synchronized

@@ -3,10 +3,11 @@
     native <methods>;
 }
 
-# Progress / log / seed callbacks invoked from native code
+# Progress / log / seed / sniff-cancel callbacks invoked from native code
 -keep class io.github.cia3ds.jni.NativeProgressCallback { *; }
 -keep class io.github.cia3ds.jni.NativeLogCallback { *; }
 -keep class io.github.cia3ds.jni.NativeSeedFetcherCallback { *; }
+-keep class io.github.cia3ds.jni.NativeSniffCancelCallback { *; }
 -keep class io.github.cia3ds.jni.Cia3ds { *; }
 -keep class io.github.cia3ds.jni.DecryptResult { *; }
 
@@ -25,3 +26,8 @@
 -keep class io.github.cia3ds.jni.ArchiveExtractResult { *; }
 -keep class io.github.cia3ds.jni.ArchiveCallback { *; }
 -keep class io.github.cia3ds.jni.ArchiveNative { *; }
+
+# CiaProfileResult is constructed and filled from native code too
+# (nativeCiaProfile: FindClass + no-arg ctor + GetFieldID
+# titleId/kind/version/alreadyDecrypted/isNcsd).
+-keep class io.github.cia3ds.jni.Cia3ds$CiaProfileResult { *; }

@@ -29,6 +29,8 @@ extern "C" {
 int makerom_main(int argc, char *argv[]);
 }
 
+#include "mbedtls/aesni.h"
+
 #include "argv.h"
 #include "cancel_flag.h"
 #include "copy_file.h"
@@ -218,9 +220,24 @@ struct Partition {
     uint32_t content_id;
 };
 
+/* makerom's IsUpdateCfa test (makerom/src/ncch.c) on the partition at
+ * `off` in `fd`: the NCCH content type is flags[5] >> 2 (byte 0x18D;
+ * ncch_content_bitmask in makerom/src/ncch.h), 1 = SystemUpdate,
+ * 5 = ExtendedSystemUpdate. A partition whose header cannot be read
+ * as an NCCH is not an update CFA. */
+bool partition_is_update_cfa(int fd, uint64_t off) {
+    uint8_t hdr[0x200];
+    if (!pread_full(fd, hdr, sizeof(hdr), off)) return false;
+    if (memcmp(hdr + 0x100, "NCCH", 4) != 0) return false;
+    uint8_t content_type = hdr[0x18D] >> 2;
+    return content_type == 1 || content_type == 5;
+}
+
 bool carve_ncsd_partitions(const std::string &input_path,
                            const std::string &contents_dir,
                            std::vector<Partition> &out,
+                           bool skip_update_cfa,
+                           const LogSink *sink = nullptr,
                            const CopyOptions &opts = {}) {
     int fd = open(input_path.c_str(), O_RDONLY | O_LARGEFILE);
     if (fd < 0) return false;
@@ -238,6 +255,17 @@ bool carve_ncsd_partitions(const std::string &input_path,
         if (blk_size == 0) continue;
         uint64_t off = (uint64_t)blk_off * ncsd.block_size;
         uint64_t len = (uint64_t)blk_size * ncsd.block_size;
+        /* System-update CFAs belong to the NCSD layout, not to a CIA:
+         * makerom's own CCI->CIA conversion drops them (cia.c
+         * IsUpdateCfa test), but its -i path does not, so a CIA-bound
+         * carve must not copy, decrypt or pass them on (tens to
+         * hundreds of MiB of bloat as a bogus content). The NCSD
+         * rebuild keeps every partition, so it never skips. */
+        if (skip_update_cfa && partition_is_update_cfa(fd, off)) {
+            if (sink) sink->emitf("skipping system-update partition in slot %d (%llu bytes): not part of a CIA",
+                                  i, (unsigned long long)len);
+            continue;
+        }
         char name[32];
         snprintf(name, sizeof(name), "c.%04x.%08x", i, i);
         std::string dst = contents_dir + "/" + name;
@@ -607,8 +635,19 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
 
     sink.emitf("== cia3ds: decrypt %s (wantCci=%d) ==",
                orig_name.c_str(), (int)wantCci);
-    sink.emitf("aes-backend: %s",
-               cia3ds_aes_arm_available() ? "ARMv8 crypto" : "software");
+    /* Name the AES backend actually in use: ARMv8 crypto extensions,
+     * AES-NI on x86_64 (mbedtls_aesni_has_support, as aes.c dispatches),
+     * or plain software otherwise. */
+    const char *aes_backend = "software";
+    if (cia3ds_aes_arm_available()) {
+        aes_backend = "ARMv8 crypto";
+    }
+#if defined(MBEDTLS_AESNI_C) && defined(MBEDTLS_HAVE_X86_64)
+    else if (mbedtls_aesni_has_support(MBEDTLS_AESNI_AES)) {
+        aes_backend = "AES-NI";
+    }
+#endif
+    sink.emitf("aes-backend: %s", aes_backend);
 
     /* The cancel flag is cleared by Kotlin in runNative, under
      * nativeJobMutex before this call (see nativeClearCancel): a
@@ -800,7 +839,11 @@ Java_io_github_cia3ds_jni_Cia3ds_nativeDecryptCia(
         sink.emit("input is NCSD (.3ds/.cci); carving partitions directly");
         CopyOptions carve_opts;
         carve_opts.cancelled = cancelled;
-        if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions, carve_opts)) {
+        /* A CIA output drops system-update partitions at carve time
+         * (see carve_ncsd_partitions); an NCSD rebuild keeps them. */
+        bool skip_update_cfa = !produced_is_ncsd(wantCci, info.is_3ds, info.kind);
+        if (!carve_ncsd_partitions(input_path_for_tools, contents_dir, partitions,
+                                   skip_update_cfa, &sink, carve_opts)) {
             if (cancelled()) {
                 sink.emit("Cancelled by user.");
                 return 13;
@@ -1304,6 +1347,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
         if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
     }
+    if (sniffed.is_3ds) {
+        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
+        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
+    }
 
     if (parsed && icon.size() == (size_t)kIconDim * kIconDim * 4) {
         jbyteArray arr = env->NewByteArray((jsize)icon.size());
@@ -1311,6 +1358,60 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         jfieldID f = env->GetFieldID(cls, "iconRgba", "[B");
         env->SetObjectField(result, f, arr);
         env->DeleteLocalRef(arr);
+    }
+    return result;
+}
+
+/* The header-only 3DS profile behind the already-decrypted
+ * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
+ * alone -- title, kind, decrypted state, NCSD-or-CIA -- with no
+ * staging copy, ctrtool run or seed fetch, so deciding a skip
+ * never pays for the pipeline it skips. Null when the sniff
+ * cannot settle (a pipe fd cannot be pread, or the file is not
+ * a CIA/NCSD): the caller falls through to the decrypt entry,
+ * whose own sniff settles the same fields. A DSiWare CIA is
+ * null here too: it is an NDS-family input and the NDS sniff
+ * decides for it. Never clears g_cancel, like preview: this
+ * call does not poll it, and clearing would steal a stop
+ * pressed for a job queued on g_process_mutex behind it. */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+    JNIEnv *env, jobject /*thiz*/, jint inFd) {
+
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
+    SniffedMetadata sniffed;
+    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid
+        || sniffed.is_twl_cia) {
+        return nullptr;
+    }
+    CiaKind kind = classify_kind(sniffed.title_id);
+
+    jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$CiaProfileResult");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jobject result = env->NewObject(cls, ctor);
+    if (!result) return nullptr;
+
+    auto set_string = [&](const char *field, const std::string &val) {
+        jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
+        if (!f) return;
+        jstring js = env->NewStringUTF(val.c_str());
+        env->SetObjectField(result, f, js);
+        env->DeleteLocalRef(js);
+    };
+    set_string("titleId", sniffed.title_id);
+    set_string("kind", kind_to_suffix(kind));
+    set_string("version",
+               sniffed.title_version.empty() ? std::string("0")
+                                             : sniffed.title_version);
+    if (sniffed.already_decrypted) {
+        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
+        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+    }
+    if (sniffed.is_3ds) {
+        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
+        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
     }
     return result;
 }

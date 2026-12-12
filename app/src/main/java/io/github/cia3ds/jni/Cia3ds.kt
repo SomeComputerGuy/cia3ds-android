@@ -7,6 +7,7 @@ import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.inputExtensionOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -24,6 +25,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class Cia3ds private constructor(private val appCtx: Context) {
 
@@ -50,7 +52,13 @@ class Cia3ds private constructor(private val appCtx: Context) {
         seedFetcher: NativeSeedFetcherCallback?,
     ): PreviewResult?
 
-    private external fun nativeNdsInfo(inFd: Int, tmpDir: String): NdsInfoResult?
+    private external fun nativeNdsInfo(
+        inFd: Int,
+        tmpDir: String,
+        sniffCancel: NativeSniffCancelCallback,
+    ): NdsInfoResult?
+
+    private external fun nativeCiaProfile(inFd: Int): CiaProfileResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
@@ -86,6 +94,23 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     val isNativeBusy: Boolean get() = nativeJobMutex.isLocked
 
+    // Suspends until no native job holds nativeJobMutex, i.e. the
+    // last native call has returned and released its descriptors.
+    // The service's job awaits this in its terminal paths before
+    // publishing Done/Cancelled: a cancel completes the collector
+    // (and the runNative caller) while the NonCancellable producer
+    // is still inside native, and the job must not read as over
+    // until that producer has really stopped. NonCancellable
+    // makes the wait itself uncancellable, for exactly the
+    // cancelled-collector case: the lock then only ever waits on
+    // the finishing native call, never on a live one.
+    suspend fun awaitNativeIdle() {
+        withContext(NonCancellable) {
+            nativeJobMutex.lock()
+            nativeJobMutex.unlock()
+        }
+    }
+
     private suspend fun decrypt(
         input: Uri,
         output: Uri,
@@ -93,51 +118,73 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNative(
-        input = input,
-        output = output,
-        errorLabel = "Native decrypt threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { inFd, outFd, pcb, lcb ->
-            ensureSeedDb()
-            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-            val fetcher = SeedFetcher(appCtx)
-            val scb = NativeSeedFetcherCallback { tid ->
-                runBlocking { fetcher.fetch(tid) { line ->
-                    LogStream.append(line)
-                    logEmit(line)
-                } }
+    ): DecryptResult {
+        // The job collecting this decrypt's flow: its cancellation
+        // is what the seed callback below polls between CDN
+        // attempts (see there).
+        val callerJob = currentCoroutineContext().job
+        return runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native decrypt threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                ensureSeedDb()
+                val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+                val fetcher = SeedFetcher(appCtx)
+                val scb = NativeSeedFetcherCallback { tid ->
+                    // The CDN lookup can take tens of seconds; wire
+                    // this call's own job into it so a cancel lands
+                    // between its country attempts (native polls its
+                    // cancel flag only after this callback returns).
+                    // Cancellation folds to null at this JNI boundary:
+                    // native then falls back as it would for no seed.
+                    try {
+                        runBlocking {
+                            fetcher.fetch(
+                                tid,
+                                { line ->
+                                    LogStream.append(line)
+                                    logEmit(line)
+                                },
+                                isCancelled = { callerJob.isCancelled },
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        null
+                    }
+                }
+                nativeDecryptCia(
+                    inFd,
+                    outFd,
+                    seedDbFile().absolutePath,
+                    tmpDir,
+                    originalName,
+                    format.useNcsdRebuild,
+                    pcb,
+                    lcb,
+                    scb,
+                )
+            },
+        ) { rc ->
+            when (rc) {
+                0 -> DecryptResult.Success
+                10 -> DecryptResult.AlreadyDecrypted
+                11 -> DecryptResult.Failure("ctrtool extracted no contents from this file (corrupt or unsupported file)")
+                12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (wrong file type, or corrupt)")
+                13 -> DecryptResult.Cancelled
+                6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
+                5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
+                1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
+                2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
+                4 -> DecryptResult.Failure("Could not write the result to the chosen output (out of storage, or destination unwritable)")
+                7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
+                8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
+                9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
+                25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
+                else -> DecryptResult.Failure("Engine error code $rc")
             }
-            nativeDecryptCia(
-                inFd,
-                outFd,
-                seedDbFile().absolutePath,
-                tmpDir,
-                originalName,
-                format.useNcsdRebuild,
-                pcb,
-                lcb,
-                scb,
-            )
-        },
-    ) { rc ->
-        when (rc) {
-            0 -> DecryptResult.Success
-            10 -> DecryptResult.AlreadyDecrypted
-            11 -> DecryptResult.Failure("ctrtool extracted no contents from this file (corrupt or unsupported file)")
-            12 -> DecryptResult.Failure("Not a recognised CIA/3DS/CCI (wrong file type, or corrupt)")
-            13 -> DecryptResult.Cancelled
-            6 -> DecryptResult.Failure("Could not find any NCCH partitions in this file (malformed, truncated, or unusual layout)")
-            5 -> DecryptResult.Failure("ctrtool could not extract partitions (file may be corrupt, truncated, or missing keys/seed)")
-            1 -> DecryptResult.Failure("Could not create the engine's work directory (out of storage, or app cache unwritable)")
-            2 -> DecryptResult.Failure("Could not stage the input file (out of storage, or source no longer reachable)")
-            4 -> DecryptResult.Failure("Could not write the result to the chosen output (out of storage, or destination unwritable)")
-            7 -> DecryptResult.Failure("makerom could not rebuild the CIA (out of storage, corrupt partitions, or unusual title metadata)")
-            8 -> DecryptResult.Failure("Decrypted, but writing the result to your chosen output failed (out of storage, or destination unwritable)")
-            9 -> DecryptResult.Failure("Could not decrypt or splice an NCCH region (file may be corrupt, truncated, or missing keys/seed)")
-            25 -> DecryptResult.Failure("This is a DSiWare CIA; it is decrypted as a DS/DSi title (pick the .nds/.dsi output)")
-            else -> DecryptResult.Failure("Engine error code $rc")
         }
     }
 
@@ -171,18 +218,119 @@ class Cia3ds private constructor(private val appCtx: Context) {
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext NdsSniffResult.Failed("cannot open input")
             pfd.use { pfd ->
-                // Drop any stale cancel flag before the native call,
-                // under nativeJobMutex and with the isCancelled check
-                // after it, exactly as runNative does for jobs: this
-                // wrapper bypasses runNative, and nativeNdsInfo's
-                // slow paths poll the flag but never clear it (a
-                // clear after g_process_mutex would steal a stop
-                // pressed for a job queued behind this sniff). Only
-                // the clear needs the mutex -- runNative holds it
-                // across its own clear and native call, so this
-                // clear can never land in between; a stop landing
-                // after it is seen by the sniff's polls, which abort
-                // the sniff without clearing it away from the job.
+                // The sniff's own cancel token, like runNative's
+                // child-job handle but never the job flag: this
+                // wrapper bypasses runNative, and the blocking
+                // native call is not interruptible by the caller
+                // cancelling, so cancelling the caller's job (picking
+                // another file, dismissing a scan, Stop during batch
+                // prep) sets this per-call token from
+                // invokeOnCompletion, which nativeNdsInfo's slow
+                // (staging/extraction) paths poll alongside g_cancel.
+                // Setting g_cancel here instead would poison a job
+                // queued behind this sniff on g_process_mutex. The
+                // token is registered on a bare child job (no body,
+                // as in runNative) so it completes -- and its handler
+                // fires -- the moment the caller is cancelled, while
+                // this thread is still inside native; the coroutine's
+                // own job would not complete until the native call
+                // returned. Registering before the clear below means
+                // a cancel landing before the native call is caught
+                // by the isCancelled check and one landing after it
+                // is seen by the polls; the trailing check after the
+                // call turns an aborted sniff into
+                // CancellationException rather than a Failed verdict.
+                // The handler is disposed once native has returned
+                // (it no longer polls); setting the token after that
+                // is harmless.
+                val callerJob = currentCoroutineContext().job
+                val sniffCancelled = AtomicBoolean(false)
+                val sniffJob = Job(callerJob)
+                val cancelHandle = sniffJob.invokeOnCompletion {
+                    sniffCancelled.set(true)
+                }
+                try {
+                    // Drop any stale job cancel flag before the
+                    // native call, under nativeJobMutex and with the
+                    // isCancelled check after it, exactly as runNative
+                    // does for jobs: nativeNdsInfo's slow paths poll
+                    // the flag but never clear it (a clear after
+                    // g_process_mutex would steal a stop pressed for
+                    // a job queued behind this sniff). Only the clear
+                    // needs the mutex -- runNative holds it across its
+                    // own clear and native call, so this clear can
+                    // never land in between; a service stop landing
+                    // after it sets g_cancel and aborts the sniff
+                    // through the same polls, without clearing it
+                    // away from the job. The sniff token needs no
+                    // clearing: it starts clear with every call.
+                    nativeJobMutex.lock()
+                    try {
+                        runCatching { nativeClearCancel() }
+                        if (callerJob.isCancelled) {
+                            throw CancellationException()
+                        }
+                    } finally {
+                        nativeJobMutex.unlock()
+                    }
+                    // Info and banner icon arrive from the one native call
+                    // that sniffed the ROM (for a DSiWare CIA, from the one
+                    // extraction it made). A native null is the settled
+                    // not-NDS verdict; the failed flag is a sniff that
+                    // could not settle either way.
+                    val sniffCancel = NativeSniffCancelCallback {
+                        sniffCancelled.get()
+                    }
+                    val result = nativeNdsInfo(
+                        pfd.fd, tmpDir.absolutePath, sniffCancel,
+                    )
+                    if (callerJob.isCancelled) {
+                        throw CancellationException()
+                    }
+                    result ?: return@use NdsSniffResult.NotNds
+                    if (result.failed) {
+                        return@use NdsSniffResult.Failed("native NDS sniff failed")
+                    }
+                    val info = NdsInfo.fromNative(result.text)
+                        ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
+                    // A missing or failed banner icon never fails the
+                    // sniff itself: the info above is the verdict.
+                    val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
+                        runCatching {
+                            Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
+                                setPixels(px, 0, 32, 0, 0, 32, 32)
+                            }
+                        }.getOrNull()
+                    }
+                    NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
+                } finally {
+                    cancelHandle.dispose()
+                    sniffJob.cancel()
+                }
+            }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            NdsSniffResult.Failed(t.message ?: "NDS sniff failed")
+        }
+    }
+
+    // The 3DS counterpart of ndsInfo: the header-only profile the
+    // already-decrypted decision needs (kind, decrypted state and
+    // whether the container is an NCSD image), from pread-only
+    // header reads -- no staging copy, no ctrtool run and no seed
+    // fetch, unlike preview. Null when the sniff cannot settle
+    // (a pipe fd cannot be pread, the file is not a CIA/NCSD, or
+    // the native call failed): callers then fall through to the
+    // engine, whose own sniff settles the same question. A TWL
+    // CIA settles null here too -- it is an NDS-family input, and
+    // the NDS sniff decides for it. Cancellation propagates, with
+    // the same stale-flag discipline as ndsInfo above.
+    suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
+        try {
+            val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
+                ?: return@withContext null
+            pfd.use { pfd ->
                 nativeJobMutex.lock()
                 try {
                     runCatching { nativeClearCancel() }
@@ -192,34 +340,19 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 } finally {
                     nativeJobMutex.unlock()
                 }
-                // Info and banner icon arrive from the one native call
-                // that sniffed the ROM (for a DSiWare CIA, from the one
-                // extraction it made). A native null is the settled
-                // not-NDS verdict; the failed flag is a sniff that
-                // could not settle either way.
-                val result = nativeNdsInfo(
-                    pfd.fd, tmpDir.absolutePath,
-                ) ?: return@use NdsSniffResult.NotNds
-                if (result.failed) {
-                    return@use NdsSniffResult.Failed("native NDS sniff failed")
-                }
-                val info = NdsInfo.fromNative(result.text)
-                    ?: return@use NdsSniffResult.Failed("native NDS sniff returned no info")
-                // A missing or failed banner icon never fails the
-                // sniff itself: the info above is the verdict.
-                val icon = result.icon?.takeIf { it.size == 32 * 32 }?.let { px ->
-                    runCatching {
-                        Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply {
-                            setPixels(px, 0, 32, 0, 0, 32, 32)
-                        }
-                    }.getOrNull()
-                }
-                NdsSniffResult.Nds(if (icon != null) info.copy(icon = icon) else info)
+                val r = nativeCiaProfile(pfd.fd) ?: return@use null
+                CiaProfile(
+                    titleId = r.titleId,
+                    kind = TitleKind.fromNative(r.kind),
+                    version = r.version,
+                    alreadyDecrypted = r.alreadyDecrypted,
+                    isNcsd = r.isNcsd,
+                )
             }
         } catch (t: CancellationException) {
             throw t
         } catch (t: Throwable) {
-            NdsSniffResult.Failed(t.message ?: "NDS sniff failed")
+            null
         }
     }
 
@@ -416,7 +549,11 @@ class Cia3ds private constructor(private val appCtx: Context) {
             pfd.use {
                 val fetcher = SeedFetcher(appCtx)
                 val scb = NativeSeedFetcherCallback { tid ->
-                    runBlocking { fetcher.fetch(tid) {} }
+                    try {
+                        runBlocking { fetcher.fetch(tid, log = {}) }
+                    } catch (e: CancellationException) {
+                        null
+                    }
                 }
                 val r = nativePreview(it.fd, seedDbFile().absolutePath, tmpDir, scb)
                     ?: return@use null
@@ -432,17 +569,23 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     version = r.version,
                     icon = icon,
                     alreadyDecrypted = r.alreadyDecrypted,
+                    isNcsd = r.isNcsd,
                 )
             }
         }.getOrNull()
     }
 
-    // In filesDir, not cacheDir: the system trims cacheDir under low
-    // storage (and the user can clear it) without killing the process,
-    // which would leave seedDbEnsured set while the file is gone and
-    // every native job failing on a missing --seeddb.
+    // In noBackupFilesDir, not cacheDir and not filesDir: the
+    // system trims cacheDir under low storage (and the user can
+    // clear it) without killing the process, which would leave
+    // seedDbEnsured set while the file is gone and every native
+    // job failing on a missing --seeddb; but filesDir is swept
+    // into every cloud backup / device transfer (the backup rules
+    // exclude only cache), and this is vendored data re-created
+    // from the bundled asset on every install. noBackupFilesDir
+    // is neither trimmed nor backed up.
     private fun seedDbFile(): File =
-        appCtx.filesDir.resolve("seeddb.bin")
+        appCtx.noBackupFilesDir.resolve("seeddb.bin")
 
     // One-time seed-db setup, safe under the overlapping IO jobs
     // that call it (sniff, preview and engine entry points race on
@@ -456,8 +599,9 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // volatile flag instead of re-reading and re-comparing the
     // asset on every decrypt and preview -- but the flag is only
     // trusted while the file is still there, so even a removal the
-    // filesDir home cannot prevent (storage surgery, a restore)
-    // re-runs the setup instead of handing native a missing path.
+    // noBackupFilesDir home cannot prevent (storage surgery, a
+    // restore) re-runs the setup instead of handing native a
+    // missing path.
     private fun ensureSeedDb() {
         val target = seedDbFile()
         if (seedDbEnsured && target.exists()) return
@@ -478,6 +622,12 @@ class Cia3ds private constructor(private val appCtx: Context) {
                 runCatching { tmp.delete() }
             }
             seedDbEnsured = true
+            // Take back the pre-move home: seeddb.bin used to live
+            // in filesDir, where cloud backup / device transfer
+            // would carry this vendored data appliance-to-appliance
+            // for as long as the stale copy sat there. The copy in
+            // noBackupFilesDir above is the one native reads.
+            runCatching { appCtx.filesDir.resolve(SEEDDB_ASSET).delete() }
         }
     }
 
@@ -488,6 +638,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var version: String = ""
         @JvmField var iconRgba: ByteArray? = null
         @JvmField var alreadyDecrypted: Boolean = false
+        @JvmField var isNcsd: Boolean = false
+    }
+
+    class CiaProfileResult {
+        @JvmField var titleId: String = ""
+        @JvmField var kind: String = ""
+        @JvmField var version: String = ""
+        @JvmField var alreadyDecrypted: Boolean = false
+        @JvmField var isNcsd: Boolean = false
     }
 
     class NdsInfoResult {
@@ -531,6 +690,20 @@ data class GamePreview(
     val version: String,
     val icon: Bitmap?,
     val alreadyDecrypted: Boolean = false,
+    // The sniffed container is an NCSD image (.3ds/.cci), as
+    // opposed to a CIA: half of the already-decrypted same-type
+    // decision (see OutputFormat.isNoOp).
+    val isNcsd: Boolean = false,
+)
+
+// The header-only 3DS profile ciaProfile settles: the same fields
+// preview carries for the decision, without the icon/name work.
+data class CiaProfile(
+    val titleId: String = "",
+    val kind: TitleKind = TitleKind.Unknown,
+    val version: String = "",
+    val alreadyDecrypted: Boolean = false,
+    val isNcsd: Boolean = false,
 )
 
 fun interface NativeProgressCallback {
@@ -543,6 +716,14 @@ fun interface NativeLogCallback {
 
 fun interface NativeSeedFetcherCallback {
     fun onFetch(titleIdHex: String): ByteArray?
+}
+
+// Polled by nativeNdsInfo's slow paths between chunks: true once a
+// bare child job of the sniff caller has completed (cancelled), set
+// there from invokeOnCompletion -- the sniff's own token, never the
+// job flag nativeCancel sets.
+fun interface NativeSniffCancelCallback {
+    fun isCancelled(): Boolean
 }
 
 sealed interface DecryptResult {
@@ -628,7 +809,26 @@ sealed interface DecryptUpdate {
 enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     Cia("cia", false),
     Cci("cci", true),
-    ThreeDs("3ds", true),
+    ThreeDs("3ds", true);
+
+    // The 3DS twin of NdsOutputFormat.isNoOp: true when this
+    // format would only reproduce the input container -- the
+    // input is already decrypted and the container this format
+    // produces is the container the input already is. Mirrors
+    // the native produced_is_ncsd rule (cia3ds_jni.cpp) exactly:
+    // an NCSD is produced for a rebuild format when the input
+    // already is an NCSD or the title is a Game, and a CIA
+    // otherwise (a non-Game title asked for CCI/3DS is rebuilt
+    // as a CIA, so its same-type exit is CIA -> CCI/3DS too).
+    // .cci and .3ds are the same NCSD container here -- both
+    // rebuild formats carry useNcsdRebuild and the native side
+    // writes the same image for either name -- so either one
+    // against an NCSD input is a no-op.
+    fun isNoOp(inputIsNcsd: Boolean, kind: TitleKind, alreadyDecrypted: Boolean): Boolean {
+        if (!alreadyDecrypted) return false
+        val producedIsNcsd = useNcsdRebuild && (inputIsNcsd || kind == TitleKind.Game)
+        return producedIsNcsd == inputIsNcsd
+    }
 }
 
 enum class NdsFamily(val display: String) {
@@ -731,8 +931,9 @@ data class NdsInfo(
             val family = NdsFamily.fromNative(kv["family"] ?: return null) ?: return null
             // Native flags a ROM shorter than the 0x4000 header
             // truncated=1: its secure/modcrypt fields are the
-            // provisional "none" defaults, not findings, so report
-            // them unknown instead of a real "no secure area".
+            // provisional defaults (none / not-checked), not
+            // findings, so report them unknown instead of a real
+            // "no secure area".
             val truncated = kv["truncated"] == "1"
             return NdsInfo(
                 family = family,
@@ -795,4 +996,32 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
             (Cia3ds.NDS_OP_SECURE_DECRYPT or Cia3ds.NDS_OP_MODCRYPT_DECRYPT)
         return decryptOps == 0 && (!trimmed || !info.trimAvailable)
     }
+}
+
+// The one already-decrypted decision, shared by batch prep (no
+// output file is created for a no-op item), the service (no
+// extraction beyond the deciding sniff, no space charge and no
+// engine run), the single-file UI (no output picker for a no-op)
+// and the pick-time space preflights (a no-op charges nothing):
+// processing this input into the requested formats would only
+// reproduce the input. An NDS verdict decides from its carried
+// info (null info -- a prefix-settled verdict -- decides
+// nothing); a NotNds verdict decides from the 3DS profile when
+// one has been sniffed (null profile decides nothing, and the
+// service's authoritative sniff gets the last word). Anything
+// undecidable returns false and runs, exactly as before.
+fun alreadyDecryptedNoOp(
+    verdict: NdsVerdict,
+    inputName: String,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    profile: CiaProfile?,
+): Boolean = when (verdict) {
+    is NdsVerdict.Nds -> verdict.info?.let { info ->
+        ndsFormat.isNoOp(info, inputExtensionOf(inputName))
+    } ?: false
+    NdsVerdict.NotNds -> profile?.let { p ->
+        format.isNoOp(p.isNcsd, p.kind, p.alreadyDecrypted)
+    } ?: false
+    NdsVerdict.Unknown -> false
 }

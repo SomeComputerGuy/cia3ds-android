@@ -11,10 +11,12 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.provider.DocumentsContract
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,11 +26,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -53,6 +57,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -64,10 +69,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -77,6 +88,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.CiaProfile
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.GamePreview
@@ -86,6 +98,7 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
+import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.ArchiveBatchPrep
 import io.github.cia3ds.service.BatchItem
@@ -94,6 +107,7 @@ import io.github.cia3ds.service.BatchResult
 import io.github.cia3ds.service.BatchStart
 import io.github.cia3ds.service.BatchSource
 import io.github.cia3ds.service.BatchState
+import io.github.cia3ds.service.CancelReason
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
 import io.github.cia3ds.service.SkippedArchiveEntry
@@ -114,6 +128,7 @@ import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.classifyPickedName
 import io.github.cia3ds.util.detectArchiveKind
 import io.github.cia3ds.util.formatBytes
+import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
@@ -137,10 +152,25 @@ import kotlinx.coroutines.withContext
 
 enum class InputMode { None, SingleFile, Archive, MultiPick }
 
+// One batch candidate for the space preflight: its name, size and
+// settled verdict, plus its uri for a direct file (null for a zip
+// entry, whose extracted temp is a regular file: the preflight
+// charges that temp as zipTemp instead of probing a staging fd).
+private data class BatchSpaceCandidate(
+    val name: String,
+    val size: Long,
+    val verdict: NdsVerdict,
+    val uri: Uri?,
+)
+
 // One file a multi-pick did not take as a batch item, listed as
 // skipped in the tile's file list: an archive (never expanded
-// inside a multi-pick) or an unsupported name.
+// inside a multi-pick) or an unsupported name. Carries the Uri
+// like every other tile: display names are not unique across
+// folders, so keying (or removing) by name would collide on two
+// same-named skipped files.
 data class MultiPickSkippedInfo(
+    val uri: Uri,
     val name: String,
     val isArchive: Boolean,
 )
@@ -290,8 +320,28 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var runningBatch by mutableStateOf<BatchState.Running?>(null)
     var finishedBatchResults by mutableStateOf<List<BatchResult>?>(null)
     var batchCancelled by mutableStateOf(false)
+    // Why the mirrored job was cancelled (user stop vs the
+    // Android 15 foreground-time limit), from
+    // BatchState.Cancelled: the finished pill and the single
+    // status/log wording read it instead of always claiming the
+    // user cancelled. Cleared with the batch mirror and on Done.
+    var cancelReason by mutableStateOf<CancelReason?>(null)
+    // True while the output space preflight (onSingleOutputPicked /
+    // onBatchOutputPicked) is running and until the PendingStart /
+    // PendingSpaceWarning it produced is consumed or dismissed:
+    // the start pill and the input switches stay disabled meanwhile
+    // so a second tap cannot launch a second picker whose check
+    // races (and overwrites) the first.
+    var checkingSpace by mutableStateOf(false)
+    // True once ServiceMirror has replayed the bound service's
+    // first state into this state. An incoming VIEW intent must
+    // not be consumed before that settles: in a fresh ViewModel
+    // jobRunning/singleJob/batchJob all read false until the
+    // mirror adopts a still-running job, and consuming against
+    // that fresh state would install the new file over the old
+    // job. Cleared whenever the mirror runs unbound.
+    var serviceMirrorSettled by mutableStateOf(false)
     var percent by mutableStateOf(0)
-    var status by mutableStateOf("")
     var lastResult by mutableStateOf<DecryptResult?>(null)
     var metadata by mutableStateOf(DecryptMetadata())
     var gamePreview by mutableStateOf<GamePreview?>(null)
@@ -321,9 +371,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var mirroredLogSize = 0
     // Cursor state for the incremental mirrors: the BatchLog
     // instance being mirrored and how much of it has landed, per
-    // view. A new instance (a new job) resets the cursor; an
-    // eviction-count change means flat positions shifted and the
-    // mirror resyncs from one snapshot instead.
+    // view, plus the eviction count each cursor was read against.
+    // A new instance (a new job) resets the cursor; the readers
+    // below hand cursor and count to BatchLog in one synchronized
+    // read, which resyncs the mirror from the whole log when
+    // evictions have shifted its positions since the last read.
     var mirroredSingleLog: BatchLog? = null
     var singleLogSeen = 0
     var singleLogSeenEvictions = 0
@@ -340,6 +392,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // navigation away and layout switches (see LogPanel).
     val logListState = LazyListState()
     val logPreviousSize = mutableStateOf(0)
+    // The controls card's scroll state, held here for the same
+    // reason as the log's above: a composition-local one resets
+    // on every Settings/About round-trip and on the portrait/
+    // landscape branch switch, both of which uncompose the card.
+    val controlsScrollState = ScrollState(0)
 
     // Every cleared log starts again from the session header.
     fun resetLog() {
@@ -361,6 +418,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         batchLogSeenEvictions = 0
         finishedBatchResults = null
         batchCancelled = false
+        cancelReason = null
     }
 
     // Replace the mirrored log body under the existing header.
@@ -386,22 +444,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             mirroredBatchLog = log
             batchLogLines.clear()
             batchLogSeen = 0
-            batchLogSeenEvictions = log.evictions
+            batchLogSeenEvictions = 0
             finishedBatchResults = null
             batchCancelled = false
         }
-        if (batchLogSeenEvictions != log.evictions) {
-            batchLogLines.clear()
-            batchLogLines.addAll(log.snapshot())
-            batchLogSeen = log.visibleCount
-            batchLogSeenEvictions = log.evictions
-            return
-        }
-        val newLines = log.linesFrom(batchLogSeen)
-        if (newLines.isNotEmpty()) {
-            batchLogLines.addAll(newLines)
-            batchLogSeen += newLines.size
-        }
+        // One synchronized read: the cursor and the eviction count
+        // it was taken against go in together, so the lines and
+        // the new cursor come back from the same moment -- a line
+        // appended mid-catch-up is in the slice or after the
+        // cursor, never skipped between the two. On a resync the
+        // returned lines are the whole log, replacing the mirror.
+        val read = log.readFrom(batchLogSeen, batchLogSeenEvictions)
+        if (read.resynced) batchLogLines.clear()
+        if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
+        batchLogSeen = read.cursor
+        batchLogSeenEvictions = read.evictions
     }
 
     // The single-view twin: append the running item's body lines
@@ -410,19 +467,64 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (mirroredSingleLog !== log) {
             mirroredSingleLog = log
             singleLogSeen = 0
-            singleLogSeenEvictions = log.evictions
+            singleLogSeenEvictions = 0
         }
-        if (singleLogSeenEvictions != log.evictions) {
-            replaceLogBody(log.itemBodyLines(0))
-            singleLogSeen = log.bodySize(0)
-            singleLogSeenEvictions = log.evictions
-            return
+        // The batch reader's protocol for one item's body: one
+        // synchronized read, resyncing the mirrored body whole
+        // when evictions shifted it since the last read.
+        val read = log.bodyFrom(0, singleLogSeen, singleLogSeenEvictions)
+        if (!read.found) return
+        if (read.resynced) {
+            replaceLogBody(read.lines)
+        } else if (read.lines.isNotEmpty()) {
+            logLines.addAll(read.lines)
+            mirroredLogSize += read.lines.size
         }
-        val newLines = log.bodyLinesFrom(0, singleLogSeen)
-        if (newLines.isNotEmpty()) {
-            logLines.addAll(newLines)
-            mirroredLogSize += newLines.size
-            singleLogSeen += newLines.size
+        singleLogSeen = read.offset
+        singleLogSeenEvictions = read.evictions
+    }
+
+    // Append one user-facing outcome line to the log the user is
+    // looking at, at the moment it happens: a refusal or outcome
+    // no service log line covers (a service that could not start,
+    // a failed batch preparation, a finished single job's result
+    // wording). There is no separate status line over the panel:
+    // this log is the one place such a message shows, and a job
+    // outcome additionally stays in the bottom bar as before.
+    // The batch mirror when the batch view is showing and has
+    // lines (its panel falls back to logLines while it is still
+    // empty), else the single log under its header, counted with
+    // the mirrored body so a later replaceLogBody or catch-up
+    // keeps the header/body split. A repeat of the line already
+    // last -- a replayed mirror pass, or an outcome the service
+    // log already ends with -- is not appended twice.
+    // scrollToEnd is for messages that happen before any job
+    // starts (a refusal, a failed preparation): no panel tick
+    // follows them, and a reader scrolled up in an earlier log
+    // would never see them appended under the panel's pin-only-
+    // at-the-bottom rule, so the panel is scrolled to the new
+    // last line explicitly.
+    fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
+        val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
+            batchLogLines.isNotEmpty()
+        val appendedIndex = if (inBatchView) {
+            if (batchLogLines.lastOrNull() != line) {
+                batchLogLines += line
+                batchLogLines.lastIndex
+            } else {
+                -1
+            }
+        } else if (logLines.lastOrNull() != line) {
+            logLines += line
+            mirroredLogSize += 1
+            logLines.lastIndex
+        } else {
+            -1
+        }
+        if (scrollToEnd && appendedIndex >= 0) {
+            viewModelScope.launch {
+                runCatching { logListState.scrollToItem(appendedIndex) }
+            }
         }
     }
 
@@ -439,7 +541,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         runningJob?.cancel()
         runningJob = null
         percent = 0
-        status = ""
         lastResult = null
         metadata = DecryptMetadata()
         resetLog()
@@ -496,6 +597,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             is PendingStart.BatchTree, null -> {}
         }
         pendingStart = null
+        checkingSpace = false
         singleFileError = null
         resetRuntime()
     }
@@ -541,6 +643,51 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun isNds(): Boolean = effectiveNdsVerdict() is NdsVerdict.Nds
 
+    // The single-file already-decrypted decision on what the
+    // pick-time sniff/preview already settled: an NDS verdict
+    // carrying its info decides directly; a 3DS single file
+    // decides from its fetched preview's profile fields. A
+    // single-entry archive's 3DS entry has no preview and decides
+    // nothing here -- the service's sniff decides it after the
+    // extraction that sniff needs. True means starting would
+    // only reproduce the input, so no output picker, space
+    // charge or job runs for it at all.
+    fun singleAlreadyDecryptedNoOp(): Boolean {
+        val name = when (inputMode) {
+            InputMode.Archive -> archiveEntries.singleOrNull()?.name
+            else -> singleFileName
+        } ?: return false
+        val profile = if (inputMode == InputMode.SingleFile) {
+            gamePreview?.let { p ->
+                CiaProfile(
+                    titleId = p.titleId,
+                    kind = p.kind,
+                    version = p.version,
+                    alreadyDecrypted = p.alreadyDecrypted,
+                    isNcsd = p.isNcsd,
+                )
+            }
+        } else {
+            null
+        }
+        return alreadyDecryptedNoOp(
+            effectiveNdsVerdict(), name, format, ndsFormat, profile,
+        )
+    }
+
+    // Show a UI-decided skip exactly as a service-decided one
+    // renders: the tertiary AlreadyDecrypted pill and the one
+    // log line, with no job behind it.
+    fun showAlreadyDecryptedSkip() {
+        resetLog()
+        val line = "Already decrypted, nothing to do."
+        logLines.add(line)
+        mirroredLogSize += 1
+        isRunning = false
+        lastResult = DecryptResult.AlreadyDecrypted
+        metadata = DecryptMetadata()
+    }
+
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
     // a single archive entry), any sniff the verdict still needs, the
@@ -553,16 +700,36 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         service: DecryptionService?,
         outUri: Uri,
         inputBytes: Long,
+        format: OutputFormat,
+        ndsFormat: NdsOutputFormat,
+        ignoreLowSpace: Boolean = false,
     ) {
+        // A decided already-decrypted no-op never starts a job:
+        // show the skip and take back the picker's output. The
+        // tap-time check keeps the picker itself from opening
+        // for the common case; this guards every other entry
+        // (the low-space Continue path included).
+        if (singleAlreadyDecryptedNoOp()) {
+            showAlreadyDecryptedSkip()
+            deleteOutputAsync(outUri)
+            return
+        }
         // As in startBatch: the bound service is checked before
         // anything is handed to it. The start button is disabled
         // until bound (canStart); this also covers the low-space
         // Continue path, which can land here after a disconnect.
+        // A refusal (no service, the foreground service cannot
+        // start, or the service is busy) is not a started job: it
+        // must not land as a finished Failure the start pill then
+        // shows as a dead "Failed" with no retry. Leave
+        // lastResult null and log the refusal, so the pill
+        // stays armed for the same input. (The batch dispatch twin
+        // already worked this way.)
         val boundService = service ?: run {
             Log.e(TAG, "ERR: decrypt service unavailable")
             val msg = appContext.getString(R.string.error_service_unavailable)
-            lastResult = DecryptResult.Failure(msg)
-            status = appContext.getString(R.string.error_generic, msg)
+            lastResult = null
+            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
             // The picker already created this (still empty) output;
             // no job will ever write it now.
             deleteOutputAsync(outUri)
@@ -612,8 +779,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
         if (!DecryptionService.launch(appContext)) {
             val msg = appContext.getString(R.string.error_service_start_failed)
-            lastResult = DecryptResult.Failure(msg)
-            status = appContext.getString(R.string.error_generic, msg)
+            lastResult = null
+            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
             deleteOutputAsync(outUri)
             return
         }
@@ -623,28 +790,38 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // refusal no state publish ever arrives to correct it, so
         // the pill would sit in a phantom Running with the
         // pickers disabled and nothing to stop.
-        when (val startResult = boundService.startBatch(listOf(item), format, ndsFormat)) {
+        when (val startResult = boundService.startBatch(
+            listOf(item), format, ndsFormat,
+            isBatch = false,
+            ignoreLowSpace = ignoreLowSpace,
+        )) {
             BatchStart.Started -> {
                 singleJob = true
                 isRunning = true
                 percent = 0
-                status = if (inputMode == InputMode.Archive) appContext.getString(R.string.status_extracting_archive) else ""
                 lastResult = null
                 metadata = DecryptMetadata()
                 resetLog()
                 requestedFormat = format
             }
-            BatchStart.Busy, BatchStart.StartFailed -> {
-                val msg = appContext.getString(
-                    if (startResult == BatchStart.Busy) {
-                        R.string.error_service_busy
-                    } else {
-                        R.string.error_service_start_failed
-                    }
+            BatchStart.Busy -> {
+                // No user-facing message: the service keeps the
+                // job Running until its native call has really
+                // returned, so this guard is a safety net that
+                // leaves only its own log line in the service.
+                lastResult = null
+                item.output?.let { deleteOutputAsync(it) }
+            }
+            BatchStart.StartFailed -> {
+                lastResult = null
+                appendLogLine(
+                    appContext.getString(
+                        R.string.error_generic,
+                        appContext.getString(R.string.error_service_start_failed),
+                    ),
+                    scrollToEnd = true,
                 )
-                lastResult = DecryptResult.Failure(msg)
-                status = appContext.getString(R.string.error_generic, msg)
-                deleteOutputAsync(item.output)
+                item.output?.let { deleteOutputAsync(it) }
             }
         }
     }
@@ -677,6 +854,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun dismissLowSpaceWarning() {
         val warning = pendingLowSpace
         pendingLowSpace = null
+        checkingSpace = false
         if (warning is PendingSpaceWarning.Single) {
             deleteOutputAsync(warning.output)
         }
@@ -713,17 +891,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val uri = uris.single()
         viewModelScope.launch {
             val (name, size) = withContext(Dispatchers.IO) {
-                val doc = runCatchingCancellable {
-                    DocumentFile.fromSingleUri(appContext, uri)
-                }.getOrNull()
-                // Same name fallback as the multi-pick gather: a
-                // provider without DISPLAY_NAME still gets a
-                // classifiable name from the Uri's last segment.
-                val docName = doc?.name ?: uri.lastPathSegment
-                val docSize = runCatchingCancellable {
-                    doc?.length()?.takeIf { it > 0 } ?: -1L
-                }.getOrDefault(-1L)
-                docName to docSize
+                // One provider query for name+size (see
+                // queryPickedNameAndSize): DocumentFile.name and
+                // .length() would each query the provider again.
+                queryPickedNameAndSize(appContext, uri)
             }
             if (inputGeneration != acceptGeneration) return@launch
             when (classifyPickedName(name)) {
@@ -838,6 +1009,15 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // with its current launcher and service. A stale generation
     // takes back the output the picker already created.
     fun onSingleOutputPicked(outUri: Uri) {
+        // One check at a time: a second picker result while the
+        // first check runs would race it (see checkingSpace).
+        if (checkingSpace) {
+            // Unreachable through the disabled pill; take the
+            // just-created output back if it ever happens anyway.
+            deleteOutputAsync(outUri)
+            return
+        }
+        checkingSpace = true
         val pickGeneration = inputGeneration
         val inputBytes = if (inputMode == InputMode.SingleFile) {
             singleFileSize
@@ -853,15 +1033,32 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         )
         val fromArchive = inputMode == InputMode.Archive
         val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
+        val singleUri = singleFileUri
         val threeDsRomName = spaceName.isThreeDsRomName()
-        val useNcsdRebuild = format.useNcsdRebuild
+        // Snapshot both formats at the tap, like PreparedBatch
+        // already did: the pending events carry them to dispatch,
+        // so a chip change while the check (or the wait for a
+        // bound service) runs cannot switch the job to a format
+        // the preflight never charged for.
+        val capturedFormat = format
+        val capturedNdsFormat = ndsFormat
+        val useNcsdRebuild = capturedFormat.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 val (spaceCacheBytes, spaceDestBytes) = spaceChargeBytes(
                     inputBytes,
                     isNds = spaceIsNds,
                     isTwlCia = spaceIsTwlCia,
-                    fromArchive = fromArchive,
+                    // An archive entry's extracted temp is charged
+                    // as zipTemp; a direct file is charged for the
+                    // staged copy only when its fd kind forces the
+                    // native side to stage it (pipe/streaming).
+                    needsStaging = if (fromArchive) {
+                        false
+                    } else {
+                        singleUri?.let { inputNeedsStaging(appContext, it) } ?: false
+                    },
+                    zipTemp = fromArchive,
                     threeDsRomName = threeDsRomName,
                     useNcsdRebuild = useNcsdRebuild,
                     stagedArchiveBytes = stagedArchiveBytes,
@@ -878,10 +1075,26 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(inputBytes, check.needed, check.available))
-                pendingLowSpace =
-                    PendingSpaceWarning.Single(outUri, inputBytes, check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning.Single(
+                    outUri, inputBytes, check.available, check.needed,
+                    capturedFormat, capturedNdsFormat,
+                )
             } else {
-                pendingStart = PendingStart.Single(outUri, inputBytes)
+                pendingStart = PendingStart.Single(
+                    outUri, inputBytes, capturedFormat, capturedNdsFormat,
+                )
+            }
+        }.invokeOnCompletion {
+            // Stays set while a pending start/warning from this
+            // check is unconsumed (the composable clears it on
+            // consumption/dismissal); cleared here only when the
+            // check produced neither, or went stale (a new input's
+            // resetForNewInput already cleared it -- the generation
+            // guard keeps this from clearing a later check's flag).
+            if (inputGeneration == pickGeneration &&
+                pendingStart == null && pendingLowSpace == null
+            ) {
+                checkingSpace = false
             }
         }
     }
@@ -893,22 +1106,33 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // PendingStart.BatchTree event for the composable (see
     // onSingleOutputPicked). One candidate list for both batch inputs:
     // an archive's entries and a multi-pick's direct files contribute
-    // (name, size, settled verdict) the same way; only the archive
-    // charges carry the extracted-temp peak (fromArchive).
+    // (name, size, settled verdict, uri) the same way; only the
+    // archive charges carry the extracted-temp peak (zipTemp), and
+    // only a direct file whose fd forces staging carries
+    // needsStaging.
     fun onBatchOutputPicked(
         template: String,
         treeUri: Uri,
     ) {
+        if (checkingSpace) return
+        checkingSpace = true
         val pickGeneration = inputGeneration
-        val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
-            InputMode.Archive -> archiveEntries.map { Triple(it.name, it.size, it.verdict) }
-            InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
+        val spaceCandidates: List<BatchSpaceCandidate> = when (inputMode) {
+            InputMode.Archive -> archiveEntries.map {
+                BatchSpaceCandidate(it.name, it.size, it.verdict, null)
+            }
+            InputMode.MultiPick -> multiPickEntries.map {
+                BatchSpaceCandidate(it.name, it.size, it.verdict, it.uri)
+            }
             else -> emptyList()
         }
-        val totalBytes = spaceCandidates.sumOf { it.second }
+        val totalBytes = spaceCandidates.sumOf { it.size }
         val fromArchive = inputMode == InputMode.Archive
         val stagedArchiveBytes = if (fromArchive) pendingArchiveStageBytes() else 0L
-        val useNcsdRebuild = format.useNcsdRebuild
+        // Format snapshot at the tap, as in onSingleOutputPicked.
+        val capturedFormat = format
+        val capturedNdsFormat = ndsFormat
+        val useNcsdRebuild = capturedFormat.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 // Items run one at a time, so the upfront need is
@@ -920,17 +1144,42 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 // multiplier of the summed sizes.
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
-                for ((candName, candSize, candVerdict) in spaceCandidates) {
+                for (cand in spaceCandidates) {
+                    // A candidate the settled verdict (and, for a
+                    // multi-pick direct file, its cached tile
+                    // preview) already decides is an
+                    // already-decrypted no-op charges nothing:
+                    // prep creates no output for it and the
+                    // service will not run it.
+                    val candProfile = cand.uri?.let { multiPickPreviews[it] }
+                        ?.let { p ->
+                            CiaProfile(
+                                titleId = p.titleId,
+                                kind = p.kind,
+                                version = p.version,
+                                alreadyDecrypted = p.alreadyDecrypted,
+                                isNcsd = p.isNcsd,
+                            )
+                        }
+                    if (alreadyDecryptedNoOp(
+                            cand.verdict, cand.name, format, ndsFormat, candProfile,
+                        )
+                    ) {
+                        continue
+                    }
                     val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
-                        candVerdict,
-                        candName.isCiaName(),
+                        cand.verdict,
+                        cand.name.isCiaName(),
                     )
                     val (entryCacheBytes, entryDestBytes) = spaceChargeBytes(
-                        candSize,
+                        cand.size,
                         isNds = entryIsNds,
                         isTwlCia = entryIsTwlCia,
-                        fromArchive = fromArchive,
-                        threeDsRomName = candName.isThreeDsRomName(),
+                        needsStaging = cand.uri?.let {
+                            inputNeedsStaging(appContext, it)
+                        } ?: false,
+                        zipTemp = fromArchive,
+                        threeDsRomName = cand.name.isThreeDsRomName(),
                         useNcsdRebuild = useNcsdRebuild,
                         stagedArchiveBytes = stagedArchiveBytes,
                     )
@@ -943,10 +1192,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             if (inputGeneration != pickGeneration) return@launch
             if (check is SpaceCheckResult.Low) {
                 Log.e(TAG, lowSpaceLogLine(totalBytes, check.needed, check.available))
-                pendingLowSpace =
-                    PendingSpaceWarning.Batch(treeUri, check.available, check.needed)
+                pendingLowSpace = PendingSpaceWarning.Batch(
+                    treeUri, check.available, check.needed,
+                    capturedFormat, capturedNdsFormat,
+                )
             } else {
-                pendingStart = PendingStart.BatchTree(template, treeUri)
+                pendingStart = PendingStart.BatchTree(
+                    template, treeUri, capturedFormat, capturedNdsFormat,
+                )
+            }
+        }.invokeOnCompletion {
+            if (inputGeneration != pickGeneration) return@invokeOnCompletion
+            if (pendingStart == null && pendingLowSpace == null) {
+                checkingSpace = false
             }
         }
     }
@@ -1032,15 +1290,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val (entries, skipped) = withContext(Dispatchers.IO) {
+                    // One provider query per Uri for name+size (see
+                    // queryPickedNameAndSize), not one per property.
                     val picked = uris.map { uri ->
-                        val doc = runCatchingCancellable {
-                            DocumentFile.fromSingleUri(appContext, uri)
-                        }.getOrNull()
-                        Triple(
-                            uri,
-                            doc?.name ?: uri.lastPathSegment ?: "",
-                            doc?.length()?.takeIf { it > 0 } ?: -1L,
-                        )
+                        val (name, size) = queryPickedNameAndSize(appContext, uri)
+                        Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                     }
                     val split = multiPickSplit(picked.map { it.second })
                     val supported = split.supportedIndices.map { index ->
@@ -1056,6 +1310,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         .filter { it !in split.supportedIndices.toSet() }
                         .map { index ->
                             MultiPickSkippedInfo(
+                                picked[index].first,
                                 picked[index].second,
                                 isArchive = index in split.skippedArchiveIndices.toSet(),
                             )
@@ -1247,6 +1502,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         service: DecryptionService?,
         template: String,
         treeUri: Uri,
+        capturedFormatOverride: OutputFormat? = null,
+        capturedNdsFormatOverride: NdsOutputFormat? = null,
     ) {
         // One batch entry point for both batch inputs: an archive (its
         // entries) and a multi-pick (its direct files). Each prep
@@ -1265,8 +1522,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             null
         }
         if (archiveSnapshot == null && multiSnapshot == null) return
-        val capturedFormat = format
-        val capturedNdsFormat = ndsFormat
+        // The tap-time snapshot when the caller carries one (the
+        // space preflight's pending events); the live chips for a
+        // direct tree-pick start, where tap and entry coincide.
+        val capturedFormat = capturedFormatOverride ?: format
+        val capturedNdsFormat = capturedNdsFormatOverride ?: ndsFormat
         val capturedGrouped = archiveGrouped
         // The pick's staged session, captured for prep's settle
         // retry (prep does not close a caller session; dispatch
@@ -1285,16 +1545,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (service == null) {
             val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_unavailable),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_unavailable),
+                ),
+                scrollToEnd = true,
             )
             return
         }
         if (preparingBatch) return
         val prepareGeneration = inputGeneration
         preparingBatch = true
-        status = ""
         runningJob = viewModelScope.launch {
             try {
                 val prep = withContext(Dispatchers.IO) {
@@ -1363,11 +1625,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     val err = "ERR: no files could be prepared for batch output"
                     Log.e(TAG, err)
                     // The batch log panel shows the service log, which
-                    // has not started yet; the status line is the
+                    // has not started yet; this log line is the
                     // visible channel for a preparation failure.
-                    status = appContext.getString(
-                        R.string.error_generic,
-                        appContext.getString(R.string.error_batch_no_files_prepared),
+                    appendLogLine(
+                        appContext.getString(
+                            R.string.error_generic,
+                            appContext.getString(R.string.error_batch_no_files_prepared),
+                        ),
+                        scrollToEnd = true,
                     )
                     return@launch
                 }
@@ -1381,16 +1646,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 pendingStart = PendingStart.PreparedBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
-                    status = appContext.getString(R.string.single_cancelled)
+                    appendLogLine(appContext.getString(R.string.single_cancelled), scrollToEnd = true)
                 }
                 throw t
             } catch (t: Throwable) {
                 if (inputGeneration == prepareGeneration) {
                     val err = "ERR: batch preparation failed: ${t.message}"
                     Log.e(TAG, err, t)
-                    status = appContext.getString(
-                        R.string.error_generic,
-                        appContext.getString(R.string.error_batch_prepare_failed),
+                    appendLogLine(
+                        appContext.getString(
+                            R.string.error_generic,
+                            appContext.getString(R.string.error_batch_prepare_failed),
+                        ),
+                        scrollToEnd = true,
                     )
                 }
             } finally {
@@ -1420,22 +1688,30 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val boundService = service ?: run {
             val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_unavailable),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_unavailable),
+                ),
+                scrollToEnd = true,
             )
             deleteOutputsAsync(items)
             return
         }
         if (!DecryptionService.launch(appContext)) {
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_start_failed),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_start_failed),
+                ),
+                scrollToEnd = true,
             )
             deleteOutputsAsync(items)
             return
         }
-        when (val startResult = boundService.startBatch(items, format, ndsFormat)) {
+        when (val startResult = boundService.startBatch(
+            items, format, ndsFormat, isBatch = true,
+        )) {
             BatchStart.Started -> {
                 requestedFormat = format
                 batchJob = true
@@ -1445,17 +1721,20 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 clearBatchMirror()
                 logPreviousSize.value = 0
             }
-            BatchStart.Busy, BatchStart.StartFailed -> {
+            BatchStart.Busy -> {
+                // No user-facing message, as at the single
+                // dispatch: the service safety net's own log line
+                // is the only trace.
                 deleteOutputsAsync(items)
-                status = appContext.getString(
-                    R.string.error_generic,
+            }
+            BatchStart.StartFailed -> {
+                deleteOutputsAsync(items)
+                appendLogLine(
                     appContext.getString(
-                        if (startResult == BatchStart.Busy) {
-                            R.string.error_service_busy
-                        } else {
-                            R.string.error_service_start_failed
-                        }
+                        R.string.error_generic,
+                        appContext.getString(R.string.error_service_start_failed),
                     ),
+                    scrollToEnd = true,
                 )
             }
         }
@@ -1508,7 +1787,7 @@ fun DecryptScreen(state: DecryptUiState) {
     // change: the pickers are disabled on this predicate, and an
     // incoming VIEW intent waits pending on it (see the effect at
     // the bottom of this composable).
-    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch
+    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch || state.checkingSpace
 
     var pendingLowSpace by state::pendingLowSpace
 
@@ -1567,9 +1846,17 @@ fun DecryptScreen(state: DecryptUiState) {
         }
     }
 
-    fun startSingleAfterOutputPicked(outUri: Uri, inputBytes: Long) {
+    fun startSingleAfterOutputPicked(
+        outUri: Uri,
+        inputBytes: Long,
+        format: OutputFormat,
+        ndsFormat: NdsOutputFormat,
+        ignoreLowSpace: Boolean = false,
+    ) {
         requestNotificationsIfNeeded()
-        state.startSingleAfterOutputPicked(service, outUri, inputBytes)
+        state.startSingleAfterOutputPicked(
+            service, outUri, inputBytes, format, ndsFormat, ignoreLowSpace,
+        )
     }
 
     // Only forwards the picked Uri: the space preflight runs on
@@ -1582,9 +1869,13 @@ fun DecryptScreen(state: DecryptUiState) {
         }
     }
 
-    fun startBatchAfterTreePicked(uri: Uri) {
+    fun startBatchAfterTreePicked(
+        uri: Uri,
+        format: OutputFormat? = null,
+        ndsFormat: NdsOutputFormat? = null,
+    ) {
         requestNotificationsIfNeeded()
-        state.startBatch(service, outputTemplateState.value, uri)
+        state.startBatch(service, outputTemplateState.value, uri, format, ndsFormat)
     }
 
     // Only forwards the picked tree Uri: the space preflight runs
@@ -1609,14 +1900,27 @@ fun DecryptScreen(state: DecryptUiState) {
         val pending = state.pendingStart ?: return@LaunchedEffect
         val boundService = service ?: return@LaunchedEffect
         state.pendingStart = null
+        // The check that produced this event is consumed now: its
+        // busy flag (checkingSpace, which held the pill/input
+        // disabled) clears whatever the dispatch does -- a refusal
+        // re-arms the pill with only a log line (see
+        // startSingleAfterOutputPicked), a start takes over via
+        // the job mirrors.
+        state.checkingSpace = false
         when (pending) {
             is PendingStart.Single -> {
                 requestNotificationsIfNeeded()
-                state.startSingleAfterOutputPicked(boundService, pending.output, pending.inputBytes)
+                state.startSingleAfterOutputPicked(
+                    boundService, pending.output, pending.inputBytes,
+                    pending.format, pending.ndsFormat, pending.ignoreLowSpace,
+                )
             }
             is PendingStart.BatchTree -> {
                 requestNotificationsIfNeeded()
-                state.startBatch(boundService, pending.template, pending.tree)
+                state.startBatch(
+                    boundService, pending.template, pending.tree,
+                    pending.format, pending.ndsFormat,
+                )
             }
             is PendingStart.PreparedBatch ->
                 state.dispatchPreparedBatch(boundService, pending.items, pending.format, pending.ndsFormat)
@@ -1652,7 +1956,12 @@ fun DecryptScreen(state: DecryptUiState) {
         // stays disabled until a retry settles it.
         val singleUnsettled = !isBatch && when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
-            InputMode.Archive -> archiveEntryCount == 1
+            // Also while the initial scan still runs: with no
+            // entry landed yet the verdict is Unknown, and the
+            // 3DS row must not render (enabled) under the
+            // "Scanning..." tile for an archive that may be
+            // all-NDS.
+            InputMode.Archive -> archiveScanning || archiveEntryCount == 1
             InputMode.MultiPick -> false
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
@@ -1678,6 +1987,7 @@ fun DecryptScreen(state: DecryptUiState) {
         // their entries settled in the pick-time scan, which
         // archiveScanning above already gates.
         val canStart = !isRunning &&
+            !state.checkingSpace &&
             !previewLoading &&
             !singleUnsettled &&
             !preparingBatch &&
@@ -1695,6 +2005,12 @@ fun DecryptScreen(state: DecryptUiState) {
         val startAction: () -> Unit = {
                 if (isBatch) {
                     pickOutputTree.launch(null)
+                } else if (state.singleAlreadyDecryptedNoOp()) {
+                    // Already decrypted and the requested output
+                    // is the input's own type: processing would
+                    // only reproduce the input, so skip entirely
+                    // -- no picker, no space charge, no job.
+                    state.showAlreadyDecryptedSkip()
                 } else {
                     val baseName = when (inputMode) {
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
@@ -1885,7 +2201,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (threeDsEntries.isNotEmpty()) {
                     ThreeDsFormatRow(
-                        label = stringResource(R.string.format_label_3ds),
+                        stackedLabel = stringResource(R.string.format_label_3ds),
+                        inlineLabel = stringResource(R.string.format_label_3ds_inline),
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
@@ -1920,7 +2237,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (ndsEntries.isNotEmpty()) {
                     NdsFormatRow(
-                        label = stringResource(R.string.format_label_nds),
+                        stackedLabel = stringResource(R.string.format_label_nds),
+                        inlineLabel = stringResource(R.string.format_label_nds_inline),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
@@ -1943,7 +2261,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     }
                 }
                 multiPickSkipped.forEach { skipped ->
-                    key(skipped.name) {
+                    key(skipped.uri) {
                         val onClear = remember(skipped) {
                             { state.removeMultiPickSkipped(skipped) }
                         }
@@ -2025,7 +2343,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 // them here, after its tile.
                 if (showThreeDsRow && inputMode != InputMode.MultiPick) {
                     ThreeDsFormatRow(
-                        label = stringResource(R.string.format_label_3ds),
+                        stackedLabel = stringResource(R.string.format_label_3ds),
+                        inlineLabel = stringResource(R.string.format_label_3ds_inline),
                         format = format,
                         onFormatChange = { format = it },
                         enabled = !inputSwitchDisabled,
@@ -2033,7 +2352,8 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
                 if (showNdsRow && inputMode != InputMode.MultiPick) {
                     NdsFormatRow(
-                        label = stringResource(R.string.format_label_nds),
+                        stackedLabel = stringResource(R.string.format_label_nds),
+                        inlineLabel = stringResource(R.string.format_label_nds_inline),
                         ndsFormat = ndsFormat,
                         onFormatChange = { ndsFormat = it },
                         enabled = !inputSwitchDisabled,
@@ -2098,7 +2418,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(8.dp)
-                        .verticalScroll(rememberScrollState()),
+                        .verticalScroll(state.controlsScrollState),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     controlsContent()
@@ -2133,7 +2453,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    StatusLogPanel(state, Modifier.weight(1f))
+                    JobLogPanel(state, Modifier.weight(1f))
                 }
             }
         } else {
@@ -2154,13 +2474,12 @@ fun DecryptScreen(state: DecryptUiState) {
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    StatusLogPanel(state, Modifier.weight(1f))
+                    JobLogPanel(state, Modifier.weight(1f))
                 }
             }
         }
         JobActionBar(
             state = state,
-            isBatch = isBatch,
             actionLabel = actionLabel,
             singleDetecting = singleDetecting,
             singleUnsettled = singleUnsettled,
@@ -2216,10 +2535,20 @@ fun DecryptScreen(state: DecryptUiState) {
                 TextButton(onClick = {
                     val w = pendingLowSpace
                     pendingLowSpace = null
+                    state.checkingSpace = false
                     when (w) {
+                        // Continue is honoured for a single job:
+                        // the warning already told the user, and
+                        // the service skips its own identical space
+                        // refusal for this dispatch
+                        // (ignoreLowSpace) instead of failing it.
                         is PendingSpaceWarning.Single ->
-                            startSingleAfterOutputPicked(w.output, w.inputBytes)
-                        is PendingSpaceWarning.Batch -> startBatchAfterTreePicked(w.tree)
+                            startSingleAfterOutputPicked(
+                                w.output, w.inputBytes, w.format, w.ndsFormat,
+                                ignoreLowSpace = true,
+                            )
+                        is PendingSpaceWarning.Batch ->
+                            startBatchAfterTreePicked(w.tree, w.format, w.ndsFormat)
                         null -> {}
                     }
                 }) { Text(stringResource(R.string.space_low_continue)) }
@@ -2248,14 +2577,30 @@ fun DecryptScreen(state: DecryptUiState) {
         }
     }
 
-    LaunchedEffect(incomingUriState.value, inputSwitchDisabled) {
+    LaunchedEffect(
+        incomingUriState.value, service, state.serviceMirrorSettled, inputSwitchDisabled,
+    ) {
         val uri = incomingUriState.value ?: return@LaunchedEffect
-        // Same gate as the pickers: while a job runs, an incoming
-        // file must not reset the UI (that would orphan the job,
-        // which resetRuntime cannot cancel). Leave it pending --
-        // this effect re-runs when the job ends and consumes it
-        // then; clearing it here would drop the open silently.
-        if (inputSwitchDisabled) return@LaunchedEffect
+        // Do not consume against a fresh state before the bound
+        // service's first state has been mirrored: jobRunning /
+        // singleJob / batchJob all read false in a fresh ViewModel
+        // until ServiceMirror adopts a still-running job, and
+        // consuming first would install this file over that job
+        // (its Done would then land under the new input's tile).
+        // The effect re-runs when the service binds and the mirror
+        // settles (the keys above).
+        if (service == null || !state.serviceMirrorSettled) return@LaunchedEffect
+        // Same gate as the pickers, re-read live at execution
+        // time rather than trusting the composition-captured
+        // inputSwitchDisabled: while a job runs (or a space check
+        // runs), an incoming file must not reset the UI (that
+        // would orphan the job, which resetRuntime cannot
+        // cancel). Leave it pending -- this effect re-runs when
+        // the job ends and consumes it then; clearing it here
+        // would drop the open silently.
+        if (state.isRunning || state.jobRunning || state.preparingBatch || state.checkingSpace) {
+            return@LaunchedEffect
+        }
         // Forward only: the name lookup and install run on
         // IO in the state (acceptPickedUris), generation-guarded.
         incomingUriState.value = null
@@ -2294,18 +2639,28 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     LaunchedEffect(bs, jobLog, logVersion) {
         state.jobRunning = bs is BatchState.Running
         state.runningBatch = bs as? BatchState.Running
+        // Settled = this pass replayed a bound service's state
+        // (bs non-null): the incoming-intent effect waits for it
+        // before consuming against this state (see DecryptScreen).
+        state.serviceMirrorSettled = bs != null
         val bs = bs ?: return@LaunchedEffect
+        // The dispatcher's own classification (BatchState.isBatch),
+        // never a count guess: a batch whose prep yielded exactly
+        // one item must still mirror as a batch (finished summary,
+        // no re-armed start pill), and a one-item single job never
+        // as a batch. Counts were the bug: total==1 flipped a
+        // 1-item batch into the single branch on top of batchJob.
         val isBatchJob = when (bs) {
-            is BatchState.Running -> bs.total > 1
-            is BatchState.Done -> bs.results.size > 1
-            is BatchState.Cancelled -> bs.total > 1
+            is BatchState.Running -> bs.isBatch
+            is BatchState.Done -> bs.isBatch
+            is BatchState.Cancelled -> bs.isBatch
             BatchState.Idle -> false
         }
         if (bs is BatchState.Running && isBatchJob) state.batchJob = true
         val ownsJob = when (bs) {
             is BatchState.Running -> true
             is BatchState.Done -> if (isBatchJob) state.batchJob else state.singleJob
-            is BatchState.Cancelled -> if (bs.total > 1) state.batchJob else state.singleJob
+            is BatchState.Cancelled -> if (isBatchJob) state.batchJob else state.singleJob
             BatchState.Idle -> false
         }
         // Catch the log mirrors up first (cursor reads, a no-op
@@ -2321,7 +2676,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
         }
         when (bs) {
             is BatchState.Running -> {
-                if (isBatchJob || bs.total != 1) return@LaunchedEffect
+                if (isBatchJob) return@LaunchedEffect
                 state.singleJob = true
                 state.isRunning = true
                 // Adopt the launched format too: a job adopted
@@ -2330,7 +2685,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // below would read the Cia default until Done.
                 state.requestedFormat = bs.requestedFormat
                 state.percent = bs.currentPercent
-                if (bs.statusMessage.isNotEmpty()) state.status = bs.statusMessage
                 state.metadata = bs.currentMetadata
             }
             is BatchState.Done -> {
@@ -2338,10 +2692,12 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                     if (!state.batchJob) return@LaunchedEffect
                     state.finishedBatchResults = bs.results
                     state.batchCancelled = false
+                    state.cancelReason = null
                     state.isRunning = false
                     return@LaunchedEffect
                 }
                 if (!state.singleJob) return@LaunchedEffect
+                state.cancelReason = null
                 val r = bs.results.singleOrNull() ?: return@LaunchedEffect
                 state.requestedFormat = bs.requestedFormat
                 state.isRunning = false
@@ -2350,20 +2706,31 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // The item's one log copy lives in the BatchLog
                 // section; the catch-up above already mirrored it
                 // incrementally, this makes the finished body exact.
-                if (jobLog != null && jobLog.sectionCount > 0) {
-                    state.replaceLogBody(jobLog.itemBodyLines(0))
-                    state.mirroredSingleLog = jobLog
-                    state.singleLogSeen = jobLog.bodySize(0)
-                    state.singleLogSeenEvictions = jobLog.evictions
+                // One read from offset 0 returns the whole body with
+                // its offset and eviction count from the same moment.
+                if (jobLog != null) {
+                    val body = jobLog.bodyFrom(0, 0, state.singleLogSeenEvictions)
+                    if (body.found) {
+                        state.replaceLogBody(body.lines)
+                        state.mirroredSingleLog = jobLog
+                        state.singleLogSeen = body.offset
+                        state.singleLogSeenEvictions = body.evictions
+                    }
                 }
-                state.status = when (val result = r.result) {
+                // The outcome wording lands as the log's last line
+                // (the bar keeps its own Done/Failed/Cancelled
+                // pill): appendLogLine drops it when the service
+                // log's own last line already says it -- the
+                // already-decrypted-converted and nothing-to-do
+                // lines the service logs per item.
+                state.appendLogLine(when (val result = r.result) {
                     is DecryptResult.Success -> {
                         // The input was already decrypted and this
                         // run only converted it (the service logged
-                        // the same line per item): mirror it as the
-                        // status, with the format actually written --
-                        // from the result metadata for a 3DS title,
-                        // the requested NDS format otherwise.
+                        // the same line per item): say so with the
+                        // format actually written -- from the result
+                        // metadata for a 3DS title, the requested
+                        // NDS format otherwise.
                         val converted = when {
                             !r.metadata.alreadyDecrypted -> null
                             r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
@@ -2390,25 +2757,36 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                         ctx.getString(R.string.single_cancelled)
                     is DecryptResult.Failure ->
                         ctx.getString(R.string.error_generic, result.message)
-                }
+                })
             }
             is BatchState.Cancelled -> {
-                if (bs.total > 1) {
+                if (bs.isBatch) {
                     if (!state.batchJob) return@LaunchedEffect
                     state.batchCancelled = true
                     state.finishedBatchResults = null
+                    state.cancelReason = bs.reason
                     state.isRunning = false
                     return@LaunchedEffect
                 }
                 if (!state.singleJob) return@LaunchedEffect
                 state.isRunning = false
                 state.lastResult = DecryptResult.Cancelled
-                state.status = ctx.getString(R.string.single_cancelled)
+                state.cancelReason = bs.reason
+                // A foreground-time-limit cancel must not read as
+                // "cancelled by user": both the bar and the log
+                // line carry the limit wording for it, once each.
+                val timeLimit = bs.reason == CancelReason.ForegroundTimeLimit
                 // The catch-up above already mirrored the log up
                 // to the cancel (BatchState.Cancelled carries no
-                // log copy); only the cancelled line is added here.
-                val cancelledLine = ctx.getString(R.string.log_cancelled_by_user)
-                if (state.logLines.lastOrNull() != cancelledLine) {
+                // log copy); only the cancelled line is added here,
+                // and only when the mirrored log does not end with
+                // it already -- the service logs the time-limit
+                // line itself, just before its cancelled marker,
+                // so that wording must not land twice in the log.
+                val cancelledLine = ctx.getString(
+                    if (timeLimit) R.string.error_fg_limit else R.string.log_cancelled_by_user,
+                )
+                if (state.logLines.takeLast(2).none { it == cancelledLine }) {
                     state.logLines += cancelledLine
                     state.mirroredLogSize += 1
                 }
@@ -2418,60 +2796,30 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     }
 }
 
-// The status line over the log panel, reading only DecryptUiState
-// mirrors: a leaf, so log ticks recompose it without touching the
-// controls (tiles included) beside it. A multi-item job renders
-// the batch view even when this state has no batch input loaded
-// (relaunched while a batch runs or after it ended, while this
-// state launched it); a finished batch renders from the mirrors
-// above, so it is still here after a Settings/About round-trip
-// destroyed the service that produced it.
+// The job's log panel, reading only DecryptUiState mirrors: a
+// leaf, so log ticks recompose it without touching the controls
+// (tiles included) beside it. A multi-item job renders the batch
+// view even when this state has no batch input loaded (relaunched
+// while a batch runs or after it ended, while this state launched
+// it); a finished batch renders from the mirrors above, so it is
+// still here after a Settings/About round-trip destroyed the
+// service that produced it. Outcome lines for anything no service
+// log line covers are appended to this log itself (see
+// appendLogLine), never shown over it.
 @Composable
-private fun StatusLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
-    val batchJobView = state.batchJob ||
-        ((state.runningBatch?.total ?: 0) > 1)
-    if (batchJobView) {
-        if (state.runningBatch == null && state.status.isNotEmpty()) {
-            Text(
-                text = state.status,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        // The mirrored whole-batch log (header, one section per
-        // item, the summary at the end); the session-header
-        // logLines only stand in before the first catch-up lands.
-        val batchLines = state.batchLogLines.ifEmpty { state.logLines }
-        LogPanel(
-            lines = batchLines,
-            listState = state.logListState,
-            previousSize = state.logPreviousSize,
-            modifier = modifier,
-        )
-    } else {
-        // The single-mode status line, as in the batch branch
-        // above: while running the pill carries it, and once
-        // finished it is the only place the outcome wording
-        // (incl. launch failures no log line covers) reaches
-        // the screen.
-        if (!state.isRunning && state.status.isNotEmpty()) {
-            Text(
-                text = state.status,
-                style = MaterialTheme.typography.bodySmall,
-                color = when (state.lastResult) {
-                    is DecryptResult.Failure -> MaterialTheme.colorScheme.error
-                    is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
-        LogPanel(
-            lines = state.logLines,
-            listState = state.logListState,
-            previousSize = state.logPreviousSize,
-            modifier = modifier,
-        )
-    }
+private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
+    val batchJobView = state.batchJob || state.runningBatch?.isBatch == true
+    // The mirrored whole-batch log (header, one section per item,
+    // the summary at the end); the session-header logLines only
+    // stand in before the first catch-up lands.
+    val lines = if (batchJobView) state.batchLogLines.ifEmpty { state.logLines }
+        else state.logLines
+    LogPanel(
+        lines = lines,
+        listState = state.logListState,
+        previousSize = state.logPreviousSize,
+        modifier = modifier,
+    )
 }
 
 // The bar along the bottom: the start button and the progress in
@@ -2485,7 +2833,6 @@ private fun StatusLogPanel(state: DecryptUiState, modifier: Modifier = Modifier)
 @Composable
 private fun JobActionBar(
     state: DecryptUiState,
-    isBatch: Boolean,
     actionLabel: String,
     singleDetecting: Boolean,
     singleUnsettled: Boolean,
@@ -2500,7 +2847,25 @@ private fun JobActionBar(
     val stopLabel = stringResource(R.string.stop_decrypting)
     val tapToStop = stringResource(R.string.tap_to_stop)
     val pill: ProgressPillState = when {
-        bs != null -> ProgressPillState(
+        // A stopped job whose native call is still returning is
+        // still Running in the service: its bar says so, without
+        // a tap (Stop already happened; a second tap would do
+        // nothing) and without offering a new start. Checked
+        // before both running pills below, single and batch.
+        bs != null && bs.stopping -> ProgressPillState(
+            fill = if (bs.isBatch) {
+                ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1))
+            } else {
+                bs.currentPercent.coerceIn(0, 100) / 100f
+            },
+            fillColor = scheme.primary,
+            label = stringResource(R.string.progress_stopping),
+        )
+        // The batch pill (index/total/percent/name) is for batch
+        // jobs only: a single job's Running also lands in
+        // runningBatch, and showing the batch label for it hid
+        // the single progress/status branch below entirely.
+        bs != null && bs.isBatch -> ProgressPillState(
             fill = ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1)),
             fillColor = scheme.primary,
             label = stringResource(
@@ -2522,11 +2887,9 @@ private fun JobActionBar(
         state.isRunning -> ProgressPillState(
             fill = state.percent.coerceIn(0, 100) / 100f,
             fillColor = scheme.primary,
-            label = (if (state.status.isNotEmpty()) {
-                stringResource(R.string.progress_percent_status, state.percent, state.status)
-            } else {
-                stringResource(R.string.progress_percent, state.percent)
-            }),
+            label = bs?.statusMessage?.takeIf { it.isNotEmpty() }
+                ?.let { stringResource(R.string.progress_percent_status, state.percent, it) }
+                ?: stringResource(R.string.progress_percent, state.percent),
             trailingHint = tapToStop,
             onClick = onStopTap,
             onClickLabel = stopLabel,
@@ -2542,15 +2905,44 @@ private fun JobActionBar(
                 label = stringResource(R.string.batch_done_summary, ok, skipped, failed),
             )
         }
-        state.batchCancelled ->
-            ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
-        !isBatch && state.lastResult is DecryptResult.Success ->
+        state.batchCancelled -> ProgressPillState(
+            1f,
+            if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
+                scheme.error
+            } else {
+                scheme.onSurfaceVariant
+            },
+            stringResource(
+                if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
+                    R.string.error_fg_limit
+                } else {
+                    R.string.progress_cancelled
+                },
+            ),
+        )
+        // Ownership, not the input's isBatch, gates the finished
+        // single pills: a 1-item batch's mirrors are batch-owned
+        // (finishedBatchResults above), never lastResult.
+        !state.batchJob && state.lastResult is DecryptResult.Success ->
             ProgressPillState(1f, scheme.primary, stringResource(R.string.progress_done))
-        !isBatch && state.lastResult is DecryptResult.AlreadyDecrypted ->
+        !state.batchJob && state.lastResult is DecryptResult.AlreadyDecrypted ->
             ProgressPillState(1f, scheme.tertiary, stringResource(R.string.already_decrypted))
-        !isBatch && state.lastResult is DecryptResult.Cancelled ->
-            ProgressPillState(1f, scheme.onSurfaceVariant, stringResource(R.string.progress_cancelled))
-        !isBatch && state.lastResult is DecryptResult.Failure ->
+        !state.batchJob && state.lastResult is DecryptResult.Cancelled -> ProgressPillState(
+            1f,
+            if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
+                scheme.error
+            } else {
+                scheme.onSurfaceVariant
+            },
+            stringResource(
+                if (state.cancelReason == CancelReason.ForegroundTimeLimit) {
+                    R.string.error_fg_limit
+                } else {
+                    R.string.progress_cancelled
+                },
+            ),
+        )
+        !state.batchJob && state.lastResult is DecryptResult.Failure ->
             ProgressPillState(1f, scheme.error, stringResource(R.string.progress_failed))
         state.inputMode == InputMode.None -> ProgressPillState(
             fill = 0f,
@@ -2833,6 +3225,41 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
         Result.failure(t)
     }
 
+// Name+size for one picked Uri in a single provider query:
+// DocumentFile.name and .length() each query the provider
+// separately (two queries per file -- hundreds for a large
+// multi-pick). DISPLAY_NAME/SIZE are the DocumentsContract
+// column names, which media-style providers carry under the
+// same names. Fallbacks keep the old behavior when the provider
+// reports neither: the name falls back to the Uri's last segment
+// (below), the size to -1 (unknown, never a measured-looking 0).
+// Callers run this on IO.
+private fun queryPickedNameAndSize(ctx: Context, uri: Uri): Pair<String?, Long> {
+    val queried = runCatchingCancellable {
+        ctx.contentResolver.query(
+            uri,
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_SIZE,
+            ),
+            null, null, null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val name = cursor.getString(0)
+                val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+                name to (size.takeIf { it > 0 } ?: -1L)
+            } else {
+                null to -1L
+            }
+        }
+    }.getOrNull()
+    // The name fallback (a provider without DISPLAY_NAME still
+    // gets a classifiable name from the Uri's last segment) lives
+    // here so every caller keeps it by construction.
+    val (name, size) = queried ?: (null to -1L)
+    return (name ?: uri.lastPathSegment) to size
+}
+
 // The sniff of one direct file (a single pick or a multi-pick
 // settle): the file is already on disk behind its uri, so no temp
 // copy is needed the way an archive entry's is. Batch prep's retry of an
@@ -2853,8 +3280,16 @@ sealed interface PendingSpaceWarning {
         val inputBytes: Long,
         override val available: Long,
         override val needed: Long,
+        val format: OutputFormat,
+        val ndsFormat: NdsOutputFormat,
     ) : PendingSpaceWarning
-    data class Batch(val tree: Uri, override val available: Long, override val needed: Long) : PendingSpaceWarning
+    data class Batch(
+        val tree: Uri,
+        override val available: Long,
+        override val needed: Long,
+        val format: OutputFormat,
+        val ndsFormat: NdsOutputFormat,
+    ) : PendingSpaceWarning
 }
 
 // A start cleared by the ViewModel's async space check (or a
@@ -2866,8 +3301,24 @@ sealed interface PendingSpaceWarning {
 // consumes the event synchronously (see the pendingStart effect).
 sealed interface PendingStart {
     // inputBytes is the size the space check already charged.
-    data class Single(val output: Uri, val inputBytes: Long) : PendingStart
-    data class BatchTree(val template: String, val tree: Uri) : PendingStart
+    // format/ndsFormat are the tap-time snapshot the check charged
+    // for (see onSingleOutputPicked): dispatch runs exactly that
+    // job, never a later chip position. ignoreLowSpace is only
+    // set by a low-space Continue consumption, never by a check
+    // that cleared.
+    data class Single(
+        val output: Uri,
+        val inputBytes: Long,
+        val format: OutputFormat,
+        val ndsFormat: NdsOutputFormat,
+        val ignoreLowSpace: Boolean = false,
+    ) : PendingStart
+    data class BatchTree(
+        val template: String,
+        val tree: Uri,
+        val format: OutputFormat,
+        val ndsFormat: NdsOutputFormat,
+    ) : PendingStart
     data class PreparedBatch(
         val items: List<BatchItem>,
         val format: OutputFormat,
@@ -2886,26 +3337,87 @@ private const val TAG = "cia3ds-ui"
 // must not become thousands of lines of tile text.
 private const val ARCHIVE_PREP_SKIPPED_SHOWN_COUNT = 3
 
-// An output-format heading with a help button at its right edge: the
-// per-format explanations live in a dialog instead of under the chips.
+// One output-format section: its heading and selector, with the
+// per-format explanations in a help dialog instead of under the
+// chips. When the shortened heading ("3DS Output:"), the selector
+// and the help button all fit the available width on one row they
+// share it -- heading left, selector after it, help at the row's
+// end; otherwise the heading keeps its full wording over the
+// centred selector, as before. The fit is decided from measured
+// widths (the text measurer for the heading, the laid-out sizes
+// of the selector and the help button), never a fixed width
+// guess, so a larger font scale breaks to the stacked layout
+// sooner. Neither measured width depends on the layout chosen --
+// the selector is the same row either way -- so the decision
+// settles instead of flipping back and forth.
 @Composable
-private fun FormatHeader(label: String, help: List<String>) {
+private fun FormatSection(
+    inlineLabel: String,
+    stackedLabel: String,
+    help: List<String>,
+    content: @Composable () -> Unit,
+) {
     var showHelp by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelLarge,
-            modifier = Modifier.weight(1f),
-        )
-        IconButton(onClick = { showHelp = true }) {
+    // Laid-out widths, captured on the first (stacked) layout and
+    // kept current by onSizeChanged; the help button falls back
+    // to its 48dp touch target until it has been laid out.
+    var selectorWidthPx by remember { mutableIntStateOf(0) }
+    var helpWidthPx by remember { mutableIntStateOf(0) }
+    val helpButton: @Composable () -> Unit = {
+        IconButton(
+            onClick = { showHelp = true },
+            modifier = Modifier.onSizeChanged { helpWidthPx = it.width },
+        ) {
             Icon(
                 imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
                 contentDescription = stringResource(R.string.format_help),
                 modifier = Modifier.size(20.dp),
             )
+        }
+    }
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val density = LocalDensity.current
+        val textMeasurer = rememberTextMeasurer()
+        val labelWidthPx = textMeasurer.measure(
+            AnnotatedString(inlineLabel),
+            MaterialTheme.typography.labelLarge,
+        ).size.width
+        val helpPx = helpWidthPx.takeIf { it > 0 } ?: with(density) { 48.dp.roundToPx() }
+        val fitsInline = selectorWidthPx > 0 &&
+            labelWidthPx + with(density) { 12.dp.roundToPx() } + selectorWidthPx +
+                with(density) { 8.dp.roundToPx() } + helpPx <=
+                    with(density) { maxWidth.roundToPx() }
+        if (fitsInline) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(inlineLabel, style = MaterialTheme.typography.labelLarge)
+                Spacer(Modifier.width(12.dp))
+                Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
+                Spacer(Modifier.weight(1f))
+                helpButton()
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        stackedLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    helpButton()
+                }
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(Modifier.onSizeChanged { selectorWidthPx = it.width }) { content() }
+                }
+            }
         }
     }
     if (showHelp) {
@@ -2914,7 +3426,7 @@ private fun FormatHeader(label: String, help: List<String>) {
             confirmButton = {
                 TextButton(onClick = { showHelp = false }) { Text(stringResource(android.R.string.ok)) }
             },
-            title = { Text(label) },
+            title = { Text(stackedLabel) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     help.forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
@@ -2924,73 +3436,98 @@ private fun FormatHeader(label: String, help: List<String>) {
     }
 }
 
-// The one 3DS output selector: its heading (with help) over the
-// centred format chips. Shared by the single-file and multi-pick
-// layouts so the row reads and behaves identically in both.
+// The one 3DS output selector. Shared by the single-file and
+// multi-pick layouts so the row reads and behaves identically in
+// both (see FormatSection for the inline/stacked choice).
 @Composable
 private fun ThreeDsFormatRow(
-    label: String,
+    stackedLabel: String,
+    inlineLabel: String,
     format: OutputFormat,
     onFormatChange: (OutputFormat) -> Unit,
     enabled: Boolean,
 ) {
-    FormatHeader(
-        label = label,
+    FormatSection(
+        inlineLabel = inlineLabel,
+        stackedLabel = stackedLabel,
         help = listOf(
             stringResource(R.string.format_desc_cia),
             stringResource(R.string.format_desc_cci),
             stringResource(R.string.format_desc_3ds),
         ),
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
-        OutputFormat.entries.forEach { f ->
-            FilterChip(
-                selected = format == f,
-                onClick = { onFormatChange(f) },
-                enabled = enabled,
-                label = { Text(".${f.extension}") },
-            )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutputFormat.entries.forEach { f ->
+                FilterChip(
+                    selected = format == f,
+                    onClick = { onFormatChange(f) },
+                    enabled = enabled,
+                    label = { Text(".${f.extension}") },
+                )
+            }
         }
     }
 }
 
-// The one NDS output selector, the NDS twin of ThreeDsFormatRow.
+// The one NDS output selector, the NDS twin of ThreeDsFormatRow:
+// the .nds/.dsi chips pick the extension, the Trim checkbox picks
+// whether the output is cut down to the used size.
 @Composable
 private fun NdsFormatRow(
-    label: String,
+    stackedLabel: String,
+    inlineLabel: String,
     ndsFormat: NdsOutputFormat,
     onFormatChange: (NdsOutputFormat) -> Unit,
     enabled: Boolean,
 ) {
-    FormatHeader(
-        label = label,
+    FormatSection(
+        inlineLabel = inlineLabel,
+        stackedLabel = stackedLabel,
         help = listOf(
             stringResource(R.string.format_desc_nds_decrypted, "nds"),
             stringResource(R.string.format_desc_nds_decrypted, "dsi"),
-            stringResource(R.string.format_desc_nds_trimmed_help),
+            stringResource(R.string.format_desc_nds_trim_help),
         ),
-    )
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
-        NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
-            FilterChip(
-                selected = ndsFormat.extension == f.extension,
-                onClick = { onFormatChange(ndsFormat.withExtension(f.extension)) },
-                enabled = enabled,
-                label = { Text(".${f.extension}") },
-            )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NdsOutputFormat.entries.filter { !it.trimmed }.forEach { f ->
+                FilterChip(
+                    selected = ndsFormat.extension == f.extension,
+                    onClick = { onFormatChange(ndsFormat.withExtension(f.extension)) },
+                    enabled = enabled,
+                    label = { Text(".${f.extension}") },
+                )
+            }
+            // One toggleable row: the checkbox and its label are a
+            // single 48dp-tall target, locked while a job runs
+            // like the chips beside it.
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .semantics(mergeDescendants = true) {}
+                    .toggleable(
+                        value = ndsFormat.trimmed,
+                        enabled = enabled,
+                        role = Role.Checkbox,
+                        onValueChange = { onFormatChange(ndsFormat.withTrimmed(it)) },
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Checkbox(
+                    checked = ndsFormat.trimmed,
+                    onCheckedChange = null,
+                    enabled = enabled,
+                )
+                Text(
+                    stringResource(R.string.nds_trim),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
         }
-        FilterChip(
-            selected = ndsFormat.trimmed,
-            onClick = { onFormatChange(ndsFormat.withTrimmed(!ndsFormat.trimmed)) },
-            enabled = enabled,
-            label = { Text(stringResource(R.string.nds_trimmed)) },
-        )
     }
 }
 

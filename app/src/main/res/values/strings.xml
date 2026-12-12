@@ -8,6 +8,7 @@
     <string name="log_copy">Copy log</string>
     <string name="log_save_failed">Could not save the log.</string>
     <string name="log_copy_failed">Could not copy the log.</string>
+    <string name="log_copy_truncated">[log truncated — earlier lines omitted]</string>
 
     <string name="settings_title">Settings</string>
     <string name="settings_appearance_title">Appearance</string>
@@ -45,12 +46,14 @@
 
     <string name="format_label_3ds">3DS Output Format</string>
     <string name="format_label_nds">NDS Output Format</string>
+    <string name="format_label_3ds_inline">3DS Output:</string>
+    <string name="format_label_nds_inline">NDS Output:</string>
     <string name="format_desc_cia">.cia: original CIA package, decrypted in place. Safest for emulator install.</string>
     <string name="format_desc_cci">.cci: raw NCSD cartridge image. Smaller file; only valid for game CIAs.</string>
     <string name="format_desc_3ds">.3ds: same NCSD bytes as .cci, with the extension some emulators expect.</string>
     <string name="format_desc_nds_decrypted">.%1$s: secure area and DSi modcrypt decrypted where present. For emulators and editing.</string>
-    <string name="nds_trimmed">Trimmed</string>
-    <string name="format_desc_nds_trimmed_help">Trimmed: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
+    <string name="nds_trim">Trim</string>
+    <string name="format_desc_nds_trim_help">Trim: decrypted as above, then cut down to the used size (works with .nds or .dsi).</string>
     <string name="format_help">What do these formats mean?</string>
     <string name="nds_preview_unknown_title">Unknown title</string>
 
@@ -107,6 +110,14 @@
     <string name="about_license_zstd">zstd (BSD-3-Clause)</string>
     <string name="about_license_bzip2">bzip2 (bzip2 licence)</string>
     <string name="about_license_load_failed">Could not load the full license text.</string>
+    <string name="about_license_project_ctr">ctrtool, makerom (Project_CTR) — MIT License</string>
+    <string name="about_license_libyaml">libyaml — MIT License</string>
+    <string name="about_license_libfmt">libfmt — MIT License</string>
+    <string name="about_license_libtoolchain">libtoolchain — MIT License</string>
+    <string name="about_license_libnintendo_n3ds">libnintendo-n3ds — MIT License</string>
+    <string name="about_license_libbroadon_es">libbroadon-es — MIT License</string>
+    <string name="about_license_mbedtls">mbedTLS 2.x — Apache License 2.0</string>
+    <string name="about_license_ndstool">ndstool (devkitPro) — GNU General Public License v3 (GPL-3.0)</string>
     <string name="about_engine_label">Engine</string>
     <string name="about_contributors_title">Contributors</string>
     <string name="about_contributors">• Hinoaaaaaf212 (https://github.com/Hinoaaaaaf212): cia3ds-android\n• SomeComputerGuy (https://github.com/SomeComputerGuy): NDS/DSi support\n\nSource: https://github.com/SomeComputerGuy/cia3dsnds-android</string>
@@ -116,9 +127,9 @@
     <string name="error_generic">Decryption failed: %1$s</string>
     <string name="error_batch_no_files_prepared">no files could be prepared</string>
     <string name="error_service_unavailable">decrypt service unavailable</string>
-    <string name="error_fg_limit">background-service time limit reached for today; try again tomorrow</string>
+    <string name="error_fg_limit">Android\'s background time limit was reached. Try again later.</string>
     <string name="error_service_start_failed">could not start the background decrypt service</string>
-    <string name="error_service_busy">previous decrypt is still finishing; try again in a moment</string>
+    <string name="service_still_stopping">The previous job is still stopping.</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
     <string name="already_decrypted">Already decrypted</string>
@@ -143,6 +154,7 @@
     <string name="progress_done">Done</string>
     <string name="progress_failed">Failed</string>
     <string name="progress_cancelled">Cancelled</string>
+    <string name="progress_stopping">Stopping…</string>
     <string name="tap_to_stop">Tap to stop</string>
     <string name="stop_decrypting_title">Stop decrypting?</string>
     <string name="stop_decrypting">Stop decrypting</string>

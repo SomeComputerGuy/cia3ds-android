@@ -12,6 +12,7 @@ import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.ArchiveRefusal
@@ -75,11 +76,27 @@ internal fun resolveBatchOutputName(
 // One child of a folder listing: its display name, its document id
 // (for rebuilding a child document uri without a second query) and
 // whether it is a directory.
-private data class ListedChild(
+internal data class ListedChild(
     val name: String,
     val documentId: String,
     val isDirectory: Boolean,
 )
+
+// The existing grouped folder for a zip in a listing of the output
+// folder, if one is there. The match ignores case, like every other
+// name comparison in this file (the listings are lowercased): the
+// providers this runs against (FAT/SD via ExternalStorageProvider)
+// treat "Games" and "games" as the same name, so a case-sensitive
+// miss would create a second, uniquified folder and split this
+// run's outputs from the grouped folder already there. Pure, so the
+// matching rule is unit-testable.
+internal fun findGroupedFolderChild(
+    children: List<ListedChild>,
+    zipBaseName: String,
+): ListedChild? =
+    children.firstOrNull {
+        it.isDirectory && it.name.equals(zipBaseName, ignoreCase = true)
+    }
 
 // The tree uri behind a tree (or tree-child document) uri, and the
 // document id a child-documents uri needs for it: the segment after
@@ -216,8 +233,11 @@ data class ArchiveBatchPrep(
 
 // Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
-// folder, named from the entry's settled verdict, and hands the
-// service one BatchItem per created file. The service later
+// folder -- except an entry the settled verdict (and, for a
+// direct file, its sniffed 3DS profile) already decides is an
+// already-decrypted no-op, which gets no file and a null
+// output -- named from the entry's settled verdict, and hands
+// the service one BatchItem per entry. The service later
 // extracts each archive entry (extractArchiveEntryToTemp, the same
 // extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
@@ -259,17 +279,28 @@ suspend fun buildBatchItemsForArchive(
             // fallback covers a folder listChildren cannot query.
             val children = listChildren(ctx, outDir)
             val existingDir = children
-                ?.firstOrNull { it.name == archiveBaseName && it.isDirectory }
+                ?.let { findGroupedFolderChild(it, archiveBaseName) }
                 ?.let { child ->
                     val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
                     val childUri =
                         DocumentsContract.buildDocumentUriUsingTree(treeUri, child.documentId)
-                    DocumentFile.fromSingleUri(ctx, childUri)
+                    // fromTreeUri, not fromSingleUri: a single-uri
+                    // document reports isDirectory but its createFile
+                    // throws UnsupportedOperationException, so the
+                    // reused folder could never take an output. The
+                    // tree document is the writable one.
+                    DocumentFile.fromTreeUri(ctx, childUri)
                 }
                 ?.takeIf { it.isDirectory }
             val foundDir = existingDir
                 ?: if (children == null) {
-                    outDir.findFile(archiveBaseName)?.takeIf { it.isDirectory }
+                    // The same case-insensitive match on the fallback
+                    // listing (findFile would miss "games" for
+                    // "Games" on a case-insensitive provider).
+                    outDir.listFiles().firstOrNull {
+                        it.isDirectory &&
+                            it.name?.equals(archiveBaseName, ignoreCase = true) == true
+                    }
                 } else {
                     null
                 }
@@ -316,6 +347,34 @@ suspend fun buildBatchItemsForArchive(
                     )
                     continue
                 }
+            }
+            // An entry the settled verdict already decides is an
+            // already-decrypted no-op (same container, and for
+            // NDS no trim the input cannot take) gets no output
+            // file at all: the item rides along with a null
+            // output and the service records it skipped without
+            // extracting, charging space or running the engine.
+            // An entry the verdict cannot decide (a prefix-only
+            // NDS verdict carries no info, a 3DS entry carries no
+            // profile) still pays its one extraction in the
+            // service, whose sniff decides then.
+            if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, null)) {
+                out.add(
+                    BatchItem(
+                        source = BatchSource.ArchiveEntry(
+                            archiveUri, archiveName, entryName, entry.index, entry.kind,
+                            session = ownedSession,
+                        ),
+                        output = null,
+                        displayName = "$archiveName / $entryFileName",
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entryName.isCiaName(),
+                        isThreeDsRom = entryName.isThreeDsRomName(),
+                        stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
+                    )
+                )
+                continue
             }
             val outFile = createBatchOutputFile(
                 targetDir = targetDir,
@@ -365,6 +424,12 @@ suspend fun buildBatchItemsForArchive(
                     stagedArchiveBytes = ownedSession.stagedBytesFor(archiveUri),
                 )
             )
+        }
+        // A grouped folder created here that took no file (every
+        // entry unsettled or a decided no-op) must not be left
+        // empty in the destination: nothing was written into it.
+        if (createdFiles.isEmpty()) {
+            createdDir?.let { runCatching { it.delete() } }
         }
         return ArchiveBatchPrep(out, skipped)
     } catch (t: Throwable) {
@@ -425,6 +490,37 @@ suspend fun buildBatchItemsForDirect(
                     continue
                 }
             }
+            // The direct twin of the zip prep decision: an
+            // already-decrypted no-op gets no output file. An NDS
+            // verdict decides from its carried info; a 3DS
+            // verdict needs the header-only profile, sniffed here
+            // (preads only -- a pipe input settles nothing and
+            // keeps its output file, for the service's sniff to
+            // decide on the staged copy).
+            val profile = if (verdict == NdsVerdict.NotNds) {
+                try {
+                    Cia3ds.get(ctx).ciaProfile(entry.uri)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    null
+                }
+            } else {
+                null
+            }
+            if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
+                out.add(
+                    BatchItem(
+                        source = BatchSource.Direct(entry.uri),
+                        output = null,
+                        displayName = entry.name,
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entry.name.isCiaName(),
+                        isThreeDsRom = entry.name.isThreeDsRomName(),
+                    )
+                )
+                continue
+            }
             val outFile = createBatchOutputFile(
                 targetDir = outDir,
                 baseName = baseName,
@@ -461,7 +557,10 @@ suspend fun buildBatchItemsForDirect(
 // deletes are binder calls, so callers dispatch it on IO.
 fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     items.forEach { item ->
-        runCatching { DocumentFile.fromSingleUri(ctx, item.output)?.delete() }
+        // A decided no-op item has no output to take back.
+        item.output?.let { out ->
+            runCatching { DocumentFile.fromSingleUri(ctx, out)?.delete() }
+        }
     }
 }
 
