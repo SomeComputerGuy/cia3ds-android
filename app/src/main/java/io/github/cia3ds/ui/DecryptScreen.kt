@@ -1878,9 +1878,6 @@ fun DecryptScreen(state: DecryptUiState) {
                 )
             }
             if (inputMode == InputMode.Zip) {
-                if (zipScanning) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
                 if (!zipScanning && zipEntries.isEmpty()) {
                     Text(
                         stringResource(
@@ -1896,9 +1893,6 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
             }
             if (inputMode == InputMode.MultiPick) {
-                if (multiPickScanning) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
                 if (!multiPickScanning && multiPickEntries.isEmpty()) {
                     Text(
                         stringResource(
@@ -1944,6 +1938,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         pluralStringResource(R.plurals.zip_entries_inside, zipEntryCount, zipEntryCount)
                     },
                     icon = null,
+                    scanning = zipScanning,
                     reserveIconSlot = false,
                     clear = clear,
                 )
@@ -2096,24 +2091,18 @@ fun DecryptScreen(state: DecryptUiState) {
                         )
                     }
                 }
-                if (singleUnsettled) {
-                    if (singleDetecting) {
-                        Text(
-                            stringResource(R.string.nds_format_detecting),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    } else {
-                        Text(
-                            stringResource(R.string.nds_format_unsettled),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                        TextButton(
-                            onClick = { retrySniff() },
-                            enabled = !inputSwitchDisabled,
-                        ) { Text(stringResource(R.string.nds_format_retry)) }
-                    }
+                // A still-detecting input says so in the bottom bar
+                // only; a failed sniff keeps its error and retry here.
+                if (singleUnsettled && !singleDetecting) {
+                    Text(
+                        stringResource(R.string.nds_format_unsettled),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    TextButton(
+                        onClick = { retrySniff() },
+                        enabled = !inputSwitchDisabled,
+                    ) { Text(stringResource(R.string.nds_format_retry)) }
                 }
                 // A multi-pick renders its two rows between its
                 // tile groups above; every other input renders
@@ -2734,6 +2723,11 @@ private fun JobActionBar(
             label = when {
                 singleDetecting -> stringResource(R.string.nds_format_detecting)
                 singleUnsettled -> stringResource(R.string.nds_format_unsettled)
+                // No tile exists while the multi-pick settle scan
+                // runs (its entries land together at the end), so
+                // the bar states the scan here instead of above an
+                // empty list.
+                state.multiPickScanning -> stringResource(R.string.zip_scanning)
                 else -> actionLabel
             },
             onClick = startAction.takeIf { canStart },
@@ -2780,6 +2774,7 @@ private fun PreviewCard(
     icon: Bitmap?,
     badge: String? = null,
     loading: Boolean = false,
+    scanning: Boolean = false,
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
     clear: ClearAction? = null,
@@ -2793,71 +2788,84 @@ private fun PreviewCard(
             containerColor = MaterialTheme.colorScheme.surfaceVariant,
         ),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // The 3DS card always reserves the 48dp slot (spinner
-            // while reading, empty when there is no icon); the NDS
-            // card is text-only without a banner icon.
-            if (icon != null || reserveIconSlot) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(8.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (imageBitmap != null) {
-                        // Low is the bitmap Image default (the 3DS
-                        // card); the NDS card passes None for sharp
-                        // 32x32 banner pixels.
-                        Image(
-                            bitmap = imageBitmap,
-                            contentDescription = null,
-                            contentScale = ContentScale.Fit,
-                            filterQuality = filterQuality,
-                            modifier = Modifier.fillMaxSize(),
+        // A scan in flight draws its bar along the tile's bottom
+        // edge, inside the tile (clipped to its shape), so nothing
+        // is inserted above the tile and the layout does not jump
+        // when the scan starts or ends.
+        Box(modifier = Modifier.clip(MaterialTheme.shapes.medium)) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // The 3DS card always reserves the 48dp slot (spinner
+                // while reading, empty when there is no icon); the NDS
+                // card is text-only without a banner icon.
+                if (icon != null || reserveIconSlot) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (imageBitmap != null) {
+                            // Low is the bitmap Image default (the 3DS
+                            // card); the NDS card passes None for sharp
+                            // 32x32 banner pixels.
+                            Image(
+                                bitmap = imageBitmap,
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                filterQuality = filterQuality,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (loading) {
+                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle.isNotEmpty()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    } else if (loading) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    }
+                    if (badge != null) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.tertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                Spacer(Modifier.width(12.dp))
+                if (clear != null) {
+                    IconButton(onClick = clear.onClick, enabled = clear.enabled) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.action_clear),
+                        )
+                    }
+                }
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+            if (scanning) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
                 )
-                if (subtitle.isNotEmpty()) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                if (badge != null) {
-                    Text(
-                        text = badge,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.tertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (clear != null) {
-                IconButton(onClick = clear.onClick, enabled = clear.enabled) {
-                    Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = stringResource(R.string.action_clear),
-                    )
-                }
             }
         }
     }
@@ -2889,6 +2897,7 @@ private fun GamePreviewCard(
             null
         },
         loading = loading,
+        scanning = loading,
         clear = clear,
     )
 }
