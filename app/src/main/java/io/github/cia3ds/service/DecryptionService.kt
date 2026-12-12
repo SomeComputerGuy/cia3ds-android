@@ -250,7 +250,12 @@ class DecryptionService : Service() {
         fun stillStopping() {
             val line = getString(R.string.service_still_stopping)
             _batchLog.value?.append(line)
-            LogStream.append(line)
+            // Queued like every other caller-thread line: startBatch
+            // runs on the main thread, and the file write must not
+            // run there (see LogStream.appendUiLine). The previous
+            // job's stop drains the queue before closing its
+            // writer, so the line still lands in that job's log.
+            LogStream.appendUiLine(this@DecryptionService, line)
         }
         if (batchJob != null) {
             stillStopping()
@@ -347,10 +352,9 @@ class DecryptionService : Service() {
             // volume is a local StatFs and the destination volume
             // an fd open on the first item's output, every output
             // of this batch lands in the same folder on the same
-            // volume. refreshed() (per item below, and after each
-            // zip extract) re-reads the free space of both
-            // volumes -- the previous item's output and temp
-            // deletion, this item's extracted temp -- without
+            // volume. refreshed() at an item's first space check
+            // (checkSpace below) re-reads both volumes -- the
+            // previous item's output and temp deletion -- without
             // re-resolving the destination volume to a path: it
             // re-opens the current item's output uri and StatFs'es
             // it through its fd. The current item's output, not
@@ -358,25 +362,21 @@ class DecryptionService : Service() {
             // cancelled item's output is taken back (deleted), so
             // re-opening the first item's output would fail at
             // every later refresh and keep gating later items on
-            // the batch-start destination snapshot.
+            // the batch-start destination snapshot. A zip extract
+            // refreshes the cache side only (refreshedCache()
+            // below): extraction wrote only its temp there, so
+            // the destination snapshot cannot have moved.
             var spaceVolumes: SpaceVolumes? = null
+            // The item index these volumes were last refreshed for
+            // (or resolved at): checkSpace refreshes an item's
+            // volumes once, at its first check.
+            var spaceVolumesRefreshedForItem = -1
             try {
                 items.forEachIndexed { index, item ->
                     ensureActive()
                     LogStream.append("")
                     LogStream.append("== ${index + 1}/${items.size} ${item.displayName} ==")
                     batchLog.beginItem(index, items.size, item.displayName)
-                    // Re-read free space for this item: the last
-                    // item's output shrank the destination and its
-                    // temp deletion freed cache again. Cache by
-                    // path, destination by re-opening this item's
-                    // output uri (prep-created and not yet deleted;
-                    // null only for a prep-decided no-op item,
-                    // which refreshed() falls back to the stored
-                    // uri for) -- see the batch-level spaceVolumes
-                    // above. The ?. makes it a no-op for the first
-                    // item, which resolves lazily below.
-                    spaceVolumes = spaceVolumes?.refreshed(item.output)
                     // The item's lines live only in batchLog's
                     // section for this item: addLog appends there
                     // (O(1), no publish, no second copy anywhere --
@@ -423,7 +423,7 @@ class DecryptionService : Service() {
                     // the pre-extract, pre-sniff and post-sniff checks
                     // alike: log lines recorded, Failure built.
                     fun lowSpaceFailure(needed: Long, available: Long): DecryptResult {
-                        val err = lowSpaceLogLine(item.inputSizeBytes, needed, available)
+                        val err = spacePreflightLogLine("failed", item.inputSizeBytes, needed, available)
                         android.util.Log.e(TAG, err)
                         addLog("ERR: $err")
                         LogStream.append("ERR: $err")
@@ -476,14 +476,31 @@ class DecryptionService : Service() {
                     // batch-level spaceVolumes above), taken lazily
                     // at the first space check from the first item's
                     // output: every output of this batch is in the
-                    // same folder on the same volume.
+                    // same folder on the same volume. Later items
+                    // refresh both volumes once, at their first
+                    // check, against this item's output (prep-created
+                    // and not yet deleted) -- the previous item's
+                    // output shrank the destination and its temp
+                    // deletion freed cache again. Only an item with
+                    // an output refreshes: a prep-decided no-op or
+                    // prep failure never reaches a space check, so
+                    // the refresh never falls back to a previous
+                    // item's taken-back output.
                     fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
-                        val volumes = spaceVolumes
-                            ?: resolveSpaceVolumes(
+                        var volumes = spaceVolumes
+                        val outUri = item.output
+                        if (volumes == null) {
+                            volumes = resolveSpaceVolumes(
                                 this@DecryptionService,
                                 items.firstOrNull { it.output != null }?.output,
                             )
-                                .also { spaceVolumes = it }
+                            spaceVolumes = volumes
+                            spaceVolumesRefreshedForItem = index
+                        } else if (outUri != null && spaceVolumesRefreshedForItem != index) {
+                            volumes = volumes.refreshed(outUri)
+                            spaceVolumes = volumes
+                            spaceVolumesRefreshedForItem = index
+                        }
                         return volumes.checkFreeSpace(cacheNeededBytes, destNeededBytes)
                     }
 
@@ -511,6 +528,21 @@ class DecryptionService : Service() {
                             LogStream.append(line)
                             publish()
                             return DecryptResult.AlreadyDecrypted
+                        }
+                        // The prep-decided failure: prep could not
+                        // hand this entry a real item (its type
+                        // never settled, or its output file could
+                        // not be created), so it is recorded failed
+                        // here -- named in this section, counted in
+                        // the summary -- without extracting,
+                        // charging space or running the engine,
+                        // like every other already-recorded outcome.
+                        item.prepFailure?.let { failure ->
+                            val line = "ERR: ${failure.message}"
+                            addLog(line)
+                            LogStream.append(line)
+                            publish()
+                            return failure
                         }
                         val outputUri = item.output ?: return alreadyDecryptedSkip()
                         // The item's 3DS profile, carried from prep
@@ -606,12 +638,14 @@ class DecryptionService : Service() {
                                 // snapshot taken for the pre-extract
                                 // check overstates free space by the
                                 // temp's size from here on. Refresh
-                                // both volumes (cache by path, the
-                                // destination by re-opening this
-                                // item's output uri, which still
-                                // exists here) so the pre-sniff check
-                                // gates on fresh free space.
-                                spaceVolumes = spaceVolumes?.refreshed(outputUri)
+                                // the cache side only: extraction
+                                // wrote nothing to the destination,
+                                // so its snapshot cannot have moved
+                                // (re-opening this item's output uri
+                                // could never change it). The
+                                // pre-sniff check then gates on
+                                // fresh cache free space.
+                                spaceVolumes = spaceVolumes?.refreshedCache()
                                 Uri.fromFile(tmp)
                             }
                         }
@@ -845,7 +879,7 @@ class DecryptionService : Service() {
                             } ?: checkSpace(sniffedCharge.first, sniffedCharge.second)) {
                             is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
                             is SpaceCheckResult.Ok -> {
-                                val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
+                                val msg = spacePreflightLogLine("ok", item.inputSizeBytes, space.needed, space.available)
                                 android.util.Log.i(TAG, msg)
                                 addLog(msg)
                                 LogStream.append(msg)
@@ -1041,14 +1075,20 @@ class DecryptionService : Service() {
         (_state.value as? BatchState.Running)?.let {
             _state.value = it.copy(stopping = true)
         }
-        // Signal only. The batch job observes the cancellation at
+        // Signal only, through the peek-only companion: a cancel
+        // that lands before the engine was ever loaded (the
+        // notification is visible before the LAZY job body runs
+        // its own Cia3ds.get) must not dlopen the library on this
+        // (main) thread just to set the flag -- a never-loaded
+        // engine has nothing to stop. The batch job observes the
+        // cancellation at
         // its next step (or finishes its native call, which polls
         // the flag above) and its completion path sets Cancelled,
         // clears batchJob and deletes the current item's temp file.
         // Clearing state or the job here would let the still-running
         // loop resurrect Running for the remaining items and a
         // quick restart would launch a second loop beside it.
-        runCatching { Cia3ds.get(this).cancel() }
+        Cia3ds.cancelIfLoaded()
         batchJob?.cancel()
     }
 
@@ -1200,11 +1240,12 @@ enum class BatchStart {
 
 data class BatchItem(
     val source: BatchSource,
-    // Null only for a prep-decided already-decrypted no-op: prep
-    // created no output file for such an item, and the service
-    // records it skipped without extracting, charging space or
-    // running the engine. Every other item carries the
-    // prep/picker-created output the engine writes.
+    // Null only where prep created no output file: a prep-decided
+    // already-decrypted no-op (the service records it skipped
+    // without extracting, charging space or running the engine),
+    // or a prep failure (prepFailure set: the service records it
+    // failed the same way, without running). Every other item
+    // carries the prep/picker-created output the engine writes.
     val output: Uri?,
     val displayName: String,
     // -1 when the provider reported no input size (unknown): the
@@ -1236,6 +1277,15 @@ data class BatchItem(
     // item nobody profiled stays NotTried and the service sniffs
     // it once (a zip entry on its extracted temp).
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
+    // A prep-decided failure ("could not identify file type",
+    // "could not create output file"): prep could not hand this
+    // entry a real item -- no output file exists -- so the item
+    // rides along with a null output and this Failure, and the
+    // service records it failed without extracting, charging
+    // space or running the engine. This is what keeps a dropped
+    // entry visible: named in its log section, counted in the
+    // summary, like any other failed item.
+    val prepFailure: DecryptResult.Failure? = null,
 )
 
 sealed interface BatchSource {
@@ -1308,8 +1358,8 @@ sealed interface BatchState {
     ) : BatchState
 }
 
-private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
-    "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
+private fun spacePreflightLogLine(verdict: String, inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
+    "space preflight $verdict: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val MAX_PER_FILE_LOG = 50000
 // Bounds a leaked wake lock; job completion releases it long

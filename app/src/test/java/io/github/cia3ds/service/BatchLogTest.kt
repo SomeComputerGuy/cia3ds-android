@@ -13,9 +13,9 @@ import kotlin.random.Random
 class BatchLogTest {
 
     // The whole visible log, asked for as one resync read (a
-    // seen-eviction count that can never match).
+    // negative cursor, which can never map).
     private fun visible(log: BatchLog): List<String> {
-        val read = log.readFrom(0, -1)
+        val read = log.readFrom(-1)
         assertTrue(read.resynced)
         return read.lines
     }
@@ -31,7 +31,7 @@ class BatchLogTest {
     fun visibleOrderIsHeaderSectionsThenSummary() {
         val log = BatchLog(listOf("H1", "H2"), maxLinesPerItem = 10)
         // Before the first item: belongs to no section (the
-        // engine-load failure path) and is never evicted.
+        // engine-load failure path) and is never capped.
         log.append("pre")
         log.beginItem(0, 2, "a.cia")
         log.append("a1")
@@ -78,7 +78,7 @@ class BatchLogTest {
     }
 
     @Test
-    fun evictionDropsOldestBodyLineOnlyOnceFull() {
+    fun bodyStopsAtCapAndCountsDroppedLines() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 3)
         log.beginItem(0, 2, "a")
         log.append("1")
@@ -88,45 +88,59 @@ class BatchLogTest {
         log.append("x")
         log.append("y")
         log.append("z")
-        log.append("w") // evicts "x", the oldest line of section b
+        log.append("w") // past the cap: counted, not stored
+        // The open section shows no counter yet, and section a
+        // kept every line: the cap never reaches back into a
+        // stored line, titles included.
         assertEquals(
-            listOf("H", "== 1/2 a ==", "1", "2", "3", "", "== 2/2 b ==", "y", "z", "w"),
+            listOf("H", "== 1/2 a ==", "1", "2", "3", "", "== 2/2 b ==", "x", "y", "z"),
             visible(log),
         )
-        // Section a kept every line: eviction never reaches back
-        // into a finished section, titles included.
-        val body0 = log.bodyFrom(0, 0, -1)
+        val body0 = log.bodyFrom(0, 0)
         assertTrue(body0.found)
         assertEquals(listOf("1", "2", "3"), body0.lines)
+        // Closing the log ends section b with its one counter line,
+        // before the summary.
+        val summary = log.finish(emptyList(), { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" })
+        assertEquals(listOf("", "ok=0 skipped=0 failed=0"), summary)
+        assertEquals(
+            listOf(
+                "H", "== 1/2 a ==", "1", "2", "3",
+                "", "== 2/2 b ==", "x", "y", "z", "... 1 lines dropped",
+                "", "ok=0 skipped=0 failed=0",
+            ),
+            visible(log),
+        )
     }
 
     @Test
-    fun ringWrapsAndStillSlicesByOffset() {
+    fun bodyFromSlicesByOffsetAndStopsAtCap() {
         val log = BatchLog(emptyList(), maxLinesPerItem = 5)
         log.beginItem(0, 1, "a")
         for (i in 0 until 12) log.append("L$i")
-        // Only the last five survive, in order, however the ring
-        // wrapped around its backing array.
-        val body = log.bodyFrom(0, 0, -1)
-        assertEquals(listOf("L7", "L8", "L9", "L10", "L11"), body.lines)
+        // Only the first five survive, in order: the rest are
+        // counted dropped, never stored over them.
+        val body = log.bodyFrom(0, 0)
+        assertEquals(listOf("L0", "L1", "L2", "L3", "L4"), body.lines)
         assertEquals(5, body.offset)
 
-        val first = log.bodyFrom(0, 0, body.evictions)
+        val first = log.bodyFrom(0, 0)
         assertFalse(first.resynced)
-        log.append("L12") // evicts L7
-        val stale = log.bodyFrom(0, first.offset, first.evictions)
-        assertTrue(stale.resynced)
-        assertEquals(listOf("L8", "L9", "L10", "L11", "L12"), stale.lines)
+        log.append("L12") // past the cap: dropped, positions unmoved
+        val caughtUp = log.bodyFrom(0, first.offset)
+        assertFalse(caughtUp.resynced)
+        assertTrue(caughtUp.lines.isEmpty())
+        assertEquals(5, caughtUp.offset)
     }
 
     @Test
-    fun incrementalCursorReadNeverResyncsWithoutEviction() {
+    fun incrementalCursorReadNeverResyncsWithValidCursor() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 4)
         log.beginItem(0, 1, "a")
         log.append("1")
         log.append("2")
         val mirror = mutableListOf<String>()
-        var read = log.readFrom(0, 0)
+        var read = log.readFrom(0)
         assertFalse(read.resynced)
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
@@ -135,38 +149,47 @@ class BatchLogTest {
         log.append("3")
         log.append("4")
         val cursor = read.cursor
-        val evictions = read.evictions
-        read = log.readFrom(cursor, evictions)
+        read = log.readFrom(cursor)
         assertFalse(read.resynced)
         assertEquals(listOf("3", "4"), read.lines)
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
 
         // Caught up: empty slice, same cursor.
-        val caughtUp = log.readFrom(read.cursor, read.evictions)
+        val caughtUp = log.readFrom(read.cursor)
         assertFalse(caughtUp.resynced)
         assertTrue(caughtUp.lines.isEmpty())
         assertEquals(read.cursor, caughtUp.cursor)
     }
 
     @Test
-    fun evictionBetweenReadsResyncsWholeLog() {
+    fun droppedLinesBetweenReadsDoNotResync() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
         log.beginItem(0, 1, "a")
         log.append("1")
         log.append("2")
         val mirror = mutableListOf<String>()
-        var read = log.readFrom(0, 0)
+        var read = log.readFrom(0)
         applyRead(mirror, read)
 
-        // One append over the cap evicts "1": every position after
-        // it shifts, so the old cursor must not be used as a slice.
+        // One append over the cap is counted, not stored: no
+        // position in the mirror moves, so the old cursor stays a
+        // plain (empty) tail slice -- no whole-log resync.
         log.append("3")
-        read = log.readFrom(read.cursor, read.evictions)
-        assertTrue(read.resynced)
-        assertEquals(visible(log), read.lines)
+        read = log.readFrom(read.cursor)
+        assertFalse(read.resynced)
+        assertTrue(read.lines.isEmpty())
         applyRead(mirror, read)
         assertEquals(visible(log), mirror)
+
+        // Closing the section appends its counter line as a normal
+        // tail line.
+        log.finish(emptyList(), { _, _, _ -> "done" })
+        read = log.readFrom(read.cursor)
+        assertFalse(read.resynced)
+        applyRead(mirror, read)
+        assertEquals(visible(log), mirror)
+        assertEquals("... 1 lines dropped", mirror[mirror.size - 3])
     }
 
     @Test
@@ -174,11 +197,10 @@ class BatchLogTest {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
         log.beginItem(0, 1, "a")
         log.append("1")
-        val evictions = log.readFrom(0, -1).evictions
-        val pastEnd = log.readFrom(99, evictions)
+        val pastEnd = log.readFrom(99)
         assertTrue(pastEnd.resynced)
         assertEquals(visible(log), pastEnd.lines)
-        val negative = log.readFrom(-1, evictions)
+        val negative = log.readFrom(-1)
         assertTrue(negative.resynced)
         assertEquals(visible(log), negative.lines)
     }
@@ -187,7 +209,7 @@ class BatchLogTest {
     fun bodyFromMissingSectionIsNotFound() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
         log.append("pre")
-        val read = log.bodyFrom(0, 0, 0)
+        val read = log.bodyFrom(0, 0)
         assertFalse(read.found)
         assertTrue(read.lines.isEmpty())
         // The pre-item line still shows in the whole log.
@@ -201,11 +223,16 @@ class BatchLogTest {
         log.append("1")
         log.append("2")
         assertEquals(listOf("H", "== 1/1 a =="), visible(log))
-        val read = log.readFrom(0, 0)
-        // Both lines dropped: the eviction count moved, so a
-        // from-zero read at the old count resyncs.
-        assertTrue(read.resynced)
-        assertEquals(2, read.evictions)
+        val read = log.readFrom(0)
+        // Both lines dropped, nothing stored: no resync, the
+        // cursor was already at the (unchanged) end of the body.
+        assertFalse(read.resynced)
+        // Closing the section leaves only its counter line.
+        log.finish(emptyList(), { _, _, _ -> "done" })
+        assertEquals(
+            listOf("H", "== 1/1 a ==", "... 2 lines dropped", "", "done"),
+            visible(log),
+        )
     }
 
     @Test
@@ -213,18 +240,26 @@ class BatchLogTest {
         val cap = 7
         val log = BatchLog(listOf("H"), maxLinesPerItem = cap)
         log.append("pre")
-        // Naive model: head lines, then per-section title+body with
-        // oldest-first eviction at the cap.
+        // Naive model: head lines, then per-section title+body that
+        // stops at the cap, with excess counted and one counter
+        // line when the section closes.
         val head = mutableListOf("H", "pre")
         val modelSections = mutableListOf<Pair<List<String>, MutableList<String>>>()
+        val modelDropped = mutableListOf<Int>()
+        fun closeModelSection() {
+            if (modelSections.isNotEmpty() && modelDropped.last() > 0) {
+                modelSections.last().second += "... ${modelDropped.last()} lines dropped"
+                modelDropped[modelDropped.lastIndex] = 0
+            }
+        }
         val mirror = mutableListOf<String>()
         var cursor = 0
-        var seenEvictions = 0
         var counter = 0
         val random = Random(42)
         repeat(300) {
             if (modelSections.isEmpty() || (modelSections.size < 4 && random.nextInt(5) == 0)) {
                 val index = modelSections.size
+                closeModelSection()
                 log.beginItem(index, 4, "item$index")
                 val title = if (index == 0) {
                     listOf("== 1/4 item0 ==")
@@ -232,28 +267,32 @@ class BatchLogTest {
                     listOf("", "== ${index + 1}/4 item$index ==")
                 }
                 modelSections += title to mutableListOf()
+                modelDropped += 0
             } else {
                 val line = "L${counter++}"
                 log.append(line)
                 val body = modelSections.last().second
-                body += line
-                if (body.size > cap) body.removeAt(0)
+                if (body.size < cap) {
+                    body += line
+                } else {
+                    modelDropped[modelDropped.lastIndex] += 1
+                }
             }
             if (random.nextInt(3) == 0) {
-                val read = log.readFrom(cursor, seenEvictions)
+                val read = log.readFrom(cursor)
                 applyRead(mirror, read)
                 cursor = read.cursor
-                seenEvictions = read.evictions
                 val expected = head + modelSections.flatMap { (title, body) -> title + body }
                 assertEquals(expected, mirror)
             }
         }
         // Final catch-up lands exactly on the model, summary and all.
+        closeModelSection()
         log.finish(
             listOf(BatchResult("item0", DecryptResult.Failure("x"))),
             { ok, skipped, failed -> "s:$ok/$skipped/$failed" },
         )
-        val read = log.readFrom(cursor, seenEvictions)
+        val read = log.readFrom(cursor)
         applyRead(mirror, read)
         val expected = head + modelSections.flatMap { (title, body) -> title + body } +
             listOf("", "s:0/0/1", "item0: x")
@@ -263,23 +302,22 @@ class BatchLogTest {
     @Test
     fun concurrentReaderNeverSkipsALine() {
         // The race the one-lock read exists for: the producer
-        // appends (and, at this cap, constantly evicts) while the
-        // reader applies cursor reads. Whatever interleaving
-        // happens, a final catch-up must land the mirror exactly
-        // on the log the producer finished with -- a line skipped
-        // between two lock acquisitions would show up here.
+        // appends (past the cap, where lines are counted, not
+        // stored) while the reader applies cursor reads. Whatever
+        // interleaving happens, a final catch-up must land the
+        // mirror exactly on the log the producer finished with --
+        // a line skipped between two lock acquisitions would show
+        // up here.
         val log = BatchLog(listOf("H"), maxLinesPerItem = 100)
         log.beginItem(0, 1, "a")
         val mirror = mutableListOf<String>()
         val done = AtomicBoolean(false)
         var cursor = 0
-        var seenEvictions = 0
         val reader = Thread {
             while (!done.get()) {
-                val read = log.readFrom(cursor, seenEvictions)
+                val read = log.readFrom(cursor)
                 applyRead(mirror, read)
                 cursor = read.cursor
-                seenEvictions = read.evictions
             }
         }
         val producer = Thread {
@@ -294,7 +332,7 @@ class BatchLogTest {
         assertFalse("reader thread stuck", reader.isAlive)
         // One last catch-up after both threads stopped (the joins
         // above hand the reader's mirror safely to this thread).
-        val finalRead = log.readFrom(cursor, seenEvictions)
+        val finalRead = log.readFrom(cursor)
         applyRead(mirror, finalRead)
         assertEquals(visible(log), mirror)
     }

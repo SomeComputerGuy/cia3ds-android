@@ -626,6 +626,18 @@ class Cia3ds private constructor(private val appCtx: Context) {
             instance ?: synchronized(this) {
                 instance ?: Cia3ds(context.applicationContext).also { instance = it }
             }
+
+        // The peek-only cancel signal: sets the native stop flag
+        // when the engine is already loaded, and does nothing when
+        // it is not -- a never-loaded engine has nothing to stop.
+        // Unlike get() this must never load the library: cancel
+        // reaches here on the main thread (the notification's
+        // Cancel action, a stop tap), and get-or-create would run
+        // System.loadLibrary there just to set a process-global
+        // flag, possibly before any job started.
+        fun cancelIfLoaded() {
+            instance?.cancel()
+        }
     }
 }
 

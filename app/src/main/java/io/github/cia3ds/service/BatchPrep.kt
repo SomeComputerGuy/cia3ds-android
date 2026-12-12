@@ -212,7 +212,11 @@ private fun createBatchOutputFile(
 // extracts each zip entry (extractZipEntryToTemp, the same
 // extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
-// authoritatively only for a prefix-settled verdict.
+// authoritatively only for a prefix-settled verdict. An entry
+// prep cannot hand over -- its type never settled, its output
+// file could not be created -- rides along with a null output
+// and a prepFailure instead, and the service records it failed
+// without running: no entry drops out of the batch unnamed.
 //
 // Created outputs are tracked and deleted again when prep stops
 // early (cancel at the loop's ensureActive, losing the scope, or any
@@ -269,7 +273,22 @@ suspend fun buildBatchItemsForZip(
                 }
             foundDir
                 ?: outDir.createDirectory(zipBaseName)?.also { createdDir = it }
-                ?: return emptyList()
+                // No grouped folder and none could be created:
+                // every entry is recorded as a prep failure (see
+                // the settle/create failures in the loop below)
+                // instead of the whole batch vanishing here.
+                ?: return entries.map { entry ->
+                    val entryFileName = entry.name.substringAfterLast('/')
+                    BatchItem(
+                        source = BatchSource.ZipEntry(zipUri, entry.name, entry.index),
+                        output = null,
+                        displayName = "$zipName / $entryFileName",
+                        inputSizeBytes = entry.size,
+                        verdict = entry.verdict,
+                        isCia = entry.name.isCiaName(),
+                        prepFailure = DecryptResult.Failure("could not create output folder"),
+                    )
+                }
         } else {
             outDir
         }
@@ -292,13 +311,27 @@ suspend fun buildBatchItemsForZip(
             // settle is retried here by sniffing its extracted entry
             // first, so the created file's extension always matches the
             // family the service will dispatch. An entry whose settling
-            // sniff fails is skipped: no output is created under a
-            // guessed name.
+            // sniff fails gets no output under a guessed name: it
+            // rides along as a prep-failure item (output null,
+            // prepFailure set) the service records failed without
+            // running, so the entry is named and counted like any
+            // other failed item instead of vanishing from the batch.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
                 verdict = settleZipEntryVerdict(ctx, zipUri, entry)
                 if (verdict == NdsVerdict.Unknown) {
-                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
+                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
+                    out.add(
+                        BatchItem(
+                            source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                            output = null,
+                            displayName = "$zipName / $entryFileName",
+                            inputSizeBytes = entry.size,
+                            verdict = verdict,
+                            isCia = entryName.isCiaName(),
+                            prepFailure = DecryptResult.Failure("could not identify file type"),
+                        )
+                    )
                     continue
                 }
             }
@@ -325,7 +358,7 @@ suspend fun buildBatchItemsForZip(
                 )
                 continue
             }
-            val outFile = createBatchOutputFile(
+            val createdFile = createBatchOutputFile(
                 targetDir = targetDir,
                 baseName = baseName,
                 verdictIsNds = verdict is NdsVerdict.Nds,
@@ -334,7 +367,26 @@ suspend fun buildBatchItemsForZip(
                 template = template,
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
-            ) ?: continue
+            )
+            if (createdFile == null) {
+                // No output file could be created: same prep-failure
+                // ride-along as an unsettled entry, never a silent
+                // drop (see the settle failure above).
+                Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
+                out.add(
+                    BatchItem(
+                        source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                        output = null,
+                        displayName = "$zipName / $entryFileName",
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entryName.isCiaName(),
+                        prepFailure = DecryptResult.Failure("could not create output file"),
+                    )
+                )
+                continue
+            }
+            val outFile = createdFile
             createdFiles += outFile
             out.add(
                 BatchItem(
@@ -366,8 +418,8 @@ suspend fun buildBatchItemsForZip(
 // folder (there is no zip to group under), each file keeps its own
 // name as the display name, and an entry still Unknown after the
 // pick-time settle is retried here by sniffing the file itself --
-// skipped, with no output created, when that sniff fails, exactly
-// as an unsettled zip entry is.
+// recorded as a prep-failure item (no output created) when that
+// sniff fails, exactly as an unsettled zip entry is.
 suspend fun buildBatchItemsForDirect(
     ctx: Context,
     entries: List<MultiPickEntryInfo>,
@@ -404,7 +456,19 @@ suspend fun buildBatchItemsForDirect(
                     NdsVerdict.Unknown
                 }
                 if (verdict == NdsVerdict.Unknown) {
-                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
+                    Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, recording it as failed")
+                    out.add(
+                        BatchItem(
+                            source = BatchSource.Direct(entry.uri),
+                            output = null,
+                            displayName = entry.name,
+                            inputSizeBytes = entry.size,
+                            verdict = verdict,
+                            isCia = entry.name.isCiaName(),
+                            ciaProfile = entry.ciaProfile,
+                            prepFailure = DecryptResult.Failure("could not identify file type"),
+                        )
+                    )
                     continue
                 }
             }
@@ -449,7 +513,7 @@ suspend fun buildBatchItemsForDirect(
                 )
                 continue
             }
-            val outFile = createBatchOutputFile(
+            val createdFile = createBatchOutputFile(
                 targetDir = outDir,
                 baseName = baseName,
                 verdictIsNds = verdict is NdsVerdict.Nds,
@@ -458,7 +522,27 @@ suspend fun buildBatchItemsForDirect(
                 template = template,
                 usedOutNames = usedOutNames,
                 existingOutNames = existingOutNames,
-            ) ?: continue
+            )
+            if (createdFile == null) {
+                // No output file could be created: same prep-failure
+                // ride-along as an unsettled entry, never a silent
+                // drop (see the settle failure above).
+                Log.e("cia3ds-batch", "batch prep: could not create output for ${entry.name}, recording it as failed")
+                out.add(
+                    BatchItem(
+                        source = BatchSource.Direct(entry.uri),
+                        output = null,
+                        displayName = entry.name,
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entry.name.isCiaName(),
+                        ciaProfile = profileAttempt,
+                        prepFailure = DecryptResult.Failure("could not create output file"),
+                    )
+                )
+                continue
+            }
+            val outFile = createdFile
             createdFiles += outFile
             out.add(
                 BatchItem(

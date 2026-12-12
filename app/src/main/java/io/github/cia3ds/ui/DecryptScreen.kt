@@ -354,14 +354,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var mirroredLogSize = 0
     // Cursor state for the incremental mirrors: the BatchLog
     // instance being mirrored and how much of it has landed, per
-    // view, plus the eviction count each cursor was read against.
-    // A new instance (a new job) resets the cursor; the readers
-    // below hand cursor and count to BatchLog in one synchronized
-    // read, which resyncs the mirror from the whole log when
-    // evictions have shifted its positions since the last read.
+    // view. A new instance (a new job) resets the cursor; the
+    // readers below hand the cursor to BatchLog in one
+    // synchronized read, which resyncs the mirror from the whole
+    // log only when the cursor is out of range (the visible
+    // sequence is append-only, so a valid cursor's slice never
+    // shifts).
     var mirroredSingleLog: BatchLog? = null
     var singleLogSeen = 0
-    var singleLogSeenEvictions = 0
     // The terminal BatchState whose single-job outcome line the
     // mirror has already applied: a replayed mirror pass for the
     // same job (the same published instance) must neither add the
@@ -375,7 +375,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     val batchLogLines = mutableStateListOf<String>()
     var mirroredBatchLog: BatchLog? = null
     var batchLogSeen = 0
-    var batchLogSeenEvictions = 0
     // The log panel's scroll state, held here rather than in the
     // panel's composition so the reading position survives
     // navigation away and layout switches (see LogPanel).
@@ -403,7 +402,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         mirroredLogSize = 0
         mirroredSingleLog = null
         singleLogSeen = 0
-        singleLogSeenEvictions = 0
         singleOutcomeLoggedFor = null
     }
 
@@ -414,7 +412,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         batchLogLines.clear()
         mirroredBatchLog = null
         batchLogSeen = 0
-        batchLogSeenEvictions = 0
         finishedBatchResults = null
         batchCancelled = false
         cancelReason = null
@@ -443,21 +440,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             mirroredBatchLog = log
             batchLogLines.clear()
             batchLogSeen = 0
-            batchLogSeenEvictions = 0
             finishedBatchResults = null
             batchCancelled = false
         }
-        // One synchronized read: the cursor and the eviction count
-        // it was taken against go in together, so the lines and
-        // the new cursor come back from the same moment -- a line
-        // appended mid-catch-up is in the slice or after the
-        // cursor, never skipped between the two. On a resync the
-        // returned lines are the whole log, replacing the mirror.
-        val read = log.readFrom(batchLogSeen, batchLogSeenEvictions)
+        // One synchronized read: the cursor goes in and the slice
+        // plus the new cursor come back from the same moment -- a
+        // line appended mid-catch-up is in the slice or after the
+        // cursor, never skipped between the two. The visible
+        // sequence is append-only (a section body stops at its cap
+        // instead of evicting), so a valid cursor's slice never
+        // shifts and resync -- the whole log, replacing the
+        // mirror -- happens only for an out-of-range cursor.
+        val read = log.readFrom(batchLogSeen)
         if (read.resynced) batchLogLines.clear()
         if (read.lines.isNotEmpty()) batchLogLines.addAll(read.lines)
         batchLogSeen = read.cursor
-        batchLogSeenEvictions = read.evictions
     }
 
     // The single-view twin: append the running item's body lines
@@ -466,12 +463,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (mirroredSingleLog !== log) {
             mirroredSingleLog = log
             singleLogSeen = 0
-            singleLogSeenEvictions = 0
         }
         // The batch reader's protocol for one item's body: one
         // synchronized read, resyncing the mirrored body whole
-        // when evictions shifted it since the last read.
-        val read = log.bodyFrom(0, singleLogSeen, singleLogSeenEvictions)
+        // only for an out-of-range offset.
+        val read = log.bodyFrom(0, singleLogSeen)
         if (!read.found) return
         if (read.resynced) {
             replaceLogBody(read.lines)
@@ -480,7 +476,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             mirroredLogSize += read.lines.size
         }
         singleLogSeen = read.offset
-        singleLogSeenEvictions = read.evictions
     }
 
     // Append one user-facing outcome line to the log the user is
@@ -2893,7 +2888,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // section; the catch-up above already mirrored it
                 // incrementally, this makes the finished body exact.
                 // One read from offset 0 returns the whole body with
-                // its offset and eviction count from the same moment.
+                // its offset from the same moment.
                 // The outcome wording the service did not log lands
                 // as the log's last line (the bar keeps its own
                 // Done/Failed/Cancelled pill): the already-decrypted
@@ -2907,12 +2902,11 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 val outcomeKey: Any = bs
                 if (state.singleOutcomeLoggedFor !== outcomeKey) {
                     if (jobLog != null) {
-                        val body = jobLog.bodyFrom(0, 0, state.singleLogSeenEvictions)
+                        val body = jobLog.bodyFrom(0, 0)
                         if (body.found) {
                             state.replaceLogBody(body.lines)
                             state.mirroredSingleLog = jobLog
                             state.singleLogSeen = body.offset
-                            state.singleLogSeenEvictions = body.evictions
                         }
                     }
                     val outcomeLine = when (val result = r.result) {
