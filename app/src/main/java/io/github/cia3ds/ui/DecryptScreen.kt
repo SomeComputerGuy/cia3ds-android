@@ -175,7 +175,6 @@ data class MultiPickSkippedInfo(
     val size: Long,
     val isArchive: Boolean,
 )
-)
 
 // The current input's sniff verdict is held on DecryptUiState as
 // the shared jni NdsVerdict: Unknown until a sniff has settled it,
