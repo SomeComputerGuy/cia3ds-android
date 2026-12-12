@@ -21,8 +21,9 @@ import java.io.File
 // formats through ArchiveNative, over the picked file's own
 // descriptor. Archives decides a pipe-backed archive's staging up
 // front when a session is carried (StagedArchiveSession.sourceFor:
-// staged once, whatever the kind, and this reader is seated on the
-// staged copy by the stagedFileFor checks below); the NEEDS_SEEK
+// a 7z staged to a copy, a streamable format only with twice its
+// size free, and this reader seated on the staged copy by the
+// stagedFileFor checks below); the NEEDS_SEEK
 // answer remains the per-call path with no session -- a reader that
 // needs seek on a pipe-backed source (7z) is then staged to a cache
 // file (stageArchiveToCache, after its space check), the same call

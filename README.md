@@ -146,12 +146,14 @@ there).
 
 Batch jobs run in a foreground service so they survive backgrounding. Archive
 entries are extracted lazily, one at a time, so cache pressure stays low
-even for large archives — with one exception: an archive that cannot be
-read as a stream where it is picked (for example one picked from a cloud
-provider) is first copied whole into the cache and kept there for the
-pick, so it needs room for the whole archive on top of the entry being
-extracted. If that copy does not fit, a `.7z` is refused and a zip, tar or
-single compressed file is read as a stream where it was picked instead.
+even for large archives — with one exception: an archive picked from a
+place that can only hand it over as a stream (for example a cloud
+provider) can be read as a stream but cannot be seeked, so a `.7z` is
+first copied whole into the cache and kept there for the pick, and needs
+room for the whole archive on top of the entry being extracted. A `.7z`
+that does not fit is refused; a zip, tar or single compressed file is
+copied only when there is plenty of room (twice its size), and is
+otherwise read as a stream.
 
 ### Picking from Downloads
 
