@@ -130,11 +130,16 @@ enum class ArchiveRefusal {
 // One archive scan's outcome: the entries (with the staged-archive
 // bytes a pipe staging copy occupied during this scan, 0 when none
 // did -- the cache-side space charge for a batch item built from
-// these entries), or the one refusal that stopped the scan.
+// these entries), or the one refusal that stopped the scan. A
+// settled scan also carries the names it dropped as unsupported
+// (see scanSettledArchive), so the pick can say what it skipped
+// instead of quietly counting fewer files than the archive holds;
+// a raw reader scan leaves that list empty.
 sealed interface ArchiveScan {
     data class Entries(
         val entries: List<ArchiveEntryInfo>,
         val stagedArchiveBytes: Long = 0L,
+        val skippedEntryNames: List<String> = emptyList(),
     ) : ArchiveScan
 
     data class Refused(
@@ -560,6 +565,14 @@ suspend fun scanSettledArchive(
                         scan.stagedArchiveBytes,
                         ownedSession.stagedBytesFor(uri),
                     ),
+                    // The entries this settle dropped by name, in
+                    // scan order: carried so the tile and the log
+                    // can name what was skipped (the count alone
+                    // would read as if the archive held fewer
+                    // files than it does).
+                    skippedEntryNames = scan.entries
+                        .filterNot { it.name.isSupportedInputName() }
+                        .map { it.name },
                 )
             }
         }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -70,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -215,6 +217,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var pickedArchiveUri by mutableStateOf<Uri?>(null)
     var pickedArchiveName by mutableStateOf<String?>(null)
     var archiveEntries by mutableStateOf<List<ArchiveEntryInfo>>(emptyList())
+    // The names the settled scan dropped as unsupported (see
+    // ArchiveScan.Entries.skippedEntryNames): the tile counts them
+    // beside the entries kept and the log names them, so an archive
+    // holding other files never reads as holding fewer than it
+    // does. Cleared with every new input and every refused scan.
+    var archiveSkippedEntryNames by mutableStateOf<List<String>>(emptyList())
     var archiveScanning by mutableStateOf(false)
     // Why the last archive scan refused the whole archive (see
     // ArchiveScan.Refused): the tile shows that one plain reason
@@ -665,6 +673,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         pickedArchiveUri = null
         pickedArchiveName = null
         archiveEntries = emptyList()
+        archiveSkippedEntryNames = emptyList()
         archiveScanning = false
         archiveScanRefusal = null
         archiveEntryRefusalText = null
@@ -1555,11 +1564,31 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     when (scan) {
                         is ArchiveScan.Entries -> {
                             archiveEntries = scan.entries
+                            archiveSkippedEntryNames = scan.skippedEntryNames
                             archiveStagedBytes = scan.stagedArchiveBytes
                             archiveScanRefusal = null
+                            if (scan.skippedEntryNames.isNotEmpty()) {
+                                // One log line naming what the
+                                // settle dropped (capped, so a huge
+                                // archive cannot flood the log):
+                                // the tile counts the skipped files,
+                                // this says which ones they were.
+                                appendLogLine(
+                                    appContext.getString(
+                                        R.string.archive_skipped_log,
+                                        archiveName ?: "?",
+                                        archiveSkippedNamesText(scan.skippedEntryNames) { extra ->
+                                            appContext.resources.getQuantityString(
+                                                R.plurals.archive_skipped_more, extra, extra,
+                                            )
+                                        },
+                                    ),
+                                )
+                            }
                         }
                         is ArchiveScan.Refused -> {
                             archiveEntries = emptyList()
+                            archiveSkippedEntryNames = emptyList()
                             archiveStagedBytes = 0L
                             archiveScanRefusal = scan
                         }
@@ -1570,6 +1599,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 Log.e(TAG, "archive scan failed", t)
                 if (inputGeneration == scanGeneration) {
+                    archiveEntries = emptyList()
+                    archiveSkippedEntryNames = emptyList()
                     archiveScanRefusal = ArchiveScan.Refused(ArchiveRefusal.Unreadable)
                 }
             } finally {
@@ -2113,6 +2144,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var pickedArchiveUri by state::pickedArchiveUri
     var pickedArchiveName by state::pickedArchiveName
     var archiveEntries by state::archiveEntries
+    var archiveSkippedEntryNames by state::archiveSkippedEntryNames
     var archiveScanning by state::archiveScanning
     var archiveScanRefusal by state::archiveScanRefusal
     var archiveEntryRefusalText by state::archiveEntryRefusalText
@@ -2159,6 +2191,16 @@ fun DecryptScreen(state: DecryptUiState) {
     // Tapping the running bottom bar asks first (see the stop
     // dialog below); the dialog's Stop does the old stop icon's job.
     var showStopDialog by remember { mutableStateOf(false) }
+
+    // Measured height (px) of the controls scroll content, recorded
+    // as it lays out inside its verticalScroll column (where it is
+    // measured at its full height, whatever the viewport shows).
+    // The portrait split below sizes the controls card from it --
+    // the height its content needs, capped -- instead of a fixed
+    // share that can leave the last row half-cut at the fold.
+    // Zero until the first layout, which keeps the old weighted
+    // share for that first frame.
+    var controlsContentHeightPx by remember { mutableStateOf(0) }
 
     val isBatch = when (inputMode) {
         InputMode.Archive -> archiveEntryCount > 1
@@ -2308,6 +2350,10 @@ fun DecryptScreen(state: DecryptUiState) {
     // other, above it they have room.
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val singleColumn = maxWidth < 600.dp
+        // Captured here, where the BoxWithConstraints receiver is
+        // in scope, for the portrait split below (its Column scope
+        // would shadow it).
+        val windowHeight = maxHeight
         val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
         val launchAdditionalPicker: () -> Unit = { pickAdditionalFiles.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
         // The left panel's bottom button (see controlsCard): shown
@@ -2540,9 +2586,21 @@ fun DecryptScreen(state: DecryptUiState) {
                     subtitle = when {
                         archiveScanning -> stringResource(R.string.archive_scanning)
                         archiveRefused || archiveEmpty -> ""
+                        archiveSkippedEntryNames.isNotEmpty() ->
+                            pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount) +
+                                ", " +
+                                pluralStringResource(
+                                    R.plurals.archive_skipped_entries,
+                                    archiveSkippedEntryNames.size,
+                                    archiveSkippedEntryNames.size,
+                                )
                         else -> pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
                     icon = null,
+                    // The skipped count can run the subtitle past
+                    // one line at a narrow width: wrap it whole
+                    // rather than cutting the count off.
+                    subtitleMaxLines = 2,
                     scanning = archiveScanning,
                     reserveIconSlot = false,
                     archiveIcon = archiveIconKindOf(pickedArchiveName),
@@ -2663,6 +2721,11 @@ fun DecryptScreen(state: DecryptUiState) {
                                     R.string.multi_pick_skipped_unsupported_reason
                                 }
                             ),
+                            // The archive reason is longer than a
+                            // narrow tile is wide: let it wrap to
+                            // two lines whole instead of ellipsising
+                            // mid-word ("...on its own inst...").
+                            subtitleMaxLines = if (skipped.isArchive) 2 else 1,
                             icon = null,
                             reserveIconSlot = false,
                             archiveIcon = if (skipped.isArchive) {
@@ -2818,7 +2881,22 @@ fun DecryptScreen(state: DecryptUiState) {
                             .verticalScroll(state.controlsScrollState),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        controlsContent()
+                        // The measured box records the content's
+                        // full height for the portrait split (see
+                        // controlsContentHeightPx); the inner
+                        // column keeps the spacing the scroll
+                        // column had when it held the tiles itself.
+                        Box(
+                            Modifier.onSizeChanged { size ->
+                                if (size.height != controlsContentHeightPx) {
+                                    controlsContentHeightPx = size.height
+                                }
+                            },
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                controlsContent()
+                            }
+                        }
                     }
                     if (showInputButton) {
                         // The input's bottom button, pinned under
@@ -2870,15 +2948,37 @@ fun DecryptScreen(state: DecryptUiState) {
                     .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // A batch archive stacks both format rows and the archive
-                // output row in the controls, taller than a single
-                // file's controls; give the card the larger share
-                // of the stacked height so its action button fits.
-                controlsCard(
+                // The controls card takes the height its content
+                // needs -- the measured scroll content, the card's
+                // own padding and its pinned button -- up to a
+                // capped share of the window, and the log panel
+                // takes the rest. Sizing from the content (not a
+                // fixed share of the stacked height) keeps a
+                // single input's format row whole at the fold on
+                // a short portrait window, where the old half-and-
+                // half split cut the chips row a few dp short;
+                // content taller than the cap (a long multi-pick,
+                // a batch archive) still scrolls inside it, with
+                // the log keeping the uncapped remainder. The
+                // allowance for the button (its height, top
+                // padding and a few dp of slack) keeps the last
+                // row from sitting flush on the viewport edge.
+                // Until the content measures (first frame) the
+                // weighted share below stands in.
+                val density = LocalDensity.current
+                val controlsCardModifier = if (controlsContentHeightPx > 0) {
+                    val contentHeight = with(density) { controlsContentHeightPx.toDp() }
+                    val needed = contentHeight + 16.dp +
+                        if (showInputButton) 56.dp else 0.dp
                     Modifier
                         .fillMaxWidth()
-                        .weight(if (isBatch) 1.35f else 1f),
-                )
+                        .height(needed.coerceAtMost(windowHeight * 0.6f))
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(if (isBatch) 1.35f else 1f)
+                }
+                controlsCard(controlsCardModifier)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3459,6 +3559,10 @@ private fun PreviewCard(
     subtitle: String,
     icon: Bitmap?,
     badge: String? = null,
+    // Subtitles stay on one line (ellipsised) unless a caller
+    // asks for more: the skipped-archive reason wraps to two
+    // lines instead of cutting mid-word at a narrow tile.
+    subtitleMaxLines: Int = 1,
     loading: Boolean = false,
     reserveIconSlot: Boolean = true,
     filterQuality: FilterQuality = FilterQuality.Low,
@@ -3549,7 +3653,7 @@ private fun PreviewCard(
                             text = subtitle,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = subtitleMaxLines,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -3914,6 +4018,25 @@ sealed interface PendingStart {
 
 private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
+
+// The skipped-entry names for the archive log line, capped so a
+// huge archive cannot flood it: the first 20 names in scan order,
+// then the caller's "+N more" for the rest (the tile already
+// carries the total count).
+internal fun archiveSkippedNamesText(
+    names: List<String>,
+    moreText: (extra: Int) -> String,
+): String {
+    val shown = names.take(ARCHIVE_SKIPPED_LOG_CAP)
+    val extra = names.size - shown.size
+    return if (extra > 0) {
+        shown.joinToString(", ") + " " + moreText(extra)
+    } else {
+        shown.joinToString(", ")
+    }
+}
+
+private const val ARCHIVE_SKIPPED_LOG_CAP = 20
 
 private const val TAG = "cia3ds-ui"
 

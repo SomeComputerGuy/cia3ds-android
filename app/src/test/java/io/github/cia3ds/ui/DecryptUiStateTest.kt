@@ -59,4 +59,30 @@ class DecryptUiStateTest {
             secondFile.delete()
         }
     }
+
+    // --- the archive skipped-entries log line: every name up to
+    // the cap, then a "+N more" for the rest, so a huge archive's
+    // skipped files cannot flood the log ---
+
+    @Test
+    fun skippedNamesTextListsAllNamesUnderTheCap() {
+        assertEquals(
+            "notes.txt",
+            archiveSkippedNamesText(listOf("notes.txt")) { "+$it more" },
+        )
+        val twenty = (1..20).map { "file$it.txt" }
+        assertEquals(
+            twenty.joinToString(", "),
+            archiveSkippedNamesText(twenty) { "+$it more" },
+        )
+    }
+
+    @Test
+    fun skippedNamesTextCapsAtTwentyWithTheRemainderCounted() {
+        val names = (1..25).map { "file$it.txt" }
+        assertEquals(
+            names.take(20).joinToString(", ") + " +5 more",
+            archiveSkippedNamesText(names) { "+$it more" },
+        )
+    }
 }
