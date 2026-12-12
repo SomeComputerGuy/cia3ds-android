@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -48,11 +49,14 @@ fun AboutScreen() {
     val ctx = LocalContext.current
     val engineVersion = Cia3ds.version()
     var fullLicenseShown by rememberSaveable { mutableStateOf(false) }
-    // Both full texts are generated assets (see app/build.gradle.kts),
-    // read off the composition thread only while the section is shown.
-    // A null text after loading means the asset could not be read; the
-    // section then shows a fallback instead of silently omitting it.
-    val licenseTexts = produceState<Pair<String?, String?>?>(null, fullLicenseShown) {
+    // The full texts are generated assets (see app/build.gradle.kts:
+    // COPYING and LICENSE from the repo root, the archive libraries'
+    // LICENSE-* assets beside them), read off the composition thread
+    // only while the section is shown. A null text after loading
+    // means the asset could not be read; the section then shows a
+    // fallback instead of silently omitting it. Order: GPL, MIT,
+    // then the four archive licences (labels beside extraLicenses).
+    val licenseTexts = produceState<List<String?>?>(null, fullLicenseShown) {
         if (!fullLicenseShown) {
             value = null
             return@produceState
@@ -61,12 +65,16 @@ fun AboutScreen() {
             // Trimmed here, once, when the load lands -- never in
             // composition, where every recomposition would re-trim
             // the full COPYING text on the main thread.
-            readLicenseAsset(ctx, "COPYING")?.trim() to readLicenseAsset(ctx, "LICENSE")?.trim()
+            listOf(
+                "COPYING", "LICENSE",
+                "LICENSE-libarchive", "LICENSE-xz", "LICENSE-zstd", "LICENSE-bzip2",
+            ).map { name -> readLicenseAsset(ctx, name)?.trim() }
         }
     }
     val scroll = rememberScrollState()
     val gplScroll = rememberScrollState()
     val mitScroll = rememberScrollState()
+    val extraLicenseScrolls = remember { List(EXTRA_LICENSE_COUNT) { ScrollState(0) } }
 
     Column(
         modifier = Modifier
@@ -145,8 +153,8 @@ fun AboutScreen() {
                     )
                 }
                 if (fullLicenseShown) {
-                    // Null pair: still loading. Loaded pair with a null
-                    // text: the asset could not be read.
+                    // Null list: still loading. Loaded list with a null
+                    // entry: that asset could not be read.
                     val texts = licenseTexts.value
                     val loadFailed = stringResource(R.string.about_license_load_failed)
                     Text(
@@ -167,7 +175,7 @@ fun AboutScreen() {
                             .verticalScroll(gplScroll),
                     ) {
                         Text(
-                            texts?.first ?: if (texts != null) loadFailed else "",
+                            texts?.getOrNull(0) ?: if (texts != null) loadFailed else "",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
@@ -184,10 +192,33 @@ fun AboutScreen() {
                             .verticalScroll(mitScroll),
                     ) {
                         Text(
-                            texts?.second ?: if (texts != null) loadFailed else "",
+                            texts?.getOrNull(1) ?: if (texts != null) loadFailed else "",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
                         )
+                    }
+                    // The archive libraries' texts, each in its own
+                    // capped scrolling box like the two above. An
+                    // asset a build did not bundle reads null (the
+                    // load-failed fallback), never a crash.
+                    extraLicenses.forEachIndexed { index, labelRes ->
+                        Text(
+                            stringResource(labelRes),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(240.dp)
+                                .verticalScroll(extraLicenseScrolls[index]),
+                        ) {
+                            Text(
+                                texts?.getOrNull(2 + index) ?: if (texts != null) loadFailed else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                     }
                 }
             }
@@ -242,6 +273,18 @@ fun AboutScreen() {
         }
     }
 }
+
+// The archive libraries whose full licence texts ride along as
+// LICENSE-* assets (libarchive, liblzma, zstd, bzip2), in load
+// order after COPYING and LICENSE above.
+private val extraLicenses = listOf(
+    R.string.about_license_libarchive,
+    R.string.about_license_liblzma,
+    R.string.about_license_zstd,
+    R.string.about_license_bzip2,
+)
+
+private const val EXTRA_LICENSE_COUNT = 4
 
 // Null when the asset cannot be read, so the caller can say so instead
 // of showing nothing. Call off the main thread.

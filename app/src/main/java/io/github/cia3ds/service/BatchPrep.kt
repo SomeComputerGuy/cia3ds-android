@@ -12,10 +12,11 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.prefs.applyTemplate
-import io.github.cia3ds.util.ZipEntryInfo
+import io.github.cia3ds.util.ArchiveEntryInfo
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isThreeDsRomName
-import io.github.cia3ds.util.settleZipEntryVerdict
+import io.github.cia3ds.util.archiveGroupedBaseName
+import io.github.cia3ds.util.settleArchiveEntryVerdict
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,7 +25,7 @@ import kotlinx.coroutines.ensureActive
 // One supported file from a multi-pick: its uri and name, its size
 // for the space charges, and the verdict the pick-time settle stamped
 // on it (Unknown until that settle lands, or when its sniff failed --
-// batch prep retries those, as it does unsettled zip entries).
+// batch prep retries those, as it does unsettled archive entries).
 data class MultiPickEntryInfo(
     val uri: Uri,
     val name: String,
@@ -145,7 +146,7 @@ private fun listedOutNames(ctx: Context, targetDir: DocumentFile): Set<String> =
         .mapNotNull { it.name?.lowercase(Locale.ROOT) }
         .toSet()
 
-// The one output-naming step of batch prep, shared by the zip and
+// The one output-naming step of batch prep, shared by the archive and
 // multi-pick builders: name from the settled verdict's family,
 // de-duplicated within the batch and against the folder's existing
 // names (lowercased) so a later item never reuses an earlier item's
@@ -179,11 +180,11 @@ private fun createBatchOutputFile(
     return outFile
 }
 
-// Batch prep for a picked zip or a multi-pick of direct files:
+// Batch prep for a picked archive or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
 // folder, named from the entry's settled verdict, and hands the
 // service one BatchItem per created file. The service later
-// extracts each zip entry (extractZipEntryToTemp, the same
+// extracts each archive entry (extractArchiveEntryToTemp, the same
 // extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
 // authoritatively only for a prefix-settled verdict.
@@ -194,29 +195,30 @@ private fun createBatchOutputFile(
 // left in the user's folder looking like a real decrypt. A grouped
 // subdirectory created here is deleted too once empty.
 
-suspend fun buildBatchItemsForZip(
+suspend fun buildBatchItemsForArchive(
     ctx: Context,
-    zipUri: Uri,
-    zipName: String,
-    entries: List<ZipEntryInfo>,
+    archiveUri: Uri,
+    archiveName: String,
+    entries: List<ArchiveEntryInfo>,
     outDir: DocumentFile,
     format: OutputFormat,
     ndsFormat: NdsOutputFormat,
-    zipGrouped: Boolean,
+    archiveGrouped: Boolean,
     template: String,
+    stagedArchiveBytes: Long = 0L,
 ): List<BatchItem> {
-    val zipBaseName = zipName.substringBeforeLast('.').ifBlank { "archive" }
+    val archiveBaseName = archiveGroupedBaseName(archiveName)
     val createdFiles = mutableListOf<DocumentFile>()
     var createdDir: DocumentFile? = null
     try {
-        val targetDir: DocumentFile = if (zipGrouped) {
+        val targetDir: DocumentFile = if (archiveGrouped) {
             // Reuse an existing grouped folder found in the same
             // one-query listing of outDir: findFile would list outDir
             // again with a resolver query per child. The findFile
             // fallback covers a folder listChildren cannot query.
             val children = listChildren(ctx, outDir)
             val existingDir = children
-                ?.firstOrNull { it.name == zipBaseName && it.isDirectory }
+                ?.firstOrNull { it.name == archiveBaseName && it.isDirectory }
                 ?.let { child ->
                     val (treeUri, _) = treePartsOf(outDir.uri) ?: return@let null
                     val childUri =
@@ -226,12 +228,12 @@ suspend fun buildBatchItemsForZip(
                 ?.takeIf { it.isDirectory }
             val foundDir = existingDir
                 ?: if (children == null) {
-                    outDir.findFile(zipBaseName)?.takeIf { it.isDirectory }
+                    outDir.findFile(archiveBaseName)?.takeIf { it.isDirectory }
                 } else {
                     null
                 }
             foundDir
-                ?: outDir.createDirectory(zipBaseName)?.also { createdDir = it }
+                ?: outDir.createDirectory(archiveBaseName)?.also { createdDir = it }
                 ?: return emptyList()
         } else {
             outDir
@@ -259,7 +261,7 @@ suspend fun buildBatchItemsForZip(
             // guessed name.
             var verdict = entry.verdict
             if (verdict == NdsVerdict.Unknown) {
-                verdict = settleZipEntryVerdict(ctx, zipUri, entry)
+                verdict = settleArchiveEntryVerdict(ctx, archiveUri, archiveName, entry)
                 if (verdict == NdsVerdict.Unknown) {
                     Log.e("cia3ds-batch", "batch prep: could not settle ${entry.name}, skipping it")
                     continue
@@ -278,13 +280,14 @@ suspend fun buildBatchItemsForZip(
             createdFiles += outFile
             out.add(
                 BatchItem(
-                    source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                    source = BatchSource.ArchiveEntry(archiveUri, archiveName, entryName, entry.index),
                     output = outFile.uri,
-                    displayName = "$zipName / $entryFileName",
+                    displayName = "$archiveName / $entryFileName",
                     inputSizeBytes = entry.size,
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
                     isThreeDsRom = entryName.isThreeDsRomName(),
+                    stagedArchiveBytes = stagedArchiveBytes,
                 )
             )
         }
@@ -297,12 +300,12 @@ suspend fun buildBatchItemsForZip(
 }
 
 // Batch prep for a multi-pick: the direct-file twin of
-// buildBatchItemsForZip. Outputs go straight into the picked
-// folder (there is no zip to group under), each file keeps its own
+// buildBatchItemsForArchive. Outputs go straight into the picked
+// folder (there is no archive to group under), each file keeps its own
 // name as the display name, and an entry still Unknown after the
 // pick-time settle is retried here by sniffing the file itself --
 // skipped, with no output created, when that sniff fails, exactly
-// as an unsettled zip entry is.
+// as an unsettled archive entry is.
 suspend fun buildBatchItemsForDirect(
     ctx: Context,
     entries: List<MultiPickEntryInfo>,

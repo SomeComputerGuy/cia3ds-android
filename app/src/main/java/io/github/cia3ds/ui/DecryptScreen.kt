@@ -96,22 +96,27 @@ import io.github.cia3ds.service.BatchState
 import io.github.cia3ds.service.DecryptionService
 import io.github.cia3ds.service.MultiPickEntryInfo
 import io.github.cia3ds.service.buildBatchItemsForDirect
-import io.github.cia3ds.service.buildBatchItemsForZip
+import io.github.cia3ds.service.buildBatchItemsForArchive
 import io.github.cia3ds.service.deleteBatchOutputs
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.PickFileKind
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
-import io.github.cia3ds.util.ZipEntryInfo
+import io.github.cia3ds.util.ArchiveEntryInfo
+import io.github.cia3ds.util.ArchiveRefusal
+import io.github.cia3ds.util.ArchiveScan
+import io.github.cia3ds.util.archiveMiB
 import io.github.cia3ds.util.classifyPickedName
+import io.github.cia3ds.util.detectArchiveKind
 import io.github.cia3ds.util.formatBytes
 import io.github.cia3ds.util.isCiaName
 import io.github.cia3ds.util.isNdsRomName
 import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.multiPickSplit
+import io.github.cia3ds.util.readArchiveHeadBytes
 import io.github.cia3ds.util.resolveSpaceVolumes
-import io.github.cia3ds.util.scanSettledZip
-import io.github.cia3ds.util.settleZipEntryVerdict
+import io.github.cia3ds.util.scanSettledArchive
+import io.github.cia3ds.util.settleArchiveEntryVerdict
 import io.github.cia3ds.util.spaceFlagsForVerdict
 import io.github.cia3ds.util.spaceChargeBytes
 import kotlinx.coroutines.CancellationException
@@ -125,14 +130,14 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
-enum class InputMode { None, SingleFile, Zip, MultiPick }
+enum class InputMode { None, SingleFile, Archive, MultiPick }
 
 // One file a multi-pick did not take as a batch item, listed as
-// skipped in the tile's file list: a .zip (never expanded inside a
-// multi-pick) or an unsupported name.
+// skipped in the tile's file list: an archive (never expanded
+// inside a multi-pick) or an unsupported name.
 data class MultiPickSkippedInfo(
     val name: String,
-    val isZip: Boolean,
+    val isArchive: Boolean,
 )
 
 // The current input's sniff verdict is held on DecryptUiState as
@@ -146,7 +151,7 @@ data class MultiPickSkippedInfo(
 // the screen then re-attaches to a running service job (its
 // StateFlow replays the current state on rebind) instead of
 // starting from an empty screen. AndroidViewModel, not a plain
-// ViewModel: its coroutines (zip/multi scans, batch prep) run for
+// ViewModel: its coroutines (archive/multi scans, batch prep) run for
 // up to minutes in viewModelScope, and the only Context they may
 // capture is the application one -- an Activity context would
 // leak the dead Activity across recreation and serve its stale
@@ -158,22 +163,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     var singleFileUri by mutableStateOf<Uri?>(null)
     var singleFileName by mutableStateOf<String?>(null)
     // The single file's size, queried at pick time in the same IO
-    // pass that reads its name (a zip entry and a multi-pick entry
+    // pass that reads its name (an archive entry and a multi-pick entry
     // already carry theirs): the output-pick space check charges
     // it instead of re-querying the provider in the picker callback.
     // -1 when the provider reported no size: unknown must stay
     // distinct from a measured 0, or the space charges read it as
     // a free (empty) input and no check can ever fire.
     var singleFileSize by mutableStateOf(-1L)
-    var pickedZipUri by mutableStateOf<Uri?>(null)
-    var pickedZipName by mutableStateOf<String?>(null)
-    var zipEntries by mutableStateOf<List<ZipEntryInfo>>(emptyList())
-    var zipScanning by mutableStateOf(false)
-    // The last zip/multi scan threw instead of completing empty:
-    // the UI shows a read failure for it, never the no-files
-    // wording a completed empty scan earns. Cleared with every
-    // new input (resetForNewInput), set only by the scans' catch.
-    var zipScanFailed by mutableStateOf(false)
+    var pickedArchiveUri by mutableStateOf<Uri?>(null)
+    var pickedArchiveName by mutableStateOf<String?>(null)
+    var archiveEntries by mutableStateOf<List<ArchiveEntryInfo>>(emptyList())
+    var archiveScanning by mutableStateOf(false)
+    // Why the last archive scan refused the whole archive (see
+    // ArchiveScan.Refused): the tile shows that one plain reason
+    // instead of the no-files wording a completed empty scan
+    // earns. Cleared with every new input (resetForNewInput) and
+    // by every scan that completes with entries.
+    var archiveScanRefusal by mutableStateOf<ArchiveScan.Refused?>(null)
+    // The staged-archive copy the scan needed to read this archive
+    // (a pipe-backed 7z), 0 when it needed none: the single/batch
+    // space charges ride it on the cache side (see SpaceCheck).
+    var archiveStagedBytes by mutableStateOf(0L)
     var multiPickEntries by mutableStateOf<List<MultiPickEntryInfo>>(emptyList())
     var multiPickSkipped by mutableStateOf<List<MultiPickSkippedInfo>>(emptyList())
     var multiPickScanning by mutableStateOf(false)
@@ -203,7 +213,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // cached preview instead.
     var singlePreviewFetched by mutableStateOf(false)
     private var singleSniffJob: Job? = null
-    var zipGrouped by mutableStateOf(false)
+    var archiveGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
     // True while this state's single-file fields should mirror a
@@ -394,11 +404,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         singleFileName = null
         singleFileSize = -1L
         singlePreviewFetched = false
-        pickedZipUri = null
-        pickedZipName = null
-        zipEntries = emptyList()
-        zipScanning = false
-        zipScanFailed = false
+        pickedArchiveUri = null
+        pickedArchiveName = null
+        archiveEntries = emptyList()
+        archiveScanning = false
+        archiveScanRefusal = null
+        archiveStagedBytes = 0L
         multiPickEntries = emptyList()
         multiPickSkipped = emptyList()
         multiPickScanning = false
@@ -455,7 +466,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // The verdict rows, naming and the pick-time space check all
     // read for this input: the settled sniff when one has run
     // (reset with every new input, so it always belongs to the
-    // current one), otherwise -- for a single-entry zip -- the
+    // current one), otherwise -- for a single-entry archive -- the
     // verdict the pick-time index scan stamped on that entry. A
     // single file still settling (or whose sniff failed) stays
     // Unknown here; canStart blocks on it (and on previewLoading)
@@ -465,7 +476,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // while the service decides dispatch (on the carried info, or
     // its authoritative sniff when the verdict carries none).
     fun effectiveNdsVerdict(): NdsVerdict = when (val v = ndsVerdict) {
-        NdsVerdict.Unknown -> zipEntries.singleOrNull()?.verdict ?: NdsVerdict.Unknown
+        NdsVerdict.Unknown -> archiveEntries.singleOrNull()?.verdict ?: NdsVerdict.Unknown
         else -> v
     }
 
@@ -473,7 +484,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
-    // a single zip entry), any sniff the verdict still needs, the
+    // a single archive entry), any sniff the verdict still needs, the
     // space check and the engine run, so the job keeps running -- and keeps reporting
     // progress through its notification -- while the app is in
     // the background. The fields above only mirror the service's
@@ -515,14 +526,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     isThreeDsRom = name.isThreeDsRomName(),
                 )
             }
-            InputMode.Zip -> {
-                val zipUri = pickedZipUri ?: return
-                val entry = zipEntries.firstOrNull() ?: return
+            InputMode.Archive -> {
+                val archiveUri = pickedArchiveUri ?: return
+                val entry = archiveEntries.firstOrNull() ?: return
                 val entryBase = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
                 BatchItem(
-                    source = BatchSource.ZipEntry(zipUri, entry.name, entry.index),
+                    source = BatchSource.ArchiveEntry(
+                        archiveUri, pickedArchiveName ?: "archive", entry.name, entry.index,
+                    ),
                     output = outUri,
-                    displayName = "${pickedZipName ?: "zip"} / $entryBase",
+                    displayName = "${pickedArchiveName ?: "archive"} / $entryBase",
                     inputSizeBytes = entry.size,
                     // The entry's pick-time verdict: the service
                     // extracts the entry and reuses its info when
@@ -531,6 +544,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     verdict = entry.verdict,
                     isCia = entry.name.isCiaName(),
                     isThreeDsRom = entry.name.isThreeDsRomName(),
+                    stagedArchiveBytes = archiveStagedBytes,
                 )
             }
             InputMode.MultiPick -> return
@@ -554,7 +568,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 singleJob = true
                 isRunning = true
                 percent = 0
-                status = if (inputMode == InputMode.Zip) appContext.getString(R.string.status_extracting_zip) else ""
+                status = if (inputMode == InputMode.Archive) appContext.getString(R.string.status_extracting_archive) else ""
                 lastResult = null
                 metadata = DecryptMetadata()
                 resetLog()
@@ -614,7 +628,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // file) the sniff run here on IO in viewModelScope, so no
     // provider work sits on the main thread, and an Activity
     // context is never captured. A single file's name split decides
-    // zip vs single; two or more files become a multi-pick batch
+    // archive vs single; two or more files become a multi-pick batch
     // (its scan does the same gather per file). Only the rejection
     // wording differs between entry points (unsupportedErrorRes).
     // An unsupported single file sets the error over the still-
@@ -653,12 +667,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             }
             if (inputGeneration != acceptGeneration) return@launch
             when (classifyPickedName(name)) {
-                PickFileKind.Zip -> {
+                PickFileKind.Archive -> {
                     resetForNewInput()
-                    inputMode = InputMode.Zip
-                    pickedZipUri = uri
-                    pickedZipName = name
-                    startZipScan(uri)
+                    inputMode = InputMode.Archive
+                    pickedArchiveUri = uri
+                    pickedArchiveName = name
+                    startArchiveScan(uri, name)
                 }
                 PickFileKind.Supported -> {
                     resetForNewInput()
@@ -674,14 +688,32 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     startSingleSniff()
                 }
                 PickFileKind.Unsupported -> {
-                    singleFileError = appContext.getString(unsupportedErrorRes)
+                    // An unsupported name can still be an archive
+                    // under the wrong suffix (.cbr, .bin): its first
+                    // bytes decide, by the same magic detectArchiveKind
+                    // the archive scan uses, before it is rejected.
+                    val looksArchive = withContext(Dispatchers.IO) {
+                        runCatchingCancellable {
+                            detectArchiveKind(readArchiveHeadBytes(appContext, uri), name)
+                        }.getOrNull() != null
+                    }
+                    if (inputGeneration != acceptGeneration) return@launch
+                    if (looksArchive) {
+                        resetForNewInput()
+                        inputMode = InputMode.Archive
+                        pickedArchiveUri = uri
+                        pickedArchiveName = name
+                        startArchiveScan(uri, name)
+                    } else {
+                        singleFileError = appContext.getString(unsupportedErrorRes)
+                    }
                 }
             }
         }
     }
 
     // The single-file sniff + 3DS preview, in viewModelScope like
-    // the zip/multi scans: launched once per install (and again on
+    // the archive/multi scans: launched once per install (and again on
     // the failed-sniff retry), it survives the screen leaving
     // composition and returning -- the settled verdict and preview
     // in this state are never re-derived on a tab round-trip. A
@@ -750,16 +782,17 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val inputBytes = if (inputMode == InputMode.SingleFile) {
             singleFileSize
         } else {
-            zipEntries.firstOrNull()?.size ?: -1L
+            archiveEntries.firstOrNull()?.size ?: -1L
         }
-        val spaceName = singleFileName ?: zipEntries.firstOrNull()?.name ?: "input"
+        val spaceName = singleFileName ?: archiveEntries.firstOrNull()?.name ?: "input"
         // The one display verdict (see effectiveNdsVerdict). The
         // service re-checks space on the verdict it dispatches on.
         val (spaceIsNds, spaceIsTwlCia) = spaceFlagsForVerdict(
             effectiveNdsVerdict(),
             spaceName.isCiaName(),
         )
-        val fromZip = inputMode == InputMode.Zip
+        val fromArchive = inputMode == InputMode.Archive
+        val stagedArchiveBytes = if (fromArchive) archiveStagedBytes else 0L
         val threeDsRomName = spaceName.isThreeDsRomName()
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
@@ -768,9 +801,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     inputBytes,
                     isNds = spaceIsNds,
                     isTwlCia = spaceIsTwlCia,
-                    fromZip = fromZip,
+                    fromArchive = fromArchive,
                     threeDsRomName = threeDsRomName,
                     useNcsdRebuild = useNcsdRebuild,
+                    stagedArchiveBytes = stagedArchiveBytes,
                 )
                 resolveSpaceVolumes(appContext, outUri)
                     .checkFreeSpace(spaceCacheBytes, spaceDestBytes)
@@ -798,26 +832,27 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // generation-guarded, and a cleared check handed back as a
     // PendingStart.BatchTree event for the composable (see
     // onSingleOutputPicked). One candidate list for both batch inputs:
-    // a zip's entries and a multi-pick's direct files contribute
-    // (name, size, settled verdict) the same way; only the zip
-    // charges carry the extracted-temp peak (fromZip).
+    // an archive's entries and a multi-pick's direct files contribute
+    // (name, size, settled verdict) the same way; only the archive
+    // charges carry the extracted-temp peak (fromArchive).
     fun onBatchOutputPicked(
         template: String,
         treeUri: Uri,
     ) {
         val pickGeneration = inputGeneration
         val spaceCandidates: List<Triple<String, Long, NdsVerdict>> = when (inputMode) {
-            InputMode.Zip -> zipEntries.map { Triple(it.name, it.size, it.verdict) }
+            InputMode.Archive -> archiveEntries.map { Triple(it.name, it.size, it.verdict) }
             InputMode.MultiPick -> multiPickEntries.map { Triple(it.name, it.size, it.verdict) }
             else -> emptyList()
         }
         val totalBytes = spaceCandidates.sumOf { it.second }
-        val fromZip = inputMode == InputMode.Zip
+        val fromArchive = inputMode == InputMode.Archive
+        val stagedArchiveBytes = if (fromArchive) archiveStagedBytes else 0L
         val useNcsdRebuild = format.useNcsdRebuild
         viewModelScope.launch {
             val check = withContext(Dispatchers.IO) {
                 // Items run one at a time, so the upfront need is
-                // the largest per-item peak on each volume (zip
+                // the largest per-item peak on each volume (archive
                 // temp + base peak in cache, one output at the
                 // destination, on the same scanned verdicts the
                 // service dispatches on; an unsettled .cia is
@@ -834,9 +869,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         candSize,
                         isNds = entryIsNds,
                         isTwlCia = entryIsTwlCia,
-                        fromZip = fromZip,
+                        fromArchive = fromArchive,
                         threeDsRomName = candName.isThreeDsRomName(),
                         useNcsdRebuild = useNcsdRebuild,
+                        stagedArchiveBytes = stagedArchiveBytes,
                     )
                     peakCacheBytes = maxOf(peakCacheBytes, entryCacheBytes)
                     peakDestBytes = maxOf(peakDestBytes, entryDestBytes)
@@ -855,37 +891,52 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // The pick-time zip settle scan. Runs in viewModelScope, so it
-    // survives activity recreation with the rest of this state; the
-    // finally always clears zipScanning for its own generation, so a
-    // cancelled scan cannot leave the spinner (and canStart's gate)
-    // stuck on.
-    fun startZipScan(uri: Uri) {
+    // The pick-time archive settle scan. Runs in viewModelScope, so
+    // it survives activity recreation with the rest of this state;
+    // the finally always clears archiveScanning for its own
+    // generation, so a cancelled scan cannot leave the spinner (and
+    // canStart's gate) stuck on. A refused scan lands in
+    // archiveScanRefusal for the tile to report; a scan that throws
+    // instead reports Unreadable the same way.
+    fun startArchiveScan(uri: Uri, archiveName: String?) {
         val scanGeneration = inputGeneration
-        zipScanning = true
+        archiveScanning = true
         viewModelScope.launch {
             try {
-                val entries = withContext(Dispatchers.IO) { scanSettledZip(appContext, uri) }
+                val scan = withContext(Dispatchers.IO) {
+                    scanSettledArchive(appContext, uri, archiveName)
+                }
                 if (inputGeneration == scanGeneration) {
-                    zipEntries = entries
+                    when (scan) {
+                        is ArchiveScan.Entries -> {
+                            archiveEntries = scan.entries
+                            archiveStagedBytes = scan.stagedArchiveBytes
+                            archiveScanRefusal = null
+                        }
+                        is ArchiveScan.Refused -> {
+                            archiveEntries = emptyList()
+                            archiveStagedBytes = 0L
+                            archiveScanRefusal = scan
+                        }
+                    }
                 }
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                Log.e(TAG, "zip scan failed", t)
+                Log.e(TAG, "archive scan failed", t)
                 if (inputGeneration == scanGeneration) {
-                    zipScanFailed = true
+                    archiveScanRefusal = ArchiveScan.Refused(ArchiveRefusal.Unreadable)
                 }
             } finally {
                 if (inputGeneration == scanGeneration) {
-                    zipScanning = false
+                    archiveScanning = false
                 }
             }
         }
     }
 
     // The pick-time multi-pick settle scan: the direct-file twin of
-    // startZipScan. Name and size are gathered on IO alongside the
+    // startArchiveScan. Name and size are gathered on IO alongside the
     // sniff of each supported file -- the picker callback must not
     // block the main thread on a provider query per picked file.
     // The pick is split by those names, entries and skipped land
@@ -923,7 +974,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         .map { index ->
                             MultiPickSkippedInfo(
                                 picked[index].second,
-                                isZip = index in split.skippedZipIndices.toSet(),
+                                isArchive = index in split.skippedArchiveIndices.toSet(),
                             )
                         }
                     supported to skippedList
@@ -1053,25 +1104,25 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Retry for a single-entry zip whose settle sniff failed (see
+    // Retry for a single-entry archive whose settle sniff failed (see
     // retrySniff in the composable): re-settle its one entry the
     // same way batch prep retries an unsettled entry, and land a
     // settled verdict the same way storeNdsSniff does for a sniff
     // result. A still-failed re-settle keeps the entry (and the
     // verdict) Unknown, with the generic unsettled message.
-    fun retrySingleZipSniff() {
-        val entry = zipEntries.singleOrNull() ?: return
-        val zipUri = pickedZipUri ?: return
+    fun retrySingleArchiveSniff() {
+        val entry = archiveEntries.singleOrNull() ?: return
+        val archiveUri = pickedArchiveUri ?: return
         val retryGeneration = inputGeneration
-        zipScanning = true
+        archiveScanning = true
         viewModelScope.launch {
             try {
                 val verdict = withContext(Dispatchers.IO) {
-                    settleZipEntryVerdict(appContext, zipUri, entry)
+                    settleArchiveEntryVerdict(appContext, archiveUri, pickedArchiveName, entry)
                 }
                 if (inputGeneration != retryGeneration) return@launch
-                zipEntries = listOf(
-                    ZipEntryInfo(
+                archiveEntries = listOf(
+                    ArchiveEntryInfo(
                         entry.name,
                         entry.size,
                         entry.index,
@@ -1085,10 +1136,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
-                Log.e(TAG, "zip entry re-settle failed", t)
+                Log.e(TAG, "archive entry re-settle failed", t)
             } finally {
                 if (inputGeneration == retryGeneration) {
-                    zipScanning = false
+                    archiveScanning = false
                 }
             }
         }
@@ -1099,14 +1150,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         template: String,
         treeUri: Uri,
     ) {
-        // One batch entry point for both batch inputs: a zip (its
+        // One batch entry point for both batch inputs: an archive (its
         // entries) and a multi-pick (its direct files). Each prep
         // settles unsettled verdicts and names its outputs the same
         // way; only the item source differs.
-        val zipName = pickedZipName ?: "archive.zip"
-        val zipSnapshot = if (inputMode == InputMode.Zip) {
-            val zipUri = pickedZipUri ?: return
-            zipUri to zipEntries.toList()
+        val archiveName = pickedArchiveName ?: "archive"
+        val archiveSnapshot = if (inputMode == InputMode.Archive) {
+            val archiveUri = pickedArchiveUri ?: return
+            archiveUri to archiveEntries.toList()
         } else {
             null
         }
@@ -1115,10 +1166,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         } else {
             null
         }
-        if (zipSnapshot == null && multiSnapshot == null) return
+        if (archiveSnapshot == null && multiSnapshot == null) return
         val capturedFormat = format
         val capturedNdsFormat = ndsFormat
-        val capturedGrouped = zipGrouped
+        val capturedGrouped = archiveGrouped
+        val capturedStagedBytes = archiveStagedBytes
         // Check the service before preparation: prep creates
         // output files, so it must not run when there is no service
         // to hand the work to. The start button is disabled until
@@ -1146,17 +1198,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             try {
                 val items = withContext(Dispatchers.IO) {
                     val outDir = DocumentFile.fromTreeUri(appContext, treeUri) ?: return@withContext null
-                    if (zipSnapshot != null) {
-                        buildBatchItemsForZip(
+                    if (archiveSnapshot != null) {
+                        buildBatchItemsForArchive(
                             ctx = appContext,
-                            zipUri = zipSnapshot.first,
-                            zipName = zipName,
-                            entries = zipSnapshot.second,
+                            archiveUri = archiveSnapshot.first,
+                            archiveName = archiveName,
+                            entries = archiveSnapshot.second,
                             outDir = outDir,
                             format = capturedFormat,
                             ndsFormat = capturedNdsFormat,
-                            zipGrouped = capturedGrouped,
+                            archiveGrouped = capturedGrouped,
                             template = template,
+                            stagedArchiveBytes = capturedStagedBytes,
                         )
                     } else {
                         buildBatchItemsForDirect(
@@ -1296,21 +1349,21 @@ fun DecryptScreen(state: DecryptUiState) {
     var inputMode by state::inputMode
     var singleFileUri by state::singleFileUri
     var singleFileName by state::singleFileName
-    var pickedZipUri by state::pickedZipUri
-    var pickedZipName by state::pickedZipName
-    var zipEntries by state::zipEntries
-    var zipScanning by state::zipScanning
-    var zipScanFailed by state::zipScanFailed
+    var pickedArchiveUri by state::pickedArchiveUri
+    var pickedArchiveName by state::pickedArchiveName
+    var archiveEntries by state::archiveEntries
+    var archiveScanning by state::archiveScanning
+    var archiveScanRefusal by state::archiveScanRefusal
     var multiPickEntries by state::multiPickEntries
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
     var multiPickScanFailed by state::multiPickScanFailed
-    val zipEntryCount = zipEntries.size
+    val archiveEntryCount = archiveEntries.size
 
     var format by state::format
     var ndsFormat by state::ndsFormat
     var requestedFormat by state::requestedFormat
-    var zipGrouped by state::zipGrouped
+    var archiveGrouped by state::archiveGrouped
 
     var isRunning by state::isRunning
     var jobRunning by state::jobRunning
@@ -1339,7 +1392,7 @@ fun DecryptScreen(state: DecryptUiState) {
     var showStopDialog by remember { mutableStateOf(false) }
 
     val isBatch = when (inputMode) {
-        InputMode.Zip -> zipEntryCount > 1
+        InputMode.Archive -> archiveEntryCount > 1
         InputMode.MultiPick -> true
         else -> false
     }
@@ -1350,12 +1403,12 @@ fun DecryptScreen(state: DecryptUiState) {
 
     // Re-settle a single input whose sniff failed: a single file
     // re-runs its sniff in the state (startSingleSniff); a
-    // single-entry zip re-sniffs its entry, the same retry batch
+    // single-entry archive re-sniffs its entry, the same retry batch
     // prep does per entry, and restamps the entry's verdict.
     fun retrySniff() {
         when (inputMode) {
             InputMode.SingleFile -> state.startSingleSniff()
-            InputMode.Zip -> state.retrySingleZipSniff()
+            InputMode.Archive -> state.retrySingleArchiveSniff()
             InputMode.MultiPick, InputMode.None -> {}
         }
     }
@@ -1454,7 +1507,7 @@ fun DecryptScreen(state: DecryptUiState) {
         val singleColumn = maxWidth < 600.dp
         val launchPicker: () -> Unit = { pickFile.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
         val entryVerdicts = when (inputMode) {
-            InputMode.Zip -> zipEntries.map { it.verdict }
+            InputMode.Archive -> archiveEntries.map { it.verdict }
             InputMode.MultiPick -> multiPickEntries.map { it.verdict }
             else -> emptyList()
         }
@@ -1474,11 +1527,11 @@ fun DecryptScreen(state: DecryptUiState) {
         // stays disabled until a retry settles it.
         val singleUnsettled = !isBatch && when (inputMode) {
             InputMode.SingleFile -> singleFileUri != null
-            InputMode.Zip -> zipEntryCount == 1
+            InputMode.Archive -> archiveEntryCount == 1
             InputMode.MultiPick -> false
             InputMode.None -> false
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
-        val singleDetecting = singleUnsettled && (previewLoading || zipScanning)
+        val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
         val showNdsRow = if (isBatch) batchHasNds else state.isNds()
         val showThreeDsRow = if (isBatch) batchHas3ds else !showNdsRow && !singleUnsettled
         val useNdsForAction = !isBatch && showNdsRow
@@ -1490,21 +1543,21 @@ fun DecryptScreen(state: DecryptUiState) {
         // failed sniff (singleUnsettled) blocks the same way
         // until its retry settles. A batch whose
         // entries all failed to settle cannot start either.
-        // Single-entry zips have no separate preview flight:
+        // Single-entry archives have no separate preview flight:
         // their entries settled in the pick-time scan, which
-        // zipScanning above already gates.
+        // archiveScanning above already gates.
         val canStart = !isRunning &&
             !previewLoading &&
             !singleUnsettled &&
             !preparingBatch &&
             service != null &&
             !jobRunning &&
-            !zipScanning &&
+            !archiveScanning &&
             !multiPickScanning &&
             !batchNoSettled &&
             when (inputMode) {
                 InputMode.SingleFile -> singleFileUri != null
-                InputMode.Zip -> pickedZipUri != null && zipEntryCount > 0
+                InputMode.Archive -> pickedArchiveUri != null && archiveEntryCount > 0
                 InputMode.MultiPick -> multiPickEntries.isNotEmpty()
                 else -> false
             }
@@ -1514,7 +1567,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 } else {
                     val baseName = when (inputMode) {
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')
-                        InputMode.Zip -> zipEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
+                        InputMode.Archive -> archiveEntries.firstOrNull()?.name?.substringAfterLast('/')?.substringBeforeLast('.')
                         else -> null
                     } ?: "decrypted"
                     val suggestedName = if (state.isNds()) {
@@ -1563,19 +1616,20 @@ fun DecryptScreen(state: DecryptUiState) {
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            if (inputMode == InputMode.Zip) {
-                if (zipScanning) {
+            if (inputMode == InputMode.Archive) {
+                if (archiveScanning) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
-                if (!zipScanning && zipEntries.isEmpty()) {
+                archiveScanRefusal?.let { refused ->
                     Text(
-                        stringResource(
-                            if (zipScanFailed) {
-                                R.string.batch_zip_scan_failed
-                            } else {
-                                R.string.batch_zip_no_files
-                            }
-                        ),
+                        archiveRefusalText(refused),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (!archiveScanning && archiveScanRefusal == null && archiveEntries.isEmpty()) {
+                    Text(
+                        stringResource(R.string.batch_archive_no_files),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -1600,14 +1654,14 @@ fun DecryptScreen(state: DecryptUiState) {
                 }
             }
 
-            // A single-entry zip whose scan-time settle sniffed the
+            // A single-entry archive whose scan-time settle sniffed the
             // entry already carries its info on the entry verdict;
             // a prefix-settled entry carries none, and no banner is
             // fetched for it -- copying the whole entry just for the
             // card would duplicate the extraction the service does
             // (and the one full sniff it runs) for the job itself.
             val info = (state.ndsVerdict as? NdsVerdict.Nds)?.info
-                ?: (zipEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
+                ?: (archiveEntries.singleOrNull()?.verdict as? NdsVerdict.Nds)?.info
             // The loaded input's tile takes the pick button's place;
             // its X unloads the input and brings the button back.
             val clear = ClearAction(onClick = clearInput, enabled = !inputSwitchDisabled)
@@ -1617,17 +1671,17 @@ fun DecryptScreen(state: DecryptUiState) {
                 } else {
                     GamePreviewCard(gamePreview, previewLoading, singleFileName ?: "?", clear)
                 }
-            } else if (inputMode == InputMode.Zip && !isBatch && info != null) {
-                // A single-entry zip sniffed as an NDS title gets
+            } else if (inputMode == InputMode.Archive && !isBatch && info != null) {
+                // A single-entry archive sniffed as an NDS title gets
                 // the card (banner icon included) instead.
                 NdsPreviewCard(info, clear)
-            } else if (inputMode == InputMode.Zip) {
+            } else if (inputMode == InputMode.Archive) {
                 PreviewCard(
-                    title = pickedZipName ?: "?",
-                    subtitle = if (zipScanning) {
-                        stringResource(R.string.zip_scanning)
+                    title = pickedArchiveName ?: "?",
+                    subtitle = if (archiveScanning) {
+                        stringResource(R.string.archive_scanning)
                     } else {
-                        pluralStringResource(R.plurals.zip_entries_inside, zipEntryCount, zipEntryCount)
+                        pluralStringResource(R.plurals.archive_entries_inside, archiveEntryCount, archiveEntryCount)
                     },
                     icon = null,
                     reserveIconSlot = false,
@@ -1640,7 +1694,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 // games first, then the one 3DS output row, then
                 // the NDS/DSi games, then the one NDS output row.
                 // Files whose sniff failed sit after the NDS row;
-                // skipped files (a .zip, or an unsupported name)
+                // skipped files (an archive, or an unsupported name)
                 // close the list. Each group's row appears only
                 // with its group, and each tile's X removes just
                 // that file. Tiles exist only once the settle
@@ -1729,8 +1783,8 @@ fun DecryptScreen(state: DecryptUiState) {
                         PreviewCard(
                             title = skipped.name,
                             subtitle = stringResource(
-                                if (skipped.isZip) {
-                                    R.string.multi_pick_skipped_zip_reason
+                                if (skipped.isArchive) {
+                                    R.string.multi_pick_skipped_archive_reason
                                 } else {
                                     R.string.multi_pick_skipped_unsupported_reason
                                 }
@@ -1753,7 +1807,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 // isNds(): a DSiWare .cia shows the NDS row though its
                 // name looks 3DS, a sniffed-not-NDS file the 3DS row.
                 // A batch follows its entries' settled verdicts
-                // (zip entries scanned, multi-pick files sniffed, at
+                // (archive entries scanned, multi-pick files sniffed, at
                 // pick time): a settled NDS entry counts
                 // toward the NDS row, a settled non-NDS entry toward
                 // the 3DS row. An entry whose settling sniff failed
@@ -1766,7 +1820,7 @@ fun DecryptScreen(state: DecryptUiState) {
                 // start stays disabled. A single input whose sniff
                 // failed is the same case (singleUnsettled below).
                 if (batchNoSettled) {
-                    if (!zipScanning && !multiPickScanning) {
+                    if (!archiveScanning && !multiPickScanning) {
                         Text(
                             stringResource(
                                 if (inputMode == InputMode.MultiPick) {
@@ -1835,26 +1889,26 @@ fun DecryptScreen(state: DecryptUiState) {
                     )
                 }
 
-                if (isBatch && inputMode == InputMode.Zip) {
-                    Text(stringResource(R.string.batch_zip_output_label))
+                if (isBatch && inputMode == InputMode.Archive) {
+                    Text(stringResource(R.string.batch_archive_output_label))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = !zipGrouped,
-                            onClick = { zipGrouped = false },
+                            selected = !archiveGrouped,
+                            onClick = { archiveGrouped = false },
                             enabled = !inputSwitchDisabled,
-                            label = { Text(stringResource(R.string.batch_zip_flat)) },
+                            label = { Text(stringResource(R.string.batch_archive_flat)) },
                         )
                         FilterChip(
-                            selected = zipGrouped,
-                            onClick = { zipGrouped = true },
+                            selected = archiveGrouped,
+                            onClick = { archiveGrouped = true },
                             enabled = !inputSwitchDisabled,
-                            label = { Text(stringResource(R.string.batch_zip_grouped)) },
+                            label = { Text(stringResource(R.string.batch_archive_grouped)) },
                         )
                     }
                     Text(
-                        text = if (zipGrouped)
-                            stringResource(R.string.batch_zip_grouped_help)
-                        else stringResource(R.string.batch_zip_flat_help),
+                        text = if (archiveGrouped)
+                            stringResource(R.string.batch_archive_grouped_help)
+                        else stringResource(R.string.batch_archive_flat_help),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1897,7 +1951,7 @@ fun DecryptScreen(state: DecryptUiState) {
                     .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // A batch zip stacks both format rows and the zip
+                // A batch archive stacks both format rows and the archive
                 // output row in the controls, taller than a single
                 // file's controls; give the card the larger share
                 // of the stacked height so its action button fits.
@@ -2576,6 +2630,31 @@ private fun rememberBoundService(ctx: Context): DecryptionService? {
     return service
 }
 
+// The one plain message per archive refusal (see strings.xml),
+// shown on the archive tile in place of the no-files wording: the
+// dictionary refusal carries its needed/limit figures in MiB when
+// the reader reported them.
+@Composable
+private fun archiveRefusalText(refused: ArchiveScan.Refused): String = when (refused.reason) {
+    ArchiveRefusal.Encrypted -> stringResource(R.string.archive_refused_encrypted)
+    ArchiveRefusal.MultiVolume -> stringResource(R.string.archive_refused_multi_volume)
+    ArchiveRefusal.DictionaryTooLarge ->
+        if (refused.neededBytes > 0 && refused.limitBytes > 0) {
+            stringResource(
+                R.string.archive_refused_dictionary_too_large,
+                archiveMiB(refused.neededBytes),
+                archiveMiB(refused.limitBytes),
+            )
+        } else {
+            stringResource(R.string.archive_refused_dictionary_too_large_unknown)
+        }
+    ArchiveRefusal.Damaged -> stringResource(R.string.archive_refused_damaged)
+    ArchiveRefusal.TooManyEntries -> stringResource(R.string.archive_refused_too_many_entries)
+    ArchiveRefusal.EntryTooLarge -> stringResource(R.string.archive_refused_entry_too_large)
+    ArchiveRefusal.Unsupported -> stringResource(R.string.archive_refused_unsupported)
+    ArchiveRefusal.Unreadable -> stringResource(R.string.archive_refused_unreadable)
+}
+
 private fun titleSubtitleParts(
     kind: TitleKind?,
     version: String?,
@@ -2607,7 +2686,7 @@ private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
 
 // The sniff of one direct file (a single pick or a multi-pick
 // settle): the file is already on disk behind its uri, so no temp
-// copy is needed the way a zip entry's is. Batch prep's retry of an
+// copy is needed the way an archive entry's is. Batch prep's retry of an
 // unsettled multi-pick entry sniffs the same way in BatchPrep.
 private suspend fun sniffDirectNds(ctx: Context, uri: Uri): NdsSniffResult =
     runCatchingCancellable { Cia3ds.get(ctx).ndsInfo(uri) }

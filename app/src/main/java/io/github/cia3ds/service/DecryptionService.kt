@@ -28,7 +28,7 @@ import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
-import io.github.cia3ds.util.extractZipEntryToTemp
+import io.github.cia3ds.util.extractArchiveEntryToTemp
 import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
@@ -112,8 +112,8 @@ class DecryptionService : Service() {
     val batchLog: StateFlow<BatchLog?> = _batchLog.asStateFlow()
 
     // One job model: every decrypt is a list of items here -- a
-    // batch is many zip entries, a single decrypt (file or single
-    // zip entry) is a one-item list -- so every job runs in this
+    // batch is many archive entries, a single decrypt (file or
+    // single archive entry) is a one-item list -- so every job runs in this
     // foreground service and keeps running in the background.
     // The outcome of a startBatch call, handed back to the binder
     // caller: Started means the service owns these items from
@@ -217,7 +217,7 @@ class DecryptionService : Service() {
                 stopSelf()
                 return@launch
             }
-            val tmpRoot = cacheDir.resolve("cia3ds-zip-tmp").apply { mkdirs() }
+            val tmpRoot = cacheDir.resolve("cia3ds-archive-tmp").apply { mkdirs() }
             // Sweep temps orphaned by a process death mid-job,
             // which nothing else deletes. Everything present is
             // stale here: startBatch's guards mean no batch or
@@ -323,18 +323,27 @@ class DecryptionService : Service() {
                     // verdict that phase is judging -- the
                     // prep-settled one before the sniff, the sniffed
                     // one after it -- through spaceFlagsForVerdict.
-                    // fromZip only at the pre-extract charge: once
-                    // the temp exists its bytes are already out of
-                    // the free total.
-                    fun spaceCharge(verdict: NdsVerdict, fromZip: Boolean): Pair<Long, Long> {
+                    // fromArchive only at the pre-extract charge:
+                    // once the temp exists its bytes are already out
+                    // of the free total. The staged copy a
+                    // pipe-backed archive needed at scan time also
+                    // rides that pre-extract charge (item's
+                    // stagedArchiveBytes), never after it: the stage
+                    // is gone once extraction finishes.
+                    fun spaceCharge(
+                        verdict: NdsVerdict,
+                        fromArchive: Boolean,
+                        stagedArchiveBytes: Long = 0L,
+                    ): Pair<Long, Long> {
                         val (isNds, isTwlCia) = spaceFlagsForVerdict(verdict, item.isCia)
                         return spaceChargeBytes(
                             item.inputSizeBytes,
                             isNds = isNds,
                             isTwlCia = isTwlCia,
-                            fromZip = fromZip,
+                            fromArchive = fromArchive,
                             threeDsRomName = item.isThreeDsRom,
                             useNcsdRebuild = format.useNcsdRebuild,
+                            stagedArchiveBytes = stagedArchiveBytes,
                         )
                     }
 
@@ -345,8 +354,8 @@ class DecryptionService : Service() {
                     // and the output's volumes (StatFs, provider
                     // queries, an fd open) is the expensive part
                     // and cannot change between phases -- only the
-                    // charge drawn on them does. The one change: a
-                    // zip extraction writes its temp into the cache
+                    // charge drawn on them does. The one change: an
+                    // archive extraction writes its temp into the cache
                     // volume, so the snapshot is dropped after a
                     // successful extract (see runItem) and the next
                     // check re-resolves against fresh free space.
@@ -368,11 +377,13 @@ class DecryptionService : Service() {
                     suspend fun runItem(): DecryptResult {
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
-                            is BatchSource.ZipEntry -> {
-                                // Charge the full zip peak (the
+                            is BatchSource.ArchiveEntry -> {
+                                // Charge the full archive peak (the
                                 // extracted temp in cache included,
-                                // as the UI's peak preflight does)
-                                // before writing any of it. The temp
+                                // as the UI's peak preflight does,
+                                // plus any staged-archive copy the
+                                // scan needed) before writing any of
+                                // it. The temp
                                 // lands in cache, so without this a
                                 // job started past a low-space
                                 // warning -- or started just before
@@ -381,7 +392,7 @@ class DecryptionService : Service() {
                                 // and report only a generic extract
                                 // failure.
                                 val (preExtractCacheBytes, preExtractDestBytes) =
-                                    spaceCharge(item.verdict, fromZip = true)
+                                    spaceCharge(item.verdict, fromArchive = true, stagedArchiveBytes = item.stagedArchiveBytes)
                                 val preExtractLow = checkSpace(
                                     preExtractCacheBytes,
                                     preExtractDestBytes,
@@ -392,14 +403,17 @@ class DecryptionService : Service() {
                                         preExtractLow.available,
                                     )
                                 }
-                                addLog("extracting ${src.entryName} from zip…")
-                                LogStream.append("extracting ${src.entryName} from zip…")
+                                addLog("extracting ${src.entryName} from archive…")
+                                LogStream.append("extracting ${src.entryName} from archive…")
                                 publish()
-                                val tmp = extractZipEntryToTemp(this@DecryptionService, src.zipUri, src.entryIndex, src.entryName, tmpRoot)
+                                val tmp = extractArchiveEntryToTemp(
+                                    this@DecryptionService, src.archiveUri, src.archiveName,
+                                    src.entryIndex, src.entryName, item.inputSizeBytes, tmpRoot,
+                                )
                                 // Take ownership of the temp before
                                 // the next cancellation point: a
                                 // cancel during extraction deletes
-                                // the temp inside extractZipEntryToTemp
+                                // the temp inside extractArchiveEntryToTemp
                                 // and throws, while one landing after
                                 // it returns is seen at the
                                 // ensureActive below, where the
@@ -409,7 +423,7 @@ class DecryptionService : Service() {
                                 ensureActive()
                                 if (tmp == null) {
                                     return DecryptResult.Failure(
-                                        getString(R.string.error_zip_extract_failed)
+                                        getString(R.string.error_archive_extract_failed)
                                     )
                                 }
                                 // The extraction just wrote the temp
@@ -450,7 +464,7 @@ class DecryptionService : Service() {
                         var preSniffCharge: Pair<Long, Long>? = null
                         var preSniffResult: SpaceCheckResult? = null
                         if (item.verdict != NdsVerdict.NotNds) {
-                            val charge = spaceCharge(item.verdict, fromZip = false)
+                            val charge = spaceCharge(item.verdict, fromArchive = false)
                             preSniffCharge = charge
                             preSniffResult = checkSpace(charge.first, charge.second)
                         }
@@ -560,7 +574,7 @@ class DecryptionService : Service() {
                         }
                         val (cacheBytes, destBytes) = spaceCharge(
                             if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
-                            fromZip = false,
+                            fromArchive = false,
                         )
                         return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
@@ -956,11 +970,26 @@ data class BatchItem(
     // displayName, which is only a human-readable label.
     val isCia: Boolean = false,
     val isThreeDsRom: Boolean = false,
+    // The staged archive copy's bytes when reading this item's
+    // archive needed one at scan time (a pipe-backed 7z), else 0:
+    // charged on the cache side of the pre-extract space check
+    // only (see runItem), where the stage could occupy cache again
+    // during extraction.
+    val stagedArchiveBytes: Long = 0L,
 )
 
 sealed interface BatchSource {
     data class Direct(val uri: Uri) : BatchSource
-    data class ZipEntry(val zipUri: Uri, val entryName: String, val entryIndex: Int) : BatchSource
+    // One entry of a picked archive: the archive uri and name (the
+    // name picks the reader alongside the head bytes and derives a
+    // raw single-file entry's name), with the entry's scan name and
+    // its index among the archive's non-directory entries.
+    data class ArchiveEntry(
+        val archiveUri: Uri,
+        val archiveName: String,
+        val entryName: String,
+        val entryIndex: Int,
+    ) : BatchSource
 }
 
 // One item's outcome. Its log lines are not carried here: they

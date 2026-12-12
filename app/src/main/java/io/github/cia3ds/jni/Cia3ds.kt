@@ -157,7 +157,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // Header-only ROM test on a file's leading bytes (the logo-CRC and
     // unitcode checks the full sniff applies first): lets naming and
     // space checks tell an NDS/DSi ROM from anything else without
-    // sniffing -- or, for a zip entry, extracting -- the whole file.
+    // sniffing -- or, for an archive entry, extracting -- the whole file.
     fun isNdsRomPrefix(prefix: ByteArray): Boolean = nativeIsNdsRomPrefix(prefix)
 
     // Tri-state sniff: the native call settles NDS vs not-NDS, and
@@ -679,8 +679,8 @@ sealed interface NdsSniffResult {
 }
 
 // The one stored NDS verdict, shared by the UI state, the pick-time
-// zip index and batch items: Unknown until a classification has
-// settled it, then Nds or NotNds. A prefix classification (a zip
+// archive index and batch items: Unknown until a classification has
+// settled it, then Nds or NotNds. A prefix classification (an archive
 // entry's retained header bytes) settles Nds with no info; a full
 // sniff carries the NdsInfo it produced. A Failed sniff never lands
 // here -- callers surface it and the next classification retries.
