@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: GPL-3.0-only */
+/* SPDX-License-Identifier: MIT AND GPL-3.0-only */
+/* Moved from upstream cia3ds-android's native/jni/cia3ds_jni.cpp (MIT); this fork's changes GPL-3.0. */
 
 #pragma once
 
@@ -73,8 +74,11 @@
  * On failure `error` is the errno that stopped the copy, `phase`
  * says where (open/read/write/flush; a destination close failure
  * counts as flush), and `copied`/`total` say how far it got (total
- * is the source size when the source is a regular file, else 0;
- * range copies accumulate into an outcome the caller presets).
+ * is the source size when the source is a regular file, else the
+ * caller's total_hint when one was given, else 0; the hint feeds
+ * progress only and is never the expected byte count, so a wrong
+ * hint cannot fail a good copy; range copies accumulate into an
+ * outcome the caller presets).
  * Callers turn this into the log line and user message with
  * emit_copy_error; the copy helpers themselves stay quiet. */
 
@@ -247,7 +251,10 @@ inline bool copy_loop(int in_fd, int out_fd, CopyOutcome &out,
             dropped += len;
         }
         if (opts.progress && out.total > 0) {
-            opts.progress((int)(out.copied * 100 / out.total));
+            /* Clamped: a total_hint that undershoots the real stream
+             * (a provider-reported size) must not post past 100. */
+            uint64_t pct = out.copied * 100 / out.total;
+            opts.progress(pct > 100 ? 100 : (int)pct);
         }
     }
     if (expected > 0 && out.copied - start_copied != expected) {
@@ -286,14 +293,25 @@ inline bool close_dest_checked(int dest, bool ok, CopyOutcome &out) {
 
 } // namespace copy_file_detail
 
+/* total_hint is the caller's best-known source size for a
+ * non-regular source (a pipe-backed SAF fd whose provider reported
+ * its size to Kotlin): it becomes out.total when fstat gives no
+ * regular size, so progress (and only progress) has a denominator.
+ * It is not passed to copy_loop as the expected count -- how many
+ * bytes actually arrive stays unverified, exactly as for any
+ * non-regular source, and the progress percentage is clamped at
+ * 100 in copy_loop in case the hint undershoots. 0 (the default,
+ * unknown) keeps the old behaviour: total 0, no progress posts. */
 inline bool copy_fd_to_path(int fd, const std::string &path, CopyOutcome &out,
-                            const CopyOptions &opts = {}) {
+                            const CopyOptions &opts = {},
+                            uint64_t total_hint = 0) {
     out = CopyOutcome{};
     if (fd < 0) { out.error = EBADF; return false; }
-    out.total = copy_file_detail::regular_size(fd);
+    uint64_t regular = copy_file_detail::regular_size(fd);
+    out.total = regular != 0 ? regular : total_hint;
     int dest = copy_file_detail::open_dest(path, out);
     if (dest < 0) return false;
-    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, out.total, false, 0);
+    bool ok = copy_file_detail::copy_loop(fd, dest, out, opts, regular, false, 0);
     if (ok && opts.flush) ok = copy_file_detail::flush_dest(dest, out);
     out.ok = copy_file_detail::close_dest_checked(dest, ok, out);
     return out.ok;

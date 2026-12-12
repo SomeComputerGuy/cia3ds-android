@@ -3,6 +3,7 @@ package io.github.cia3ds.jni
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
@@ -70,6 +71,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
         tmpDir: String,
         originalName: String,
         ops: Int,
+        inputSizeHint: Long,
         progress: NativeProgressCallback?,
         log: NativeLogCallback?,
     ): Int
@@ -297,6 +299,36 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
+    // The provider-reported size of a picked input, handed to
+    // nativeProcessNds as its pipe-staging progress hint: a
+    // pipe-backed (non-regular) fd carries no size fstat can read,
+    // so the staging leg has no denominator unless the provider's
+    // OpenableColumns.SIZE supplies one. -1 when the provider
+    // reports no size (or the query fails): native then posts no
+    // staging percentage at all instead of inventing movement for a
+    // stream of unknown length. A hint only -- native never checks
+    // the streamed byte count against it, so a provider whose size
+    // drifted cannot fail a good copy. Callers run this on IO.
+    private fun inputSizeHint(input: Uri): Long {
+        val queried = try {
+            appCtx.contentResolver.query(
+                input, arrayOf(OpenableColumns.SIZE), null, null, null,
+            )?.use { cursor ->
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && cursor.moveToFirst() && !cursor.isNull(index)) {
+                    cursor.getLong(index)
+                } else {
+                    -1L
+                }
+            }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            null
+        }
+        return queried?.takeIf { it > 0 } ?: -1L
+    }
+
     private suspend fun processNds(
         input: Uri,
         output: Uri,
@@ -304,34 +336,38 @@ class Cia3ds private constructor(private val appCtx: Context) {
         originalName: String,
         progressEmit: (Int, String) -> Unit,
         logEmit: (String) -> Unit = {},
-    ): DecryptResult = runNative(
-        input = input,
-        output = output,
-        errorLabel = "Native NDS process threw",
-        progressEmit = progressEmit,
-        logEmit = logEmit,
-        nativeCall = { inFd, outFd, pcb, lcb ->
-            val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
-            nativeProcessNds(
-                inFd,
-                outFd,
-                tmpDir,
-                originalName,
-                ops,
-                pcb,
-                lcb,
-            )
-        },
-    ) { rc ->
-        when (rc) {
-            0 -> DecryptResult.Success
-            13 -> DecryptResult.Cancelled
-            20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
-            21 -> DecryptResult.Failure("This operation does not apply to this ROM")
-            22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
-            23 -> DecryptResult.Failure("Secure area could not be verified, or the file is truncated (may be corrupt)")
-            24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys)")
-            else -> DecryptResult.Failure("Engine error code $rc")
+    ): DecryptResult {
+        val sizeHint = inputSizeHint(input)
+        return runNative(
+            input = input,
+            output = output,
+            errorLabel = "Native NDS process threw",
+            progressEmit = progressEmit,
+            logEmit = logEmit,
+            nativeCall = { inFd, outFd, pcb, lcb ->
+                val tmpDir = appCtx.cacheDir.resolve("cia3ds-work").apply { mkdirs() }.absolutePath
+                nativeProcessNds(
+                    inFd,
+                    outFd,
+                    tmpDir,
+                    originalName,
+                    ops,
+                    sizeHint,
+                    pcb,
+                    lcb,
+                )
+            },
+        ) { rc ->
+            when (rc) {
+                0 -> DecryptResult.Success
+                13 -> DecryptResult.Cancelled
+                20 -> DecryptResult.Failure("Not a Nintendo DS/DSi ROM (wrong file type, or corrupt)")
+                21 -> DecryptResult.Failure("This operation does not apply to this ROM")
+                22 -> DecryptResult.Failure("Could not read or write the file (out of storage, or source no longer reachable)")
+                23 -> DecryptResult.Failure("Secure area could not be verified, or the file is truncated (may be corrupt)")
+                24 -> DecryptResult.Failure("Could not extract the DSiWare title from this CIA (file may be corrupt, truncated, or missing keys)")
+                else -> DecryptResult.Failure("Engine error code $rc")
+            }
         }
     }
 
