@@ -24,7 +24,9 @@ std::atomic<uint64_t> g_memLimitBytes{0};
 
 extern "C" uint64_t cia3ds_archive_memlimit_bytes(void) {
     uint64_t v = g_memLimitBytes.load(std::memory_order_relaxed);
-    return v != 0 ? v : UINT64_MAX;
+    /* Fail closed: unset means the default limit, never unlimited
+     * (the xz/7z patches read UINT64_MAX as no limit at all). */
+    return v != 0 ? v : archive_default_mem_limit();
 }
 
 uint64_t archive_default_mem_limit() {
@@ -59,10 +61,35 @@ std::string lowered(const std::string &text) {
     return out;
 }
 
+/* keepGoing cadence: every 1 MiB accounted, plus poll() once per
+ * header. Accounted bytes are decompressed data the loops read and
+ * compressed input the read callback serves (skipped data reaches
+ * only the latter); the total is progress for the caller, never a
+ * size the core relies on. */
+struct Poller {
+    ArchiveCallbacks &cb;
+    int64_t total = 0;
+    int64_t sincePoll = 0;
+    bool add(int64_t n) {
+        total += n;
+        sincePoll += n;
+        if (sincePoll >= 1024 * 1024) {
+            sincePoll = 0;
+            if (!cb.keepGoing(total)) return false;
+        }
+        return true;
+    }
+    bool poll() { return cb.keepGoing(total); }
+};
+
 /* fd byte source for libarchive: peeked pushback first, then read(2)
  * into a 1 MiB buffer. Seek/skip only on regular files; a
  * non-seekable source is read through. Input page-cache drops
- * behind every 64 MiB are best-effort, like copy_file.h. */
+ * behind every 64 MiB are best-effort, like copy_file.h. Every byte
+ * served here is accounted to the poller, so data libarchive skips
+ * internally (whole entries, the run up to an extract target)
+ * still polls keepGoing; seekable skips are a bare lseek and are
+ * covered by the per-header poll in the loops instead. */
 struct FdSource {
     int fd = -1;
     bool seekable = false;
@@ -71,6 +98,9 @@ struct FdSource {
     std::unique_ptr<char[]> buffer;
     int64_t fdOffset = 0;     /* absolute offset of the next fd byte */
     int64_t advisedOffset = 0;
+    int64_t startOffset = 0;  /* archive byte 0 in fd coordinates */
+    Poller *poller = nullptr;
+    bool cancelled = false;
     bool ioError = false;
     int ioErrno = 0;
 
@@ -84,6 +114,10 @@ struct FdSource {
             advisedOffset = fdOffset;
         }
     }
+
+    int64_t pushbackRemaining() const {
+        return (int64_t)(pushback.size() - pushbackPos);
+    }
 };
 
 la_ssize_t source_read(struct archive *a, void *clientData,
@@ -93,6 +127,12 @@ la_ssize_t source_read(struct archive *a, void *clientData,
         size_t remain = src->pushback.size() - src->pushbackPos;
         *outBuffer = src->pushback.data() + src->pushbackPos;
         src->pushbackPos = src->pushback.size();
+        if (src->poller != nullptr &&
+            !src->poller->add((int64_t)remain)) {
+            src->cancelled = true;
+            archive_set_error(a, ECANCELED, "cancelled");
+            return -1;
+        }
         return (la_ssize_t)remain;
     }
     ssize_t n;
@@ -107,6 +147,11 @@ la_ssize_t source_read(struct archive *a, void *clientData,
     }
     src->fdOffset += n;
     src->advise_behind();
+    if (n > 0 && src->poller != nullptr && !src->poller->add(n)) {
+        src->cancelled = true;
+        archive_set_error(a, ECANCELED, "cancelled");
+        return -1;
+    }
     *outBuffer = src->buffer.get();
     return (la_ssize_t)n;
 }
@@ -120,17 +165,56 @@ off_t do_lseek(FdSource *src, la_int64_t offset, int whence) {
     return pos;
 }
 
+/* libarchive offsets are relative to the archive start, fd offsets
+ * are absolute: rebase by startOffset (the archive_read filter seek
+ * turns SEEK_CUR/SEEK_END into a client SEEK_SET, but handle every
+ * whence so direct filter seeks stay correct too), and drop any
+ * pushback on success so stale peeked bytes are never served after
+ * a seek. The returned position is archive-relative. */
 la_int64_t source_seek(struct archive *, void *clientData, la_int64_t offset,
                        int whence) {
-    off_t pos = do_lseek((FdSource *)clientData, offset, whence);
-    return pos < 0 ? (la_int64_t)ARCHIVE_FAILED : (la_int64_t)pos;
+    FdSource *src = (FdSource *)clientData;
+    off_t pos;
+    switch (whence) {
+        case SEEK_SET:
+            pos = do_lseek(src, src->startOffset + offset, SEEK_SET);
+            break;
+        case SEEK_CUR:
+            pos = do_lseek(src,
+                           src->fdOffset - src->pushbackRemaining() + offset,
+                           SEEK_SET);
+            break;
+        case SEEK_END:
+            pos = do_lseek(src, offset, SEEK_END);
+            break;
+        default:
+            return (la_int64_t)ARCHIVE_FAILED;
+    }
+    if (pos < 0) return (la_int64_t)ARCHIVE_FAILED;
+    src->pushback.clear();
+    src->pushbackPos = 0;
+    if (src->advisedOffset > (int64_t)pos) src->advisedOffset = (int64_t)pos;
+    return (la_int64_t)pos - src->startOffset;
 }
 
 la_int64_t source_skip(struct archive *, void *clientData,
                        la_int64_t request) {
     FdSource *src = (FdSource *)clientData;
     if (!src->seekable) return 0;  /* libarchive reads through */
-    return do_lseek(src, request, SEEK_CUR) < 0 ? 0 : request;
+    /* Pushback bytes are already off the fd: spend the skip on
+     * them first so the fd position stays the logical position. */
+    int64_t remaining = src->pushbackRemaining();
+    if (request <= remaining) {
+        src->pushbackPos += (size_t)request;
+        return request;
+    }
+    if (remaining > 0) {
+        src->pushback.clear();
+        src->pushbackPos = 0;
+        request -= remaining;
+    }
+    if (do_lseek(src, request, SEEK_CUR) < 0) return remaining;
+    return remaining + request;
 }
 
 int source_close(struct archive *, void *) { return ARCHIVE_OK; }
@@ -145,9 +229,9 @@ struct Peek {
     int ioErrno = 0;
 };
 
-bool is7zSignature(const uint8_t *p) {
+bool is7zSignature(const uint8_t *p, size_t n) {
     static const uint8_t sig[6] = {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C};
-    return std::memcmp(p, sig, 6) == 0;
+    return n >= 6 && std::memcmp(p, sig, 6) == 0;
 }
 
 bool isRarSignature(const uint8_t *p, size_t n, bool rar5) {
@@ -205,7 +289,7 @@ Peek peek_fd(int fd, bool seekable) {
         peek.bytes.clear();
         return peek;
     }
-    if (peek.bytes.size() == 6 && is7zSignature(peek.bytes.data())) {
+    if (is7zSignature(peek.bytes.data(), peek.bytes.size())) {
         return peek;  /* caller returns NEEDS_SEEK; rest stays unread */
     }
     if (!append_read(fd, peek.bytes, 1024, false, 0)) {
@@ -292,12 +376,23 @@ bool nameIsMultiVolume(const std::string &name) {
     return false;
 }
 
-/* libarchive message -> status. Matching the pinned vendored
- * version's texts is deliberate: local patch prefix, liblzma
- * memlimit text, zstd frame-too-large, rar5 dictionary refusal. */
-ArchiveStatus map_libarchive_error(const std::string &message, int err,
+/* libarchive error -> status, structured first: encryption is
+ * libarchive's own query (archive.h:635; the 7z/RAR readers set it
+ * before their fatal encrypted errors, and per-entry flags are also
+ * checked in the loops), so entry names containing "encrypt" can
+ * never misrefuse an archive. The local dictionary prefix is ours
+ * and stable. The remaining dictionary texts are exact messages of
+ * the pinned vendored decoders with no structured equivalent (xz
+ * memlimit in filter_xz.c, zstd frame-too-large, rar5 dictionary
+ * cap); a bare ENOMEM is not dictionary-too-large — a genuine
+ * allocation failure elsewhere is CORRUPT. "not supported" stays as
+ * the last text fallback for pinned unsupported-codec messages. */
+ArchiveStatus map_libarchive_error(struct archive *a,
+                                   const std::string &message,
                                    uint64_t &neededBytes) {
     neededBytes = 0;
+    if (a != nullptr && archive_read_has_encrypted_entries(a) > 0)
+        return ArchiveStatus::ENCRYPTED;
     const std::string prefix = "cia3ds-dict-too-large:";
     size_t at = message.find(prefix);
     if (at != std::string::npos) {
@@ -311,8 +406,6 @@ ArchiveStatus map_libarchive_error(const std::string &message, int err,
         return ArchiveStatus::DICT_TOO_LARGE;
     }
     std::string low = lowered(message);
-    if (contains(low, "encrypt")) return ArchiveStatus::ENCRYPTED;
-    if (err == ENOMEM) return ArchiveStatus::DICT_TOO_LARGE;
     if (contains(low, "not supported") || contains(low, "unsupported")) {
         return ArchiveStatus::UNSUPPORTED;
     }
@@ -331,13 +424,17 @@ struct OpenedArchive {
 
 bool open_archive(OpenedArchive &opened, const Peek &peek) {
     opened.source.buffer.reset(new char[1024 * 1024]);
-    /* Pushback only when the peek consumed fd bytes (non-seekable);
-     * a seekable peek used pread and left the offset alone. */
-    if (!peek.seekable && !peek.ioError) opened.source.pushback = peek.bytes;
+    /* One consistent seek state, from the peek: a seekable peek used
+     * pread at startOffset and left the fd there; a downgraded or
+     * non-seekable peek consumed fd bytes into pushback instead. */
+    opened.source.seekable = peek.seekable;
     if (peek.seekable) {
+        opened.source.startOffset = peek.startOffset;
         opened.source.advisedOffset = peek.startOffset;
         opened.source.fdOffset = peek.startOffset;
     }
+    if (!peek.seekable && !peek.ioError)
+        opened.source.pushback = peek.bytes;
     opened.a = archive_read_new();
     if (opened.a == nullptr) return false;
     archive_read_support_filter_gzip(opened.a);
@@ -391,23 +488,14 @@ std::string entry_name(struct archive_entry *entry, bool rawFormat) {
     return raw != nullptr ? std::string(raw) : std::string();
 }
 
-struct Poller {
-    ArchiveCallbacks &cb;
-    int64_t total = 0;
-    int64_t sincePoll = 0;
-    bool add(int64_t n) {
-        total += n;
-        sincePoll += n;
-        if (sincePoll >= 1024 * 1024) {
-            sincePoll = 0;
-            if (!cb.keepGoing(total)) return false;
-        }
-        return true;
-    }
-};
-
 ArchiveStatus finish_with_error(struct archive *a, const FdSource &source,
                                 std::string &message, uint64_t &needed, uint64_t &limit) {
+    if (source.cancelled) {
+        message = "cancelled";
+        needed = 0;
+        limit = 0;
+        return ArchiveStatus::CANCELLED;
+    }
     if (source.ioError) {
         message = "read failed";
         needed = 0;
@@ -416,8 +504,7 @@ ArchiveStatus finish_with_error(struct archive *a, const FdSource &source,
     }
     message = error_text(a);
     limit = cia3ds_archive_memlimit_bytes();
-    ArchiveStatus status =
-        map_libarchive_error(message, archive_errno(a), needed);
+    ArchiveStatus status = map_libarchive_error(a, message, needed);
     return status;
 }
 
@@ -441,14 +528,15 @@ struct ArchiveGuard {
  * multi-volume refusals, then open. On failure returns false with
  * out.status (and error fields) set. */
 template <typename Outcome>
-bool prepare_open(int fd, bool seekable, OpenedArchive &opened, Outcome &out) {
+bool prepare_open(int fd, bool seekable, Poller &poller,
+                  OpenedArchive &opened, Outcome &out) {
     Peek peek = peek_fd(fd, seekable);
     if (peek.ioError) {
         out.status = ArchiveStatus::IO_ERROR;
         return false;
     }
-    if (!peek.bytes.empty() && is7zSignature(peek.bytes.data()) &&
-        !seekable) {
+    if (is7zSignature(peek.bytes.data(), peek.bytes.size()) &&
+        !peek.seekable) {
         out.status = ArchiveStatus::NEEDS_SEEK;
         return false;
     }
@@ -461,7 +549,7 @@ bool prepare_open(int fd, bool seekable, OpenedArchive &opened, Outcome &out) {
         return false;
     }
     opened.source.fd = fd;
-    opened.source.seekable = seekable;
+    opened.source.poller = &poller;
     if (!open_archive(opened, peek)) {
         finish_into(opened, out);
         return false;
@@ -515,16 +603,31 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
     }
     OpenedArchive opened;
     ArchiveGuard guard(opened);
-    if (!prepare_open(fd, fd_seekable(fd), opened, out)) return out;
-
     Poller poller{cb};
+    if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
+
     std::vector<char> chunk(64 * 1024);
     std::vector<ArchiveEntryInfo> entries;
+    uint64_t headersSeen = 0;
+    uint64_t retainedPrefixBytes = 0;
     for (;;) {
         struct archive_entry *entry = nullptr;
         int r = archive_read_next_header(opened.a, &entry);
         capture_format(opened, out.format);
         if (r == ARCHIVE_EOF) break;
+        /* Every header counts against the cap and polls: counted
+         * entries, directories, links, null entries and retries
+         * alike, so header spam can neither spin uncounted nor
+         * starve the cancel check. */
+        if (++headersSeen >
+            (uint64_t)std::max<int64_t>(limits.maxEntries, 0)) {
+            out.status = ArchiveStatus::TOO_MANY_ENTRIES;
+            return out;
+        }
+        if (!poller.poll()) {
+            out.status = ArchiveStatus::CANCELLED;
+            return out;
+        }
         if (r == ARCHIVE_RETRY) continue;
         if (r < ARCHIVE_WARN) {
             finish_into(opened, out);
@@ -544,10 +647,6 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
             out.status = ArchiveStatus::CORRUPT; out.message = "entry name too long";
             return out;
         }
-        if ((int64_t)entries.size() >= limits.maxEntries) {
-            out.status = ArchiveStatus::TOO_MANY_ENTRIES;
-            return out;
-        }
         bool sizeSet = archive_entry_size_is_set(entry) != 0;
         int64_t declared = sizeSet ? (int64_t)archive_entry_size(entry) : -1;
         if (declared >= 0 && (uint64_t)declared > limits.maxEntryBytes) {
@@ -556,15 +655,24 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
         }
         int wantPrefix = cb.prefixBytesFor(info.name);
         if (wantPrefix < 0) wantPrefix = 0;
+        /* Aggregate retention budget: keep at most
+         * maxRetainedPrefixBytes of prefixes across the whole scan.
+         * Once spent, this entry is still listed, just without a
+         * prefix (wantKept == 0 and hasPrefix stays false). */
+        uint64_t remainingPrefix =
+            limits.maxRetainedPrefixBytes > retainedPrefixBytes
+                ? limits.maxRetainedPrefixBytes - retainedPrefixBytes
+                : 0;
+        size_t wantKept = (size_t)std::min<uint64_t>(
+            (uint64_t)wantPrefix, remainingPrefix);
         /* A raw entry has no header size, so it is counted by
          * reading through whether or not a prefix was asked for:
          * the entry-size cap must bind on counted sizes too, not
          * only on names a prefix policy happens to keep. */
         bool counting = !sizeSet;
-        if (wantPrefix > 0) info.hasPrefix = true;
-        if (wantPrefix > 0 || (counting && rawFormat)) {
-            info.prefix.reserve(
-                (size_t)std::min<int64_t>(std::max(wantPrefix, 0), 1 << 20));
+        if (wantKept > 0) info.hasPrefix = true;
+        if (wantKept > 0 || (counting && rawFormat)) {
+            info.prefix.reserve(std::min<size_t>(wantKept, 1 << 20));
             uint64_t counted = 0;
             for (;;) {
                 la_ssize_t n = archive_read_data(
@@ -578,17 +686,18 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
                 if (counted > limits.maxEntryBytes) {
                     out.status = ArchiveStatus::ENTRY_TOO_LARGE; return out;
                 }
-                if (info.prefix.size() < (size_t)wantPrefix) {
+                if (info.prefix.size() < wantKept) {
                     size_t take = std::min<size_t>((size_t)n,
-                        (size_t)wantPrefix - info.prefix.size());
+                        wantKept - info.prefix.size());
                     const uint8_t *base = (const uint8_t *)chunk.data();
                     info.prefix.insert(info.prefix.end(), base, base + take);
                 }
-                if (!counting && info.prefix.size() >= (size_t)wantPrefix)
+                if (!counting && info.prefix.size() >= wantKept)
                     break;
             }
             if (counting) declared = (int64_t)counted;
         }
+        retainedPrefixBytes += info.prefix.size();
         info.size = declared;
         entries.push_back(std::move(info));
     }
@@ -622,9 +731,11 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
     }
     OpenedArchive opened;
     ArchiveGuard guard(opened);
-    if (!prepare_open(fd, fd_seekable(fd), opened, out)) return out;
+    Poller poller{cb};
+    if (!prepare_open(fd, fd_seekable(fd), poller, opened, out)) return out;
 
     int64_t index = 0;
+    uint64_t headersSeen = 0;
     bool found = false;
     bool declaredSet = false;
     int64_t declared = -1;
@@ -634,6 +745,18 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         int r = archive_read_next_header(opened.a, &entry);
         capture_format(opened, format);
         if (r == ARCHIVE_EOF) break;
+        /* Same header cap and per-header poll as scan: the run up
+         * to the target (skipped entries included) is bounded and
+         * cancellable, not only the counted entries. */
+        if (++headersSeen >
+            (uint64_t)std::max<int64_t>(limits.maxEntries, 0)) {
+            out.status = ArchiveStatus::TOO_MANY_ENTRIES;
+            return out;
+        }
+        if (!poller.poll()) {
+            out.status = ArchiveStatus::CANCELLED;
+            return out;
+        }
         if (r == ARCHIVE_RETRY) continue;
         if (r < ARCHIVE_WARN) { finish_into(opened, out); return out; }
         if (!check_bid(opened, format, out)) return out;
@@ -653,7 +776,6 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         return out;
     }
 
-    Poller poller{cb};
     CopyOutcome copyOut;
     std::vector<char> chunk(256 * 1024);
     uint64_t dstAnchor = 0;

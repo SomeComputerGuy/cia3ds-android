@@ -29,8 +29,14 @@ struct ArchiveLimits {
      * cia3ds_archive_memlimit_bytes()). 0 = default RAM/4, capped at
      * 512 MiB on 32-bit. Set once per process; later changes ignored. */
     uint64_t memLimitBytes = 0;
+    /* Caps every header seen (counted entries, directories, links,
+     * null entries), not only regular-file entries. */
     int64_t maxEntries = 10000;
     uint64_t maxEntryBytes = uint64_t(16) * 1024 * 1024 * 1024;
+    /* Aggregate bytes of entry prefixes retained across one scan.
+     * Once spent, entries are still listed but carry no prefix
+     * (the caller then extracts to sniff). 0 retains none. */
+    uint64_t maxRetainedPrefixBytes = uint64_t(16) * 1024 * 1024;
 };
 
 struct ArchiveCallbacks {
@@ -38,7 +44,8 @@ struct ArchiveCallbacks {
     /* Leading bytes to keep for the entry being scanned (0 = none).
      * Called once per regular-file entry during a scan. */
     virtual int prefixBytesFor(const std::string &name) = 0;
-    /* Polled about every 1 MiB read; false aborts with CANCELLED. */
+    /* Polled about every 1 MiB read and once per header (including
+     * data skipped internally); false aborts with CANCELLED. */
     virtual bool keepGoing(int64_t bytesDone) = 0;
 };
 
@@ -46,7 +53,8 @@ struct ArchiveEntryInfo {
     std::string name;                 /* raw format: empty */
     int64_t size = -1;                /* header size, or counted; -1 unknown */
     std::vector<uint8_t> prefix;      /* kept leading bytes (may be short) */
-    bool hasPrefix = false;           /* false when no prefix was asked for */
+    bool hasPrefix = false;           /* false when none kept (not asked,
+                                         or the aggregate budget is spent) */
 };
 
 struct ArchiveScanOutcome {
