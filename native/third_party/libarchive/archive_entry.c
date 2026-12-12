@@ -597,15 +597,17 @@ archive_entry_pathname(struct archive_entry *entry)
 	if (archive_mstring_get_mbs(
 	    entry->archive, &entry->ae_pathname, &p) == 0)
 		return (p);
-#if HAVE_EILSEQ  /*{*/
-    if (errno == EILSEQ) {
-	    if (archive_mstring_get_utf8(
-	        entry->archive, &entry->ae_pathname, &p) == 0)
-		    return (p);
-    }
-#endif  /*}*/
 	if (errno == ENOMEM)
 		__archive_errx(1, "No memory");
+	/* cia3ds: fall back to the UTF-8 form whenever the locale
+	 * conversion failed, not only when errno is EILSEQ. Without
+	 * iconv (this build) the failure is a best-effort conversion
+	 * that substitutes '?' and need not set EILSEQ, so the check
+	 * below it dropped names that exist in UTF-8 form -- tar's
+	 * header reader then overwrote a pax name it could not see. */
+	if (archive_mstring_get_utf8(
+	    entry->archive, &entry->ae_pathname, &p) == 0 && p != NULL)
+		return (p);
 	return (NULL);
 }
 

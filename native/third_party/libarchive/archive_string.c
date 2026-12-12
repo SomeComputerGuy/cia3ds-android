@@ -4345,6 +4345,34 @@ archive_mstring_copy_mbs_len_l(struct archive_mstring *aes,
 		aes->aes_set = AES_SET_MBS; /* Only MBS form is set now. */
 	else
 		aes->aes_set = 0;
+	/* cia3ds: also keep a UTF-8 form when the source charset is one
+	 * libarchive converts without iconv (UTF-16BE/LE, UTF-8). This
+	 * build has no iconv and the app never calls setlocale, so the
+	 * locale conversion above fails (and the name is discarded)
+	 * for any non-ASCII name: 7z and RAR4-Unicode names arrive as
+	 * UTF-16, tar pax/RAR4 hdrcharset names as UTF-8. The built-in
+	 * UTF-16/UTF-8 -> UTF-8 converter needs no iconv and no locale,
+	 * and keeping its result makes the conversion a success here. */
+	if (sc != NULL &&
+	    (sc->flag & (SCONV_FROM_UTF16 | SCONV_FROM_UTF8)) != 0) {
+		struct archive_string_conv to_utf8 = *sc;
+		size_t ulen = (sc->flag & SCONV_FROM_UTF16) != 0 ?
+		    utf16nbytes(mbs, len) : mbsnbytes(mbs, len);
+		int ur;
+
+		to_utf8.flag &= ~SCONV_TO_UTF16;
+		to_utf8.flag |= SCONV_TO_UTF8;
+		ur = archive_string_append_unicode(&(aes->aes_utf8), mbs,
+		    ulen, &to_utf8);
+		if (ur == 0) {
+			aes->aes_set |= AES_SET_UTF8;
+			r = 0;
+		} else if (aes->aes_utf8.length > 0) {
+			/* Invalid sequences were replaced with U+FFFD;
+			 * the result is still a usable name. */
+			aes->aes_set |= AES_SET_UTF8;
+		}
+	}
 #endif
 	return (r);
 }

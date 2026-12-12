@@ -388,6 +388,15 @@ archive_read_format_tar_bid(struct archive_read *a, int best_bid)
 
 	/* If it's an end-of-archive mark, we can handle it. */
 	if (h[0] == 0 && archive_block_is_null(h)) {
+		/* cia3ds: behind a compression filter an all-zero block
+		 * is ambiguous -- an empty tar.gz and a compressed raw
+		 * stream of zeros look identical here. Bid 0 in that
+		 * case so the raw format behind the filter wins; the
+		 * caller counts the stream and applies its entry-size
+		 * cap instead of reading an empty archive. An
+		 * unfiltered all-zero block still bids as tar. */
+		if (archive_filter_count(&a->archive) > 1)
+			return (0);
 		/*
 		 * Usually, I bid the number of bits verified, but
 		 * in this case, 4096 seems excessive so I picked 10 as
