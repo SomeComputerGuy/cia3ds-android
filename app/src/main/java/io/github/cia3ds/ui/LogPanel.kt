@@ -16,75 +16,70 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 
 // The log box itself, with no heading row above it: its top edge lines
 // up with the controls card beside it. Save and Copy live in the top
 // bar's log menu (MainActivity LogMenu).
 //
-// listState and previousSize are held by the caller (DecryptUiState),
+// listState and following are held by the caller (DecryptUiState),
 // not remembered here: this panel leaves composition on every trip
 // to Settings/About and on every side-by-side/stacked layout switch,
 // and a composition-local holder would reset the reading position
-// (and, via a zeroed previousSize, jump to the bottom) on each
-// return. Held above the screen switch, the same list state and
-// last-seen size survive both, so a mid-log reader stays mid-log.
+// on each return. Held above the screen switch, the same list
+// state and following flag survive both, so a reader who scrolled
+// up stays scrolled up, and a follower lands on the new tail.
 @Composable
 fun LogPanel(
     lines: List<String>,
     listState: LazyListState,
-    previousSize: MutableState<Int>,
+    following: MutableState<Boolean>,
     modifier: Modifier = Modifier,
 ) {
-    var sizeBefore by previousSize
-    // Whether this composition has already judged its first size:
-    // the first pass after a return/recreation restores the held
-    // position instantly instead of animating a replay to the
-    // bottom.
-    var restored by remember { mutableStateOf(false) }
+    var follow by following
 
-    // Pin to the bottom only when the reader already is there:
-    // judged against the size before this append (the new last
-    // line sits below the viewport, so a reader at the bottom
-    // still shows the old last line), a reader scrolled up to
-    // read earlier output keeps their place. A first display and
-    // a replaced (shorter) log go to the bottom as before.
-    LaunchedEffect(lines.size) {
-        if (lines.isEmpty()) {
-            sizeBefore = 0
-            restored = true
-            return@LaunchedEffect
-        }
-        // Restored pass with nothing appended while away: the held
-        // list state already sits at the reading position (index
-        // and within-item offset), so there is nothing to do --
-        // scrolling to the first visible index would drop the
-        // held offset and jump a mid-line reader to the item top.
-        val isRestorePass = !restored
-        restored = true
-        if (isRestorePass && sizeBefore == lines.size) {
-            return@LaunchedEffect
-        }
-        val wasAtBottom = lines.size < sizeBefore ||
-            sizeBefore == 0 ||
-            listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
-                ?.let { it >= sizeBefore - 1 } ?: true
-        sizeBefore = lines.size
-        if (wasAtBottom) {
-            // A restore that must land at the bottom after lines
-            // grew while away goes there instantly; only an append
-            // while on screen animates.
-            if (isRestorePass) {
-                listState.scrollToItem(lines.size - 1)
-            } else {
-                listState.animateScrollToItem(lines.size - 1)
+    // Only the reader moves following: drags and flings arrive
+    // here, programmatic scrolls do not. Toward earlier lines
+    // stops it; settling at the end resumes it. Consumes nothing.
+    val followConnection = remember(listState, following) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 0f) following.value = false
+                return Offset.Zero
             }
+
+            override fun onPostScroll(
+                consumed: Offset, available: Offset, source: NestedScrollSource,
+            ): Offset {
+                following.value = !listState.canScrollForward
+                return Offset.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                following.value = !listState.canScrollForward
+                return Velocity.Zero
+            }
+        }
+    }
+
+    // While following, scroll instantly to the true end: an offset
+    // far past the last line, so measure scrolls back to fill the
+    // viewport (half of Int.MAX_VALUE cannot overflow that
+    // scrollback, which adds at most the viewport height). When
+    // not following, the list state keeps the reader's place.
+    LaunchedEffect(lines.size, lines.lastOrNull(), follow) {
+        if (follow && lines.isNotEmpty()) {
+            listState.scrollToItem(lines.lastIndex, Int.MAX_VALUE / 2)
         }
     }
 
@@ -96,7 +91,7 @@ fun LogPanel(
     ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().nestedScroll(followConnection),
             contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         ) {
             itemsIndexed(lines) { _, line ->
