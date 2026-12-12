@@ -120,9 +120,9 @@ bool seeddb_contains(const std::string &seeddb_path,
  * --seed= CDN value being only the fallback when the title is not
  * in it. So the CDN is asked only when the title needs a seed
  * (needs_seed != 0; see SniffedMetadata) and seeddb.bin lacks it.
- * When needs_seed is unknown (-1: the plain NCCH header is not
- * readable without decrypting, e.g. content 0 TMD-encrypted), the
- * seeddb lookup alone decides. One line names the source ctrtool
+ * When needs_seed is unknown (-1: the NCCH header could not be
+ * read, even header-only-decrypted for a TMD-encrypted content 0),
+ * the seeddb lookup alone decides. One line names the source ctrtool
  * will really use; preview passes nullptr and calls it bare. */
 std::string fetch_cdn_seed_hex(const SeedFetcher &fetcher, const Log *sink,
                                const std::string &title_id,

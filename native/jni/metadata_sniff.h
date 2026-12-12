@@ -27,16 +27,18 @@ struct SniffedMetadata {
     bool is_twl_cia = false;
     std::string content0_sha256;  // lowercase hex of TMD content 0's hash;
                                   // only sniff_cia_twl_fd fills it
-    /* NCCH seed-crypto need, from the plain NCCH header of content 0
-     * (CIA) or partition 0 (NCSD) where that header is readable
-     * without decrypting: 1 = OtherFlag_SeededAesKeyY (other_flag
-     * byte at partition offset 0x18F, bit 0x20 -- ctrtool's
-     * NcchProcess.cpp tests it before consulting any seed) is set,
-     * 0 = clear, or a TWL CIA (its SRL content has no NCCH seed
-     * crypto), -1 = unknown (the plain header is not readable, e.g.
-     * content 0 is TMD-encrypted). Callers fetch a CDN seed only
-     * when this is not 0 and the bundled seeddb.bin lacks the
-     * title, mirroring ctrtool's seeddb-first order. */
+    /* NCCH seed-crypto need, from the NCCH header of content 0
+     * (CIA) or partition 0 (NCSD): 1 =
+     * OtherFlag_SeededAesKeyY (other_flag byte at partition offset
+     * 0x18F, bit 0x20 -- ctrtool's NcchProcess.cpp tests it before
+     * consulting any seed) is set, 0 = clear, or a TWL CIA (its SRL
+     * content has no NCCH seed crypto), -1 = unknown (the header
+     * could not be read: for a TMD-encrypted CIA content 0 only its
+     * first 0x200 bytes are decrypted header-only, ticket title key
+     * and all, and a failure there -- unknown common key index,
+     * short read, no NCCH magic -- stays unknown). Callers fetch a
+     * CDN seed only when this is not 0 and the bundled seeddb.bin
+     * lacks the title, mirroring ctrtool's seeddb-first order. */
     int needs_seed = -1;
 };
 

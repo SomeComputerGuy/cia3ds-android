@@ -3,6 +3,10 @@
 #include "io_util.h"
 #include "ncsd_header.h"
 
+#include <mbedtls/aes.h>
+
+#include "KeyBag.h"
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -66,6 +70,7 @@ uint64_t sig_section_size(uint32_t sig_type) {
  * carries the title id). The record-table read itself is likewise
  * shared: read_cia_records below. */
 struct CiaTmdLayout {
+    uint64_t ticket_off = 0;
     uint64_t tmd_body_off = 0;
     uint64_t content_off = 0;
     uint64_t records_off = 0;
@@ -97,6 +102,7 @@ bool read_cia_tmd_layout(const ReadAt &read_at, CiaTmdLayout &out) {
     uint8_t tmd_hdr[100];
     if (!read_at(tmd_hdr, sizeof(tmd_hdr), tmd_off + sig_sz)) return false;
 
+    out.ticket_off = align_up(0x2020, kAlign) + align_up(cert_size, kAlign);
     out.tmd_body_off = tmd_off + sig_sz;
     out.content_off = tmd_off + align_up(tmd_size, kAlign);
     /* 100 is the 100-byte ESTitleMetaHeader and 0x920 (2336) is the
@@ -151,6 +157,73 @@ void fill_title_fields(const CiaTmdLayout &tmd, SniffedMetadata &out) {
     out.title_version = vbuf;
 }
 
+bool aes128_cbc_decrypt(const uint8_t *in, size_t len,
+                        const uint8_t *key, const uint8_t *iv,
+                        uint8_t *out) {
+    if (len % 16 != 0) return false;
+    uint8_t iv_copy[16];
+    memcpy(iv_copy, iv, sizeof(iv_copy));
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+    int rc = mbedtls_aes_setkey_dec(&ctx, key, 128);
+    if (rc == 0) {
+        rc = mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, len,
+                                   iv_copy, in, out);
+    }
+    mbedtls_aes_free(&ctx);
+    return rc == 0;
+}
+
+/* Seed-crypto flag of a TMD-encrypted content, from just its first
+ * 0x200 bytes decrypted the way ctrtool decrypts a CIA content
+ * (CiaProcess.cpp:313-332 for the title key, :528-533 with the IV
+ * from createContentIv :830-834 for the content): the ticket's
+ * title key (offset 0x1BF in the ESTicket layout, es_ticket.h:95)
+ * under the common key its key index selects (0x1F1, es_ticket.h:107;
+ * the built-in table is ctrtool's, KeyBag.cpp:96-151, reached
+ * through KeyBagInitializer's common_key map -- no second copy
+ * here), IV = ticket title id (0x1DC, es_ticket.h:99) as 8 big-endian
+ * bytes + 8 zero bytes; then the content under that title key, IV =
+ * content index (u16 BE) + 14 zero bytes. On success needs_seed
+ * takes the NCCH other_flag byte at 0x18F, bit 0x20; false (the
+ * caller stays unknown) when the ticket or content cannot be read,
+ * the key index is not in the table, or the decrypted header is
+ * not an NCCH. One read of each region, no second pass. */
+bool encrypted_needs_seed(int fd, const CiaTmdLayout &tmd, uint64_t off,
+                          uint16_t index, int &needs_seed) {
+    uint8_t ticket[0x1F2];
+    if (!pread_full(fd, ticket, sizeof(ticket), (off_t)tmd.ticket_off)) {
+        return false;
+    }
+    static const ctrtool::KeyBagInitializer key_bag(
+        false, tc::Optional<std::string>(), tc::Optional<tc::io::Path>(),
+        tc::Optional<std::string>());
+    auto kit = key_bag.common_key.find(ticket[0x1F1]);
+    if (kit == key_bag.common_key.end()) return false;
+    uint8_t iv[16] = {0};
+    memcpy(iv, ticket + 0x1DC, 8);
+    uint8_t title_key[16];
+    if (!aes128_cbc_decrypt(ticket + 0x1BF, sizeof(title_key),
+                            kit->second.data(), iv, title_key)) {
+        return false;
+    }
+    uint8_t enc[0x200];
+    if (!pread_full(fd, enc, sizeof(enc), (off_t)off)) return false;
+    uint8_t civ[16] = {0};
+    civ[0] = (uint8_t)(index >> 8);
+    civ[1] = (uint8_t)index;
+    uint8_t plain[0x200];
+    if (!aes128_cbc_decrypt(enc, sizeof(enc), title_key, civ, plain)) {
+        return false;
+    }
+    if (plain[0x100] != 'N' || plain[0x101] != 'C' || plain[0x102] != 'C'
+        || plain[0x103] != 'H') {
+        return false;
+    }
+    needs_seed = (plain[0x18F] & 0x20) ? 1 : 0;
+    return true;
+}
+
 bool sniff_cia(int fd, SniffedMetadata &out) {
     auto fd_read = [&](uint8_t *dst, size_t n, uint64_t off) {
         return pread_full(fd, dst, n, off);
@@ -196,6 +269,16 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
             saw_content = true;
             if ((type & 0x1) != 0) {
                 any_encrypted = true;
+                /* Content 0's seed flag from its first 0x200 bytes
+                 * decrypted header-only (encrypted_needs_seed);
+                 * stays unknown when that decrypt cannot be done. */
+                if (index == 0 && size >= 0x200
+                    && !is_twl_title_id(tmd.title_id)) {
+                    int ns;
+                    if (encrypted_needs_seed(fd, tmd, off, index, ns)) {
+                        content0_needs_seed = ns;
+                    }
+                }
             } else if (size >= 0x200) {
                 uint8_t ncch[0x100];
                 /* An unreadable NCCH header is not a verified
@@ -212,9 +295,10 @@ bool sniff_cia(int fd, SniffedMetadata &out) {
                     /* Content 0's seed-crypto flag (other_flag byte
                      * 0x88+7 of the header read here -- partition
                      * offset 0x18F -- bit 0x20 SeededAesKeyY): stays
-                     * unknown (-1) when content 0 is TMD-encrypted,
-                     * unreadable, or not an NCCH, since its plain
-                     * header cannot be read without decrypting. */
+                     * unknown (-1) when content 0 is unreadable or
+                     * not an NCCH (a TMD-encrypted content 0 takes
+                     * the decrypt path above instead, and likewise
+                     * stays unknown when that cannot be done). */
                     if (index == 0) {
                         content0_needs_seed =
                             (ncch[0x88 + 7] & 0x20) ? 1 : 0;
