@@ -15,6 +15,15 @@
  * no JNI headers for it. */
 class Argv {
 public:
+    /* ptrs_ points into owned_'s strings, so a copy or move would leave
+     * it aiming at the source object's buffers (an SSO string's inline
+     * buffer moves with its owner); every caller builds one in place
+     * and never moves it, so both are deleted rather than rebuilt. */
+    Argv(const Argv &) = delete;
+    Argv &operator=(const Argv &) = delete;
+    Argv(Argv &&) = delete;
+    Argv &operator=(Argv &&) = delete;
+
     explicit Argv(std::initializer_list<std::string> list) : owned_(list) {
         rebuild();
     }
