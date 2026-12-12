@@ -181,6 +181,55 @@ class ArchivesTest {
     }
 
     @Test
+    fun archiveIconKindFollowsEveryListedSuffix() {
+        // Compressed tars take their compression's kind.
+        assertEquals(ArchiveIconKind.Tgz, archiveIconKindOf("game.tar.gz"))
+        assertEquals(ArchiveIconKind.Tgz, archiveIconKindOf("game.tgz"))
+        assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.tar.bz2"))
+        assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.tbz2"))
+        assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.tbz"))
+        assertEquals(ArchiveIconKind.Xz, archiveIconKindOf("game.tar.xz"))
+        assertEquals(ArchiveIconKind.Xz, archiveIconKindOf("game.txz"))
+        assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.tar.zst"))
+        assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.tzst"))
+        assertEquals(ArchiveIconKind.Lzma, archiveIconKindOf("game.tar.lzma"))
+        // Plain containers.
+        assertEquals(ArchiveIconKind.Zip, archiveIconKindOf("game.zip"))
+        assertEquals(ArchiveIconKind.SevenZ, archiveIconKindOf("game.7z"))
+        assertEquals(ArchiveIconKind.Rar, archiveIconKindOf("game.rar"))
+        assertEquals(ArchiveIconKind.Tar, archiveIconKindOf("game.tar"))
+        // Lone compression suffixes.
+        assertEquals(ArchiveIconKind.Gz, archiveIconKindOf("game.nds.gz"))
+        assertEquals(ArchiveIconKind.Bz2, archiveIconKindOf("game.bz2"))
+        assertEquals(ArchiveIconKind.Xz, archiveIconKindOf("game.xz"))
+        assertEquals(ArchiveIconKind.Lzma, archiveIconKindOf("game.lzma"))
+        assertEquals(ArchiveIconKind.Zst, archiveIconKindOf("game.zst"))
+        // Case and path segments do not change the kind.
+        assertEquals(ArchiveIconKind.SevenZ, archiveIconKindOf("folder/GAME.7Z"))
+    }
+
+    @Test
+    fun archiveIconKindFollowsMultiVolumeNames() {
+        assertEquals(ArchiveIconKind.SevenZ, archiveIconKindOf("game.7z.001"))
+        assertEquals(ArchiveIconKind.Tar, archiveIconKindOf("game.tar.001"))
+        assertEquals(ArchiveIconKind.Zip, archiveIconKindOf("game.zip.001"))
+        assertEquals(ArchiveIconKind.Zip, archiveIconKindOf("game.z01"))
+        assertEquals(ArchiveIconKind.Rar, archiveIconKindOf("game.rar.001"))
+        assertEquals(ArchiveIconKind.Rar, archiveIconKindOf("game.r00"))
+        assertEquals(ArchiveIconKind.Rar, archiveIconKindOf("game.part1.rar"))
+    }
+
+    @Test
+    fun archiveIconKindIsUnknownForUnmatchedNames() {
+        // An archive accepted by its head bytes under another name
+        // gets no guessed format label.
+        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("comic.cbr"))
+        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("dump.bin"))
+        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf("game.nds"))
+        assertEquals(ArchiveIconKind.Unknown, archiveIconKindOf(null))
+    }
+
+    @Test
     fun rawEntryNameStripsOneCompressionSuffix() {
         assertEquals("game.nds", rawArchiveEntryName("game.nds.gz"))
         assertEquals("game.nds", rawArchiveEntryName("game.nds.xz"))

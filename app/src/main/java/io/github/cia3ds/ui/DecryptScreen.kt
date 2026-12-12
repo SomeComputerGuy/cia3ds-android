@@ -81,6 +81,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -1123,6 +1124,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
             // work may sit on the picker callback.
             val picked = withContext(Dispatchers.IO) {
                 uris.map { uri ->
+                    // The gather is blocking provider work with no
+                    // suspension point of its own: without this
+                    // check a cancelled job (resetForNewInput)
+                    // would still query every remaining Uri.
+                    currentCoroutineContext().ensureActive()
                     val (name, size) = queryPickedNameAndSize(appContext, uri)
                     Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                 }
@@ -1608,6 +1614,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // -- unless the gather already queried them
                     // (an append's preGathered triples).
                     val picked = preGathered ?: uris.map { uri ->
+                        // Blocking provider queries, no suspension
+                        // point: bail between Uris once this scan
+                        // is cancelled (superseded or reset).
+                        currentCoroutineContext().ensureActive()
                         val (name, size) = queryPickedNameAndSize(appContext, uri)
                         Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                     }
@@ -1672,8 +1682,11 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // (resetForNewInput) or the entry's own removal cancels them,
     // so queued fetches never open discarded files or hold the
     // semaphore ahead of the new input's fetches. A fetch landing
-    // after its entry was removed or the input changed is dropped,
-    // never cached (the generation/entry checks stay as backstop).
+    // after its entry was removed, the input changed, or the same
+    // Uri was removed and re-added (a second fetch now registered
+    // for it) is dropped, never cached: it lands and clears its
+    // loading flag only while it is still the registered job for
+    // its Uri (the generation check stays as backstop).
     fun loadMultiPickPreviews() {
         if (inputMode != InputMode.MultiPick) return
         val loadGeneration = inputGeneration
@@ -1693,8 +1706,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                             .getOrNull()
                     }
                     if (inputGeneration == loadGeneration &&
-                        entry.uri !in multiPickPreviews &&
-                        multiPickEntries.any { it.uri == entry.uri }
+                        multiPickPreviewJobs[entry.uri] === previewJob &&
+                        entry.uri !in multiPickPreviews
                     ) {
                         multiPickPreviews[entry.uri] = preview
                     }
@@ -1703,7 +1716,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 } catch (t: Throwable) {
                     Log.e(TAG, "multi-pick preview failed", t)
                 } finally {
-                    if (inputGeneration == loadGeneration) {
+                    if (inputGeneration == loadGeneration &&
+                        multiPickPreviewJobs[entry.uri] === previewJob
+                    ) {
                         multiPickPreviewLoading.remove(entry.uri)
                     }
                     if (multiPickPreviewJobs[entry.uri] === previewJob) {
@@ -3574,9 +3589,13 @@ private fun PreviewCard(
 // set, so they take the zip icon's body with its label removed
 // and their type drawn here in the same top bar the set's labels
 // sit in (glyphs at x 6..38 of 72, y 6..21 of 96), white and bold
-// like them, scaled off the box so the badge draws it too.
+// like them, scaled off the box so the badge draws it too. The
+// drawn label is measured and scaled down to that band, so a
+// long one ("LZMA") stops at the fold instead of running over
+// the dog-ear; Unknown takes the same body with no label drawn.
 @Composable
 private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifier) {
+    val textMeasurer = rememberTextMeasurer()
     val (drawable, label) = when (kind) {
         ArchiveIconKind.Zip -> R.drawable.file_icon_zip to null
         ArchiveIconKind.SevenZ -> R.drawable.file_icon_7z to null
@@ -3588,6 +3607,7 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
         ArchiveIconKind.Gz -> R.drawable.file_icon_gz to null
         ArchiveIconKind.Zst -> R.drawable.file_icon_zip_no_label to "ZST"
         ArchiveIconKind.Lzma -> R.drawable.file_icon_zip_no_label to "LZMA"
+        ArchiveIconKind.Unknown -> R.drawable.file_icon_zip_no_label to null
     }
     // The icon's own 72:96 shape, centred in whatever box the
     // caller gives (the square game-icon slot, the small badge
@@ -3602,11 +3622,29 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
                 modifier = Modifier.fillMaxSize(),
             )
             if (label != null) {
-                Text(
-                    text = label,
+                // Fit the label to the band left of the fold (x
+                // 6..38 of 72): at the set's own size a four-letter
+                // label runs over the dog-ear, so measure it and
+                // scale it down to the band. At badge size the
+                // band and the glyphs shrink together, and the
+                // same fit holds.
+                val density = LocalDensity.current
+                val baseFontSize = with(density) { (maxHeight * 0.21f).toSp() }
+                val labelStyle = TextStyle(
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = with(LocalDensity.current) { (maxHeight * 0.21f).toSp() },
+                    fontSize = baseFontSize,
+                )
+                val bandWidthPx = with(density) { (maxWidth * (32f / 72f)).toPx() }
+                val measuredWidthPx = textMeasurer.measure(AnnotatedString(label), labelStyle).size.width
+                val fittedStyle = if (measuredWidthPx > bandWidthPx && measuredWidthPx > 0) {
+                    labelStyle.copy(fontSize = baseFontSize * (bandWidthPx / measuredWidthPx))
+                } else {
+                    labelStyle
+                }
+                Text(
+                    text = label,
+                    style = fittedStyle,
                     maxLines = 1,
                     modifier = Modifier
                         .align(Alignment.TopStart)
@@ -3878,11 +3916,6 @@ private fun lowSpaceLogLine(inputBytes: Long, neededBytes: Long, availableBytes:
     "space preflight failed: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
 private const val TAG = "cia3ds-ui"
-
-// How many prep-skipped entries the archive tile lists (and the
-// prep log names) before collapsing the rest into one "+N more"
-// line: an archive of up to MAX_ARCHIVE_ENTRIES corrupt entries
-// must not become thousands of lines of tile text.
 
 // One output-format section: its heading and selector, with the
 // per-format explanations in a help dialog instead of under the
