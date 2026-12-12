@@ -255,18 +255,12 @@ fun AboutScreen() {
     }
 }
 
-// Every full licence text the About screen shows, as (asset name,
-// label) pairs in display order: the app's own GPL and MIT texts,
-// then the archive libraries' LICENSE-* assets (libarchive, liblzma,
-// zstd, bzip2). The one list drives both the asset load and the
-// boxes, so adding a license is adding one line here.
+// The app's own licence texts, as (asset name, label) pairs: the
+// GPL and MIT texts. The one list drives both the asset load and
+// the boxes, so adding a licence is adding one line here.
 private val licenses = listOf(
     "COPYING" to R.string.about_license_gpl,
     "LICENSE" to R.string.about_license_mit,
-    "LICENSE-libarchive" to R.string.about_license_libarchive,
-    "LICENSE-xz" to R.string.about_license_liblzma,
-    "LICENSE-zstd" to R.string.about_license_zstd,
-    "LICENSE-bzip2" to R.string.about_license_bzip2,
 )
 
 // One license's label and its height-capped scrolling box. The
@@ -305,7 +299,9 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
 // for every vendored third-party text compiled into libcia3ds.so.
 // mbedTLS ships its short LICENSE pointer as an asset too, but the
 // Apache text below is the full license; libblz's GPL text is the
-// COPYING shown above.
+// COPYING shown above. The archive decoder libraries (libarchive,
+// liblzma, zstd, bzip2) ride this same list: their LICENSE-*
+// assets are generated beside the Project_CTR ones.
 private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_project_ctr to "Project_CTR-LICENSE",
     R.string.about_license_libyaml to "libyaml-LICENSE",
@@ -315,4 +311,8 @@ private val thirdPartyLicenseAssets = listOf(
     R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
     R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
     R.string.about_license_ndstool to "ndstool-COPYING",
+    R.string.about_license_libarchive to "LICENSE-libarchive",
+    R.string.about_license_liblzma to "LICENSE-xz",
+    R.string.about_license_zstd to "LICENSE-zstd",
+    R.string.about_license_bzip2 to "LICENSE-bzip2",
 )

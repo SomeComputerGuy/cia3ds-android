@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "archive_core.h"
+#include "jni_util.h"
 
 /* JNI glue for ArchiveNative (RESEARCH section 7): all archive work
  * is in archive_core; this marshals results and the callback. Names
@@ -85,7 +86,7 @@ bool setup_callbacks(JNIEnv *env, jobject callback, JniCallbacks &out) {
 
 jstring message_string(JNIEnv *env, const std::string &message) {
     if (message.empty()) return nullptr;
-    return env->NewStringUTF(ascii_only(message).c_str());
+    return new_string_or_empty(env, ascii_only(message).c_str());
 }
 
 jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {

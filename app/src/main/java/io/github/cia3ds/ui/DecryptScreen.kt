@@ -2083,32 +2083,6 @@ fun DecryptScreen(state: DecryptUiState) {
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (archivePrepSkipped.isNotEmpty()) {
-                    // The first few skipped entries plus one
-                    // "+N more" line: a hostile archive can skip
-                    // entries by the thousand, and the tile must
-                    // not measure/draw one line per entry.
-                    val skippedLines = archivePrepSkipped
-                        .take(ARCHIVE_PREP_SKIPPED_SHOWN_COUNT)
-                        .map { skipped ->
-                            "${skipped.entryName}: " + skippedArchiveEntryText(ctx, skipped)
-                        } +
-                        if (archivePrepSkipped.size > ARCHIVE_PREP_SKIPPED_SHOWN_COUNT) {
-                            listOf(
-                                stringResource(
-                                    R.string.archive_prep_skipped_more,
-                                    archivePrepSkipped.size - ARCHIVE_PREP_SKIPPED_SHOWN_COUNT,
-                                ),
-                            )
-                        } else {
-                            emptyList()
-                        }
-                    Text(
-                        skippedLines.joinToString("\n"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
                 if (!archiveScanning && archiveScanRefusal == null && archiveEntries.isEmpty()) {
                     Text(
                         stringResource(R.string.batch_archive_no_files),
@@ -2168,6 +2142,32 @@ fun DecryptScreen(state: DecryptUiState) {
                     clear = clear,
                 )
                 MetadataLine(metadata)
+                if (archivePrepSkipped.isNotEmpty()) {
+                    // The first few skipped entries plus one
+                    // "+N more" line: a hostile archive can skip
+                    // entries by the thousand, and the tile must
+                    // not measure/draw one line per entry.
+                    val skippedLines = archivePrepSkipped
+                        .take(ARCHIVE_PREP_SKIPPED_SHOWN_COUNT)
+                        .map { skipped ->
+                            "${skipped.entryName}: " + skippedArchiveEntryText(ctx, skipped)
+                        } +
+                        if (archivePrepSkipped.size > ARCHIVE_PREP_SKIPPED_SHOWN_COUNT) {
+                            listOf(
+                                stringResource(
+                                    R.string.archive_prep_skipped_more,
+                                    archivePrepSkipped.size - ARCHIVE_PREP_SKIPPED_SHOWN_COUNT,
+                                ),
+                            )
+                        } else {
+                            emptyList()
+                        }
+                    Text(
+                        skippedLines.joinToString("\n"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             } else if (inputMode == InputMode.MultiPick) {
                 // Every picked file gets its own tile, grouped by
                 // family like the single-file screen: the 3DS

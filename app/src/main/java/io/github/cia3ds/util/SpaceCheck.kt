@@ -22,7 +22,6 @@ const val SPACE_HEADROOM_MULTIPLIER = 3.0
 const val NCSD_SPACE_HEADROOM_MULTIPLIER = 3.0
 const val NDS_SPACE_HEADROOM_MULTIPLIER = 2.5
 const val TWL_CIA_SPACE_HEADROOM_MULTIPLIER = 3.0
-const val ARCHIVE_TEMP_EXTRA_MULTIPLIER = 1.0
 const val EXTRA_COPY_MULTIPLIER = 1.0
 
 // The one headroom chooser, beside the constants it selects among.
@@ -69,8 +68,7 @@ const val EXTRA_COPY_MULTIPLIER = 1.0
 // native side stages its own copy from it where it stages at
 // all), so it adds +1.0x in every branch -- false once that temp
 // already exists (its bytes are already out of the free-space
-// total). fromArchive is that same archive-temp charge under its
-// archive-branch name. threeDsRomName + useNcsdRebuild pick the
+// total). threeDsRomName + useNcsdRebuild pick the
 // NCSD rebuild multiplier. spaceChargeBytes splits that total per
 // volume (see below); the split sums back to the multiplier, so a
 // job whose staging and destination share one volume is charged
@@ -82,7 +80,6 @@ fun spaceHeadroomMultiplier(
     isTwlCia: Boolean = false,
     needsStaging: Boolean = false,
     zipTemp: Boolean = false,
-    fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
 ): Double {
@@ -93,7 +90,7 @@ fun spaceHeadroomMultiplier(
         else -> SPACE_HEADROOM_MULTIPLIER
     }
     val extra = when {
-        zipTemp || fromArchive -> EXTRA_COPY_MULTIPLIER
+        zipTemp -> EXTRA_COPY_MULTIPLIER
         needsStaging && !isNds && !isTwlCia -> EXTRA_COPY_MULTIPLIER
         else -> 0.0
     }
@@ -129,7 +126,7 @@ fun spaceNeededBytes(inputSizeBytes: Long, headroomMultiplier: Double): Long =
 // copies, extracted partitions and makerom output the multiplier
 // comment above counts (region files and, after makerom, the
 // partitions are freed as consumed, so they are not on top of
-// that peak), plus the archive temp when zipTemp/fromArchive and
+// that peak), plus the extracted-entry temp when zipTemp and
 // the pipe-staged input copy where needsStaging (cache copies,
 // already inside that rest), plus stagedArchiveBytes when the
 // caller staged its archive to a cache file to read it (the
@@ -145,7 +142,6 @@ fun spaceChargeBytes(
     isTwlCia: Boolean = false,
     needsStaging: Boolean = false,
     zipTemp: Boolean = false,
-    fromArchive: Boolean = false,
     threeDsRomName: Boolean = false,
     useNcsdRebuild: Boolean = false,
     stagedArchiveBytes: Long = 0L,
@@ -159,7 +155,6 @@ fun spaceChargeBytes(
             isTwlCia = isTwlCia,
             needsStaging = needsStaging,
             zipTemp = zipTemp,
-            fromArchive = fromArchive,
             threeDsRomName = threeDsRomName,
             useNcsdRebuild = useNcsdRebuild,
         ),

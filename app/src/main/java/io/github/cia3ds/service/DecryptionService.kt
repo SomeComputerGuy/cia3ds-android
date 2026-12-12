@@ -476,7 +476,7 @@ class DecryptionService : Service() {
                     // verdict that phase is judging -- the
                     // prep-settled one before the sniff, the sniffed
                     // one after it -- through spaceFlagsForVerdict.
-                    // zipTemp/fromArchive only at the pre-extract
+                    // zipTemp only at the pre-extract
                     // charge: once the temp exists its bytes are
                     // already out of the free total. The staged copy
                     // a pipe-backed archive needed also rides that
@@ -496,7 +496,6 @@ class DecryptionService : Service() {
                         verdict: NdsVerdict,
                         needsStaging: Boolean = false,
                         zipTemp: Boolean = false,
-                        fromArchive: Boolean = false,
                         stagedArchiveBytes: Long = 0L,
                     ): Pair<Long, Long> {
                         val (isNds, isTwlCia) = spaceFlagsForVerdict(verdict, item.isCia)
@@ -506,7 +505,6 @@ class DecryptionService : Service() {
                             isTwlCia = isTwlCia,
                             needsStaging = needsStaging,
                             zipTemp = zipTemp,
-                            fromArchive = fromArchive,
                             threeDsRomName = item.isThreeDsRom,
                             useNcsdRebuild = format.useNcsdRebuild,
                             stagedArchiveBytes = stagedArchiveBytes,

@@ -311,33 +311,33 @@ class ArchivesTest {
         assertNull(ArchiveEntryInfo("game.nds", 1L, 0).kind)
     }
 
-    // --- space charges with fromArchive / stagedArchiveBytes ---
+    // --- space charges with zipTemp / stagedArchiveBytes ---
 
     @Test
-    fun fromArchiveAddsOneTempCopyToTheBase() {
+    fun zipTempAddsOneTempCopyToTheBase() {
         val direct = spaceChargeBytes(100L, isNds = false)
         assertEquals(200L to 100L, direct)
-        val archived = spaceChargeBytes(100L, isNds = false, fromArchive = true)
+        val archived = spaceChargeBytes(100L, isNds = false, zipTemp = true)
         assertEquals(300L to 100L, archived)
         assertEquals(
-            SPACE_HEADROOM_MULTIPLIER + ARCHIVE_TEMP_EXTRA_MULTIPLIER,
-            spaceHeadroomMultiplier(isNds = false, fromArchive = true),
+            SPACE_HEADROOM_MULTIPLIER + EXTRA_COPY_MULTIPLIER,
+            spaceHeadroomMultiplier(isNds = false, zipTemp = true),
             0.0,
         )
     }
 
     @Test
     fun stagedArchiveBytesRideTheCacheSide() {
-        val plain = spaceChargeBytes(100L, isNds = false, fromArchive = true)
-        val staged = spaceChargeBytes(100L, isNds = false, fromArchive = true, stagedArchiveBytes = 50L)
+        val plain = spaceChargeBytes(100L, isNds = false, zipTemp = true)
+        val staged = spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = 50L)
         assertEquals(plain.first + 50L to plain.second, staged)
         // A negative staged length is no copy at all.
-        assertEquals(plain, spaceChargeBytes(100L, isNds = false, fromArchive = true, stagedArchiveBytes = -5L))
+        assertEquals(plain, spaceChargeBytes(100L, isNds = false, zipTemp = true, stagedArchiveBytes = -5L))
     }
 
     @Test
     fun unknownInputSizeChargesOnlyAMeasuredStage() {
-        assertEquals(0L to 0L, spaceChargeBytes(-1L, isNds = false, fromArchive = true))
+        assertEquals(0L to 0L, spaceChargeBytes(-1L, isNds = false, zipTemp = true))
         assertEquals(50L to 0L, spaceChargeBytes(-1L, isNds = false, stagedArchiveBytes = 50L))
     }
 
