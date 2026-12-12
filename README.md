@@ -82,14 +82,28 @@ open from the icons at the top right.
 3. Tap *Decrypt and save* (*Trim and save* for a trimmed NDS/DSi
    output) in the bar at the bottom of the screen, choose a
    destination filename, and watch that bar fill while the job runs.
+   While it runs the bar says *Tap to stop*; tapping it asks you to
+   confirm before the job is stopped.
 
 ### Multiple files
 
 #### Several loose files
 
 1. Tap *Choose a file* and pick several
-   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files at once. Picking one
-   file uses the single-file flow above.
+   `.cia`/`.3ds`/`.cci`/`.nds`/`.dsi`/`.srl` files at once, or pick
+   one file and add more afterwards (below). Picking one file
+   first uses the single-file flow above.
+   - After the first pick, the *Add files* button at the bottom of
+     the left panel adds more files to the list; used after a
+     single-file pick it grows that pick into several loose files.
+     A file already in the list is not added again (the log says
+     *Already in the list: ...*). The button is not offered for a
+     zip input, and a `.zip` picked through it is listed as
+     skipped, not expanded.
+   - After a run where at least one file succeeded, the button
+     becomes *Clear all* instead; it empties the list, succeeded
+     and failed files alike. This includes a run that was stopped
+     after some files succeeded.
    - A `.zip` picked among several is skipped and listed, not
      expanded; pick a `.zip` on its own to convert the files inside
      it. Files that are not one of the types above are likewise
