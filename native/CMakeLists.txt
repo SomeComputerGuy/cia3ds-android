@@ -38,11 +38,6 @@ add_compile_options(
     $<$<CONFIG:Release>:-ffunction-sections>
     $<$<CONFIG:Release>:-fdata-sections>
 )
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    add_compile_options($<$<CONFIG:Release>:-march=armv8-a+crypto+aes>)
-elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
-    add_compile_options($<$<CONFIG:Release>:-mfpu=neon>)
-endif()
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 
 # CIA3DS_HW_AES must be a global definition: the vendored mbedtls aes.h
