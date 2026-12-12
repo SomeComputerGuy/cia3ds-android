@@ -156,8 +156,9 @@ Requests for games, ROMs, or download links will be closed without a reply.
 The combined app is distributed under GPL-3.0, see [COPYING](COPYING): the
 vendored ndstool code is GPL-3.0 and the vendored libblz code is
 GPL-3.0-or-later. cia3ds-android's own existing code remains
-under the MIT License, see [LICENSE](LICENSE). Third-party attributions in
-[NOTICE](NOTICE).
+under the MIT License, see [LICENSE](LICENSE). Archive reading uses the
+vendored libarchive, liblzma (xz), zstd and bzip2 libraries. Third-party
+attributions in [NOTICE](NOTICE).
 
 [inspiration]: https://github.com/xxmichibxx/Batch-CIA-3DS-Decryptor-Redux
 [ctr]: https://github.com/3DSGuy/Project_CTR

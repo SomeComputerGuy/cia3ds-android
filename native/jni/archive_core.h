@@ -1,0 +1,82 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+/* Pure C++ archive core (no JNI): scan and extract through
+ * libarchive with the limits and refusals of RESEARCH sections 4-6.
+ * archive_jni.cpp is the JNI glue; the host driver links this
+ * directly. The fd is read from its current position, never closed. */
+
+enum class ArchiveStatus : int {
+    OK = 0,
+    NOT_ARCHIVE = 1,
+    ENCRYPTED = 2,
+    MULTI_VOLUME = 3,
+    DICT_TOO_LARGE = 4,
+    CORRUPT = 5,
+    NEEDS_SEEK = 6,
+    TOO_MANY_ENTRIES = 7,
+    ENTRY_TOO_LARGE = 8,
+    CANCELLED = 9,
+    IO_ERROR = 10,
+    UNSUPPORTED = 11,
+};
+
+struct ArchiveLimits {
+    /* Decoder memory limit (vendored libarchive patches read it via
+     * cia3ds_archive_memlimit_bytes()). 0 = default RAM/4, capped at
+     * 512 MiB on 32-bit. Set once per process; later changes ignored. */
+    uint64_t memLimitBytes = 0;
+    int64_t maxEntries = 10000;
+    uint64_t maxEntryBytes = uint64_t(16) * 1024 * 1024 * 1024;
+};
+
+struct ArchiveCallbacks {
+    virtual ~ArchiveCallbacks() {}
+    /* Leading bytes to keep for the entry being scanned (0 = none).
+     * Called once per regular-file entry during a scan. */
+    virtual int prefixBytesFor(const std::string &name) = 0;
+    /* Polled about every 1 MiB read; false aborts with CANCELLED. */
+    virtual bool keepGoing(int64_t bytesDone) = 0;
+};
+
+struct ArchiveEntryInfo {
+    std::string name;                 /* raw format: empty */
+    int64_t size = -1;                /* header size, or counted; -1 unknown */
+    std::vector<uint8_t> prefix;      /* kept leading bytes (may be short) */
+    bool hasPrefix = false;           /* false when no prefix was asked for */
+};
+
+struct ArchiveScanOutcome {
+    ArchiveStatus status = ArchiveStatus::IO_ERROR;
+    std::string message;              /* libarchive text, for the log only */
+    std::string format;               /* libarchive format name, when known */
+    uint64_t neededBytes = 0;         /* DICT_TOO_LARGE: 0 = unknown */
+    uint64_t limitBytes = 0;
+    std::vector<ArchiveEntryInfo> entries;  /* empty unless status == OK */
+};
+
+struct ArchiveExtractOutcome {
+    ArchiveStatus status = ArchiveStatus::IO_ERROR;
+    std::string message;
+    uint64_t neededBytes = 0;
+    uint64_t limitBytes = 0;
+    uint64_t bytes = 0;               /* bytes written to outFd */
+};
+
+uint64_t archive_default_mem_limit();
+
+/* archiveName is only for multi-volume name patterns (empty from
+ * JNI: Kotlin checks names before calling). */
+ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
+                                   ArchiveCallbacks &cb,
+                                   const ArchiveLimits &limits);
+
+/* Writes entry entryIndex (position among regular-file entries) to
+ * outFd, enforcing expectedSize when >= 0. */
+ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex,
+                                         int64_t expectedSize, int outFd,
+                                         ArchiveCallbacks &cb,
+                                         const ArchiveLimits &limits);

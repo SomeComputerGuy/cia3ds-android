@@ -233,6 +233,194 @@ target_include_directories(ndstool_static PUBLIC ${NDSTOOL_ROOT}/source)
 target_compile_options(ndstool_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
 
 #-----------------------------------------------------------------------------
+# Archive reading: vendored libarchive (read side only: 7zip/rar/rar5/tar/raw
+# formats and gzip/bzip2/xz/lzma/zstd filters, registered explicitly in
+# archive_core.cpp) plus decoder-only liblzma, zstd and bzip2. See the
+# README.md in each third_party directory for sources and licences.
+#-----------------------------------------------------------------------------
+set(LIBLZMA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liblzma)
+add_library(lzma_static STATIC
+    ${LIBLZMA_ROOT}/common/common.c
+    ${LIBLZMA_ROOT}/common/block_util.c
+    ${LIBLZMA_ROOT}/common/easy_preset.c
+    ${LIBLZMA_ROOT}/common/filter_common.c
+    ${LIBLZMA_ROOT}/common/hardware_physmem.c
+    ${LIBLZMA_ROOT}/common/index.c
+    ${LIBLZMA_ROOT}/common/stream_flags_common.c
+    ${LIBLZMA_ROOT}/common/string_conversion.c
+    ${LIBLZMA_ROOT}/common/vli_size.c
+    ${LIBLZMA_ROOT}/common/alone_decoder.c
+    ${LIBLZMA_ROOT}/common/auto_decoder.c
+    ${LIBLZMA_ROOT}/common/block_buffer_decoder.c
+    ${LIBLZMA_ROOT}/common/block_decoder.c
+    ${LIBLZMA_ROOT}/common/block_header_decoder.c
+    ${LIBLZMA_ROOT}/common/easy_decoder_memusage.c
+    ${LIBLZMA_ROOT}/common/file_info.c
+    ${LIBLZMA_ROOT}/common/filter_buffer_decoder.c
+    ${LIBLZMA_ROOT}/common/filter_decoder.c
+    ${LIBLZMA_ROOT}/common/filter_flags_decoder.c
+    ${LIBLZMA_ROOT}/common/index_decoder.c
+    ${LIBLZMA_ROOT}/common/index_hash.c
+    ${LIBLZMA_ROOT}/common/stream_buffer_decoder.c
+    ${LIBLZMA_ROOT}/common/stream_decoder.c
+    ${LIBLZMA_ROOT}/common/stream_flags_decoder.c
+    ${LIBLZMA_ROOT}/common/vli_decoder.c
+    ${LIBLZMA_ROOT}/common/lzip_decoder.c
+    ${LIBLZMA_ROOT}/check/check.c
+    ${LIBLZMA_ROOT}/check/crc32_fast.c
+    ${LIBLZMA_ROOT}/check/crc64_fast.c
+    ${LIBLZMA_ROOT}/check/sha256.c
+    ${LIBLZMA_ROOT}/lz/lz_decoder.c
+    ${LIBLZMA_ROOT}/lzma/lzma_decoder.c
+    ${LIBLZMA_ROOT}/lzma/lzma2_decoder.c
+    ${LIBLZMA_ROOT}/lzma/lzma_encoder_presets.c
+    ${LIBLZMA_ROOT}/delta/delta_common.c
+    ${LIBLZMA_ROOT}/delta/delta_decoder.c
+    ${LIBLZMA_ROOT}/simple/simple_coder.c
+    ${LIBLZMA_ROOT}/simple/simple_decoder.c
+    ${LIBLZMA_ROOT}/simple/x86.c
+    ${LIBLZMA_ROOT}/simple/powerpc.c
+    ${LIBLZMA_ROOT}/simple/ia64.c
+    ${LIBLZMA_ROOT}/simple/arm.c
+    ${LIBLZMA_ROOT}/simple/armthumb.c
+    ${LIBLZMA_ROOT}/simple/arm64.c
+    ${LIBLZMA_ROOT}/simple/sparc.c
+    ${LIBLZMA_ROOT}/simple/riscv.c
+    ${LIBLZMA_ROOT}/tuklib/tuklib_physmem.c
+    ${LIBLZMA_ROOT}/tuklib/tuklib_cgroup.c
+)
+target_include_directories(lzma_static PUBLIC
+    ${LIBLZMA_ROOT}/api
+    ${LIBLZMA_ROOT}/common
+    ${LIBLZMA_ROOT}/check
+    ${LIBLZMA_ROOT}/lz
+    ${LIBLZMA_ROOT}/lzma
+    ${LIBLZMA_ROOT}/rangecoder
+    ${LIBLZMA_ROOT}/delta
+    ${LIBLZMA_ROOT}/simple
+    ${LIBLZMA_ROOT}/tuklib
+)
+target_compile_definitions(lzma_static PRIVATE
+    HAVE_CHECK_CRC32=1
+    HAVE_CHECK_CRC64=1
+    HAVE_CHECK_SHA256=1
+    HAVE_STDINT_H=1
+    HAVE_STDBOOL_H=1
+    HAVE_INTTYPES_H=1
+    HAVE_DECODER_LZMA1=1
+    HAVE_DECODER_LZMA2=1
+    HAVE_DECODER_X86=1
+    HAVE_DECODER_POWERPC=1
+    HAVE_DECODER_IA64=1
+    HAVE_DECODER_ARM=1
+    HAVE_DECODER_ARMTHUMB=1
+    HAVE_DECODER_ARM64=1
+    HAVE_DECODER_SPARC=1
+    HAVE_DECODER_RISCV=1
+    HAVE_DECODER_DELTA=1
+    TUKLIB_SYMBOL_PREFIX=lzma_
+)
+target_compile_options(lzma_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+
+set(ZSTD_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd)
+add_library(zstd_static STATIC
+    ${ZSTD_ROOT}/lib/common/debug.c
+    ${ZSTD_ROOT}/lib/common/entropy_common.c
+    ${ZSTD_ROOT}/lib/common/error_private.c
+    ${ZSTD_ROOT}/lib/common/fse_decompress.c
+    ${ZSTD_ROOT}/lib/common/xxhash.c
+    ${ZSTD_ROOT}/lib/common/zstd_common.c
+    ${ZSTD_ROOT}/lib/decompress/huf_decompress.c
+    ${ZSTD_ROOT}/lib/decompress/zstd_ddict.c
+    ${ZSTD_ROOT}/lib/decompress/zstd_decompress_block.c
+    ${ZSTD_ROOT}/lib/decompress/zstd_decompress.c
+)
+target_include_directories(zstd_static PUBLIC
+    ${ZSTD_ROOT}/lib
+    ${ZSTD_ROOT}/lib/common
+    ${ZSTD_ROOT}/lib/decompress
+)
+target_compile_definitions(zstd_static PRIVATE
+    ZSTD_DISABLE_ASM=1
+    ZSTD_LEGACY_SUPPORT=0
+)
+target_compile_options(zstd_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+
+set(BZIP2_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/bzip2)
+add_library(bzip2_static STATIC
+    ${BZIP2_ROOT}/bzlib.c
+    ${BZIP2_ROOT}/decompress.c
+    ${BZIP2_ROOT}/huffman.c
+    ${BZIP2_ROOT}/crctable.c
+    ${BZIP2_ROOT}/randtable.c
+    ${BZIP2_ROOT}/compress.c
+    ${BZIP2_ROOT}/blocksort.c
+)
+target_include_directories(bzip2_static PUBLIC ${BZIP2_ROOT})
+target_compile_options(bzip2_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+
+set(LIBARCHIVE_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libarchive)
+add_library(libarchive_static STATIC
+    ${LIBARCHIVE_ROOT}/archive_acl.c
+    ${LIBARCHIVE_ROOT}/archive_blake2s_ref.c
+    ${LIBARCHIVE_ROOT}/archive_blake2sp_ref.c
+    ${LIBARCHIVE_ROOT}/archive_check_magic.c
+    ${LIBARCHIVE_ROOT}/archive_cmdline.c
+    ${LIBARCHIVE_ROOT}/archive_crc32.c
+    ${LIBARCHIVE_ROOT}/archive_cryptor.c
+    ${LIBARCHIVE_ROOT}/archive_digest.c
+    ${LIBARCHIVE_ROOT}/archive_entry.c
+    ${LIBARCHIVE_ROOT}/archive_entry_copy_stat.c
+    ${LIBARCHIVE_ROOT}/archive_entry_link_resolver.c
+    ${LIBARCHIVE_ROOT}/archive_entry_sparse.c
+    ${LIBARCHIVE_ROOT}/archive_entry_stat.c
+    ${LIBARCHIVE_ROOT}/archive_entry_strmode.c
+    ${LIBARCHIVE_ROOT}/archive_entry_xattr.c
+    ${LIBARCHIVE_ROOT}/archive_hmac.c
+    ${LIBARCHIVE_ROOT}/archive_options.c
+    ${LIBARCHIVE_ROOT}/archive_pack_dev.c
+    ${LIBARCHIVE_ROOT}/archive_parse_date.c
+    ${LIBARCHIVE_ROOT}/archive_pathmatch.c
+    ${LIBARCHIVE_ROOT}/archive_ppmd7.c
+    ${LIBARCHIVE_ROOT}/archive_ppmd8.c
+    ${LIBARCHIVE_ROOT}/archive_random.c
+    ${LIBARCHIVE_ROOT}/archive_rb.c
+    ${LIBARCHIVE_ROOT}/archive_read.c
+    ${LIBARCHIVE_ROOT}/archive_read_add_passphrase.c
+    ${LIBARCHIVE_ROOT}/archive_read_open_fd.c
+    ${LIBARCHIVE_ROOT}/archive_read_set_options.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_bzip2.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_gzip.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_none.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_xz.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_filter_zstd.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_7zip.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_rar.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_rar5.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_raw.c
+    ${LIBARCHIVE_ROOT}/archive_read_support_format_tar.c
+    ${LIBARCHIVE_ROOT}/archive_string.c
+    ${LIBARCHIVE_ROOT}/archive_string_sprintf.c
+    ${LIBARCHIVE_ROOT}/archive_time.c
+    ${LIBARCHIVE_ROOT}/archive_umask.c
+    ${LIBARCHIVE_ROOT}/archive_util.c
+    ${LIBARCHIVE_ROOT}/archive_version_details.c
+    ${LIBARCHIVE_ROOT}/archive_virtual.c
+    ${LIBARCHIVE_ROOT}/xxhash.c
+)
+target_include_directories(libarchive_static PUBLIC ${LIBARCHIVE_ROOT})
+target_compile_definitions(libarchive_static PRIVATE
+    PLATFORM_CONFIG_H="archive_config.h"
+)
+target_compile_options(libarchive_static PRIVATE ${CIA3DS_VENDORED_WARNINGS})
+target_link_libraries(libarchive_static PUBLIC
+    lzma_static
+    zstd_static
+    bzip2_static
+    z
+)
+
+#-----------------------------------------------------------------------------
 # Our code: NCCH-flags patcher, NDS core (secure-area via the vendored
 # ndstool_static above, DSi modcrypt in patch/nds_modcrypt.c) and the
 # JNI surface.
@@ -242,6 +430,8 @@ add_library(cia3ds SHARED
     jni/nds_jni.cpp
     jni/metadata_sniff.cpp
     jni/twl_cia.cpp
+    jni/archive_core.cpp
+    jni/archive_jni.cpp
     patch/ncch_flags.c
     patch/nds_core.cpp
     patch/nds_modcrypt.c
@@ -257,6 +447,7 @@ target_link_libraries(cia3ds PRIVATE
     makerom_static
     mbedtls_static
     ndstool_static
+    libarchive_static
     cia3ds_hw_aes_static
     log
     android

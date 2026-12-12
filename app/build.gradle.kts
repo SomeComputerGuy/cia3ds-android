@@ -24,6 +24,20 @@ abstract class SyncLicenseAssets : Sync() {
 
 val syncLicenseAssets = tasks.register<SyncLicenseAssets>("syncLicenseAssets") {
     from(rootProject.file("COPYING"), rootProject.file("LICENSE"))
+    // Archive decoder libraries vendored under native/third_party/;
+    // each asset is that library's own licence text under a fixed name.
+    from(rootProject.file("native/third_party/libarchive/COPYING")) {
+        rename { "LICENSE-libarchive" }
+    }
+    from(rootProject.file("native/third_party/liblzma/COPYING.0BSD")) {
+        rename { "LICENSE-xz" }
+    }
+    from(rootProject.file("native/third_party/zstd/LICENSE")) {
+        rename { "LICENSE-zstd" }
+    }
+    from(rootProject.file("native/third_party/bzip2/LICENSE")) {
+        rename { "LICENSE-bzip2" }
+    }
     into(outputDir)
 }
 
