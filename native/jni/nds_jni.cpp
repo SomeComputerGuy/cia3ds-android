@@ -358,24 +358,35 @@ jobject make_info_result_from_twl_srl(JNIEnv *env,
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_Cia3ds_nativeNdsInfo(
-    JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir) {
+    JNIEnv *env, jobject /*thiz*/, jint inFd, jstring jTmpDir,
+    jobject jSniffCancel) {
     /* A DSiWare (TWL) CIA reports the info of the SRL inside it, like
      * a cart dump of the same title would: extract the title
      * (ctrtool --contents) and sniff the SRL. The tmp param is
      * only touched on the slow (extraction/staging) paths.
      * Both slow paths run under g_process_mutex (they share g_cancel,
      * ctrtool's stdout redirection and the fixed staging dir with the
-     * job entry points) and poll g_cancel through the staging copy
-     * and the extraction checks so the cancel button works during
-     * the sniff too -- but never clear it here: clearing after
+     * job entry points) and poll cancelled -- g_cancel, the job flag
+     * a service Stop sets, OR this call's own sniff token
+     * (jSniffCancel, set in Kotlin from invokeOnCompletion of a
+     * bare child job of the sniff caller) -- through the staging copy and the
+     * extraction checks, so cancelling the pick/sniff coroutine
+     * (picking another file, dismissing a scan, Stop during batch
+     * prep) aborts a sniff already inside native. The sniff token is
+     * per-call and never g_cancel: setting the job flag from the
+     * sniff wrapper would poison a job queued on the lock behind
+     * this sniff. Neither flag is cleared here: clearing after
      * taking the lock would steal a stop pressed for a job queued
-     * on the lock behind this sniff. Kotlin drops any stale flag
+     * on the lock behind this sniff. Kotlin drops any stale g_cancel
      * before calling in, under nativeJobMutex (see ndsInfo), the
-     * one cancel rule every entry point follows. The pure pread
-     * sniff of a regular non-TWL fd touches none of that state and
-     * stays lock-free. */
-    auto cancelled = []() -> bool {
-        return g_cancel.load(std::memory_order_relaxed);
+     * one cancel rule every entry point follows; the sniff token
+     * starts clear with every call. The pure pread sniff of a
+     * regular non-TWL fd touches none of that state and stays
+     * lock-free. */
+    CancelPoller sniff_cancel = cancel_poller(env, jSniffCancel);
+    auto cancelled = [&]() -> bool {
+        return g_cancel.load(std::memory_order_relaxed) ||
+               sniff_cancel.cancelled();
     };
     if (fd_is_regular((int)inFd)) {
         SniffedInput in = sniff_input_fd(
