@@ -318,9 +318,10 @@ class DecryptionService : Service() {
             val thisJob = coroutineContext[Job]!!
             // The job's one staged archive copy: the pick's own
             // session when its items carry one (the stage its scan
-            // and prep already made, deleted here at job end --
-            // the pick's later close on reset is then a no-op),
-            // else a fresh one for this job alone.
+            // and prep already made; the pick dropped its
+            // reference when it handed the session to this job,
+            // so this job owns it and deletes the stage here at
+            // job end), else a fresh one for this job alone.
             val stagedSession = (items.firstNotNullOfOrNull { item ->
                 (item.source as? BatchSource.ArchiveEntry)?.session
             }) ?: StagedArchiveSession()
@@ -350,8 +351,9 @@ class DecryptionService : Service() {
                 LogStream.append(errLine)
                 settleDone(batchLog, failedResults)
                 // The job ends here without running: its staged
-                // copy ends with it (the pick's own close on a
-                // later reset is then a no-op).
+                // copy ends with it (the pick dropped its
+                // reference at hand-off, so nothing else closes
+                // it).
                 stagedSession.close()
                 return@launch
             }

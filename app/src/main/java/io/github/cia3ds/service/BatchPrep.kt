@@ -247,13 +247,14 @@ suspend fun buildBatchItemsForArchive(
     // The pick's one staged copy: the caller's session settles
     // this prep's retries off the same stage its scan made, and
     // rides on the created items into the service job. A
-    // caller-supplied session is not closed here (its owner
-    // deletes it with the pick / at job end); a local one serves
-    // this prep alone and is closed below -- and is never stamped
-    // on an item, or the service would take that closed session
-    // as the job's (it takes the first item's) and every stage
-    // would refuse; with no caller session the items carry null
-    // and the service stages its own.
+    // caller-supplied session is not closed here: its caller
+    // hands it to the service job at dispatch (dropping its own
+    // reference then) and the job closes it at job end; a local
+    // one serves this prep alone and is closed below -- and is
+    // never stamped on an item, or the service would take that
+    // closed session as the job's (it takes the first item's) and
+    // every stage would refuse; with no caller session the items
+    // carry null and the service stages its own.
     val ownedSession = session ?: StagedArchiveSession()
     // The one archive item shape: every archive item carries the
     // job's one staged-copy charge (the stage this prep's settle
