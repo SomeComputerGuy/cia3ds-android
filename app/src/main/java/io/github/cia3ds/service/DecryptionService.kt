@@ -16,6 +16,7 @@ import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.CiaProfile
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
@@ -23,13 +24,13 @@ import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
+import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.ui.MainActivity
 import io.github.cia3ds.util.LogStream
 import io.github.cia3ds.util.SessionInfo
 import io.github.cia3ds.util.SpaceCheckResult
 import io.github.cia3ds.util.SpaceVolumes
 import io.github.cia3ds.util.extractZipEntryToTemp
-import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
@@ -440,7 +441,10 @@ class DecryptionService : Service() {
                     // same folder on the same volume.
                     fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
                         val volumes = spaceVolumes
-                            ?: resolveSpaceVolumes(this@DecryptionService, items.first().output)
+                            ?: resolveSpaceVolumes(
+                                this@DecryptionService,
+                                items.firstOrNull { it.output != null }?.output,
+                            )
                                 .also { spaceVolumes = it }
                         return volumes.checkFreeSpace(cacheNeededBytes, destNeededBytes)
                     }
@@ -453,6 +457,43 @@ class DecryptionService : Service() {
                     // result recording, the log-file line and the
                     // trailing ensureActive exist exactly once.
                     suspend fun runItem(): DecryptResult {
+                        // The already-decrypted skip: decided here
+                        // in its prep-carried and direct-profile
+                        // forms (before any extraction, staging
+                        // probe or space charge), and again below
+                        // on the authoritative sniff's info/profile
+                        // (before the space gate). A skipped item
+                        // writes nothing: its prep-created output,
+                        // if one exists, is taken back by the
+                        // non-Success cleanup like every result
+                        // that wrote nothing.
+                        fun alreadyDecryptedSkip(): DecryptResult {
+                            val line = "Already decrypted, nothing to do."
+                            addLog(line)
+                            LogStream.append(line)
+                            publish()
+                            return DecryptResult.AlreadyDecrypted
+                        }
+                        val outputUri = item.output ?: return alreadyDecryptedSkip()
+                        // A direct 3DS input's profile is sniffed
+                        // up front (header preads only), so a
+                        // decided no-op needs no staging probe and
+                        // no space charge either. A carried NDS
+                        // info decides here too, before a zip
+                        // entry is extracted for a second time.
+                        var directProfile: CiaProfile? = null
+                        val directUri = (item.source as? BatchSource.Direct)?.uri
+                        if (directUri != null && item.verdict == NdsVerdict.NotNds) {
+                            directProfile = engine.ciaProfile(directUri)
+                            ensureActive()
+                        }
+                        if (alreadyDecryptedNoOp(
+                                item.verdict, item.displayName, format, ndsFormat,
+                                directProfile,
+                            )
+                        ) {
+                            return alreadyDecryptedSkip()
+                        }
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
                             is BatchSource.ZipEntry -> {
@@ -577,6 +618,33 @@ class DecryptionService : Service() {
                             }
                         ensureActive()
                         val sniffedInfo = carriedInfo ?: (sniffResult as? NdsSniffResult.Nds)?.info
+                        // The deciding sniff for an item the carried
+                        // verdict could not decide: a 3DS item's
+                        // header profile, sniffed on the input (for
+                        // a zip entry, on its extracted temp -- the
+                        // extraction was the sniff, and no second
+                        // one follows). A decided no-op skips here,
+                        // before the space gate, so no charge can
+                        // fail it and no engine runs for it.
+                        val profile = directProfile ?: if (sniffedInfo == null &&
+                            sniffResult !is NdsSniffResult.Failed
+                        ) {
+                            engine.ciaProfile(inputUri).also { ensureActive() }
+                        } else {
+                            null
+                        }
+                        if (sniffResult !is NdsSniffResult.Failed &&
+                            alreadyDecryptedNoOp(
+                                if (sniffedInfo != null) {
+                                    NdsVerdict.Nds(sniffedInfo)
+                                } else {
+                                    NdsVerdict.NotNds
+                                },
+                                item.displayName, format, ndsFormat, profile,
+                            )
+                        ) {
+                            return alreadyDecryptedSkip()
+                        }
                         // The one engine API the single-file UI uses:
                         // collect its Flow here too, so the typed
                         // DecryptMetadata the engine already produces
@@ -587,14 +655,14 @@ class DecryptionService : Service() {
                             val updates = if (sniffedInfo != null) {
                                 engine.processNdsAsFlow(
                                     input = inputUri,
-                                    output = item.output,
+                                    output = outputUri,
                                     ops = ndsFormat.opsFor(sniffedInfo),
                                     originalName = item.displayName,
                                 )
                             } else {
                                 engine.decryptAsFlow(
                                     input = inputUri,
-                                    output = item.output,
+                                    output = outputUri,
                                     format = format,
                                     originalName = item.displayName,
                                 )
@@ -635,12 +703,13 @@ class DecryptionService : Service() {
                             }
                             if (result is DecryptResult.Success &&
                                 (sniffedInfo?.alreadyDecrypted == true ||
+                                    profile?.alreadyDecrypted == true ||
                                     currentMetadata.alreadyDecrypted)
                             ) {
                                 // Only converted an already-decrypted
                                 // input: say so per item, with the
                                 // format actually written.
-                                if (sniffedInfo != null) {
+                                if (sniffedInfo != null || profile != null) {
                                     currentMetadata =
                                         currentMetadata.copy(alreadyDecrypted = true)
                                 }
@@ -681,23 +750,6 @@ class DecryptionService : Service() {
                             LogStream.append("ERR: $err")
                             publish()
                             DecryptResult.Failure(err)
-                        } else if (sniffedInfo != null &&
-                            ndsFormat.isNoOp(
-                                sniffedInfo,
-                                inputExtensionOf(item.displayName),
-                            )
-                        ) {
-                            // Already decrypted and the requested
-                            // output is the input's own format
-                            // untrimmed: write nothing. The empty
-                            // prep-created output is taken back by
-                            // the non-Success cleanup below, like
-                            // every other result that wrote nothing.
-                            val line = "Already decrypted, nothing to do."
-                            addLog(line)
-                            LogStream.append(line)
-                            publish()
-                            DecryptResult.AlreadyDecrypted
                         } else if (ignoreLowSpace) {
                             val msg = "space preflight skipped: user continued past the low-space warning"
                             android.util.Log.w(TAG, msg)
@@ -885,8 +937,9 @@ class DecryptionService : Service() {
     // shouldDeleteBatchOutput). A delete that fails is only a
     // leftover empty/partial file; never let it fail the job.
     private fun deleteOutput(item: BatchItem) {
+        val out = item.output ?: return
         runCatching {
-            DocumentFile.fromSingleUri(this, item.output)?.delete()
+            DocumentFile.fromSingleUri(this, out)?.delete()
         }.onFailure { android.util.Log.e(TAG, "failed to delete output for ${item.displayName}", it) }
     }
 
@@ -1053,7 +1106,12 @@ enum class BatchStart {
 
 data class BatchItem(
     val source: BatchSource,
-    val output: Uri,
+    // Null only for a prep-decided already-decrypted no-op: prep
+    // created no output file for such an item, and the service
+    // records it skipped without extracting, charging space or
+    // running the engine. Every other item carries the
+    // prep/picker-created output the engine writes.
+    val output: Uri?,
     val displayName: String,
     // -1 when the provider reported no input size (unknown): the
     // space charges then read Unknown and proceed, instead of

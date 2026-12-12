@@ -54,6 +54,28 @@ class BatchLogTest {
     }
 
     @Test
+    fun alreadyDecryptedCountsSkippedWithItsReasonLine() {
+        // A mixed batch: an encrypted item decrypts, an
+        // already-decrypted same-type item is skipped (not
+        // failed), and the summary counts it skipped with its
+        // per-item reason line, in batch order.
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 10)
+        log.beginItem(0, 3, "enc.cia")
+        log.beginItem(1, 3, "dec.nds")
+        log.beginItem(2, 3, "bad.cia")
+        val results = listOf(
+            BatchResult("enc.cia", DecryptResult.Success),
+            BatchResult("dec.nds", DecryptResult.AlreadyDecrypted),
+            BatchResult("bad.cia", DecryptResult.Failure("boom")),
+        )
+        val summary = log.finish(results, { ok, skipped, failed -> "ok=$ok skipped=$skipped failed=$failed" })
+        assertEquals(
+            listOf("", "ok=1 skipped=1 failed=1", "dec.nds: already decrypted", "bad.cia: boom"),
+            summary,
+        )
+    }
+
+    @Test
     fun evictionDropsOldestBodyLineOnlyOnceFull() {
         val log = BatchLog(listOf("H"), maxLinesPerItem = 3)
         log.beginItem(0, 2, "a")

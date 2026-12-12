@@ -7,6 +7,7 @@ import android.util.Log
 import io.github.cia3ds.BuildConfig
 import io.github.cia3ds.seed.SeedFetcher
 import io.github.cia3ds.util.LogStream
+import io.github.cia3ds.util.inputExtensionOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -56,6 +57,8 @@ class Cia3ds private constructor(private val appCtx: Context) {
         tmpDir: String,
         sniffCancel: NativeSniffCancelCallback,
     ): NdsInfoResult?
+
+    private external fun nativeCiaProfile(inFd: Int): CiaProfileResult?
 
     private external fun nativeIsTwlCia(prefix: ByteArray): Int
 
@@ -295,6 +298,47 @@ class Cia3ds private constructor(private val appCtx: Context) {
         }
     }
 
+    // The 3DS counterpart of ndsInfo: the header-only profile the
+    // already-decrypted decision needs (kind, decrypted state and
+    // whether the container is an NCSD image), from pread-only
+    // header reads -- no staging copy, no ctrtool run and no seed
+    // fetch, unlike preview. Null when the sniff cannot settle
+    // (a pipe fd cannot be pread, the file is not a CIA/NCSD, or
+    // the native call failed): callers then fall through to the
+    // engine, whose own sniff settles the same question. A TWL
+    // CIA settles null here too -- it is an NDS-family input, and
+    // the NDS sniff decides for it. Cancellation propagates, with
+    // the same stale-flag discipline as ndsInfo above.
+    suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
+        try {
+            val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
+                ?: return@withContext null
+            pfd.use { pfd ->
+                nativeJobMutex.lock()
+                try {
+                    runCatching { nativeClearCancel() }
+                    if (currentCoroutineContext().job.isCancelled) {
+                        throw CancellationException()
+                    }
+                } finally {
+                    nativeJobMutex.unlock()
+                }
+                val r = nativeCiaProfile(pfd.fd) ?: return@use null
+                CiaProfile(
+                    titleId = r.titleId,
+                    kind = TitleKind.fromNative(r.kind),
+                    version = r.version,
+                    alreadyDecrypted = r.alreadyDecrypted,
+                    isNcsd = r.isNcsd,
+                )
+            }
+        } catch (t: CancellationException) {
+            throw t
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
     private suspend fun processNds(
         input: Uri,
         output: Uri,
@@ -508,6 +552,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
                     version = r.version,
                     icon = icon,
                     alreadyDecrypted = r.alreadyDecrypted,
+                    isNcsd = r.isNcsd,
                 )
             }
         }.getOrNull()
@@ -576,6 +621,15 @@ class Cia3ds private constructor(private val appCtx: Context) {
         @JvmField var version: String = ""
         @JvmField var iconRgba: ByteArray? = null
         @JvmField var alreadyDecrypted: Boolean = false
+        @JvmField var isNcsd: Boolean = false
+    }
+
+    class CiaProfileResult {
+        @JvmField var titleId: String = ""
+        @JvmField var kind: String = ""
+        @JvmField var version: String = ""
+        @JvmField var alreadyDecrypted: Boolean = false
+        @JvmField var isNcsd: Boolean = false
     }
 
     class NdsInfoResult {
@@ -619,6 +673,20 @@ data class GamePreview(
     val version: String,
     val icon: Bitmap?,
     val alreadyDecrypted: Boolean = false,
+    // The sniffed container is an NCSD image (.3ds/.cci), as
+    // opposed to a CIA: half of the already-decrypted same-type
+    // decision (see OutputFormat.isNoOp).
+    val isNcsd: Boolean = false,
+)
+
+// The header-only 3DS profile ciaProfile settles: the same fields
+// preview carries for the decision, without the icon/name work.
+data class CiaProfile(
+    val titleId: String = "",
+    val kind: TitleKind = TitleKind.Unknown,
+    val version: String = "",
+    val alreadyDecrypted: Boolean = false,
+    val isNcsd: Boolean = false,
 )
 
 fun interface NativeProgressCallback {
@@ -724,7 +792,26 @@ sealed interface DecryptUpdate {
 enum class OutputFormat(val extension: String, val useNcsdRebuild: Boolean) {
     Cia("cia", false),
     Cci("cci", true),
-    ThreeDs("3ds", true),
+    ThreeDs("3ds", true);
+
+    // The 3DS twin of NdsOutputFormat.isNoOp: true when this
+    // format would only reproduce the input container -- the
+    // input is already decrypted and the container this format
+    // produces is the container the input already is. Mirrors
+    // the native produced_is_ncsd rule (cia3ds_jni.cpp) exactly:
+    // an NCSD is produced for a rebuild format when the input
+    // already is an NCSD or the title is a Game, and a CIA
+    // otherwise (a non-Game title asked for CCI/3DS is rebuilt
+    // as a CIA, so its same-type exit is CIA -> CCI/3DS too).
+    // .cci and .3ds are the same NCSD container here -- both
+    // rebuild formats carry useNcsdRebuild and the native side
+    // writes the same image for either name -- so either one
+    // against an NCSD input is a no-op.
+    fun isNoOp(inputIsNcsd: Boolean, kind: TitleKind, alreadyDecrypted: Boolean): Boolean {
+        if (!alreadyDecrypted) return false
+        val producedIsNcsd = useNcsdRebuild && (inputIsNcsd || kind == TitleKind.Game)
+        return producedIsNcsd == inputIsNcsd
+    }
 }
 
 enum class NdsFamily(val display: String) {
@@ -892,4 +979,32 @@ enum class NdsOutputFormat(val extension: String, val trimmed: Boolean) {
             (Cia3ds.NDS_OP_SECURE_DECRYPT or Cia3ds.NDS_OP_MODCRYPT_DECRYPT)
         return decryptOps == 0 && (!trimmed || !info.trimAvailable)
     }
+}
+
+// The one already-decrypted decision, shared by batch prep (no
+// output file is created for a no-op item), the service (no
+// extraction beyond the deciding sniff, no space charge and no
+// engine run), the single-file UI (no output picker for a no-op)
+// and the pick-time space preflights (a no-op charges nothing):
+// processing this input into the requested formats would only
+// reproduce the input. An NDS verdict decides from its carried
+// info (null info -- a prefix-settled verdict -- decides
+// nothing); a NotNds verdict decides from the 3DS profile when
+// one has been sniffed (null profile decides nothing, and the
+// service's authoritative sniff gets the last word). Anything
+// undecidable returns false and runs, exactly as before.
+fun alreadyDecryptedNoOp(
+    verdict: NdsVerdict,
+    inputName: String,
+    format: OutputFormat,
+    ndsFormat: NdsOutputFormat,
+    profile: CiaProfile?,
+): Boolean = when (verdict) {
+    is NdsVerdict.Nds -> verdict.info?.let { info ->
+        ndsFormat.isNoOp(info, inputExtensionOf(inputName))
+    } ?: false
+    NdsVerdict.NotNds -> profile?.let { p ->
+        format.isNoOp(p.isNcsd, p.kind, p.alreadyDecrypted)
+    } ?: false
+    NdsVerdict.Unknown -> false
 }

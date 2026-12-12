@@ -11,6 +11,7 @@ import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
+import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.isCiaName
@@ -197,8 +198,11 @@ private fun createBatchOutputFile(
 
 // Batch prep for a picked zip or a multi-pick of direct files:
 // creates the (still empty) output file per entry in the chosen
-// folder, named from the entry's settled verdict, and hands the
-// service one BatchItem per created file. The service later
+// folder -- except an entry the settled verdict (and, for a
+// direct file, its sniffed 3DS profile) already decides is an
+// already-decrypted no-op, which gets no file and a null
+// output -- named from the entry's settled verdict, and hands
+// the service one BatchItem per entry. The service later
 // extracts each zip entry (extractZipEntryToTemp, the same
 // extraction the settling sniff uses) and dispatches on the
 // carried info when the verdict has one, sniffing its own temp
@@ -292,6 +296,30 @@ suspend fun buildBatchItemsForZip(
                     continue
                 }
             }
+            // An entry the settled verdict already decides is an
+            // already-decrypted no-op (same container, and for
+            // NDS no trim the input cannot take) gets no output
+            // file at all: the item rides along with a null
+            // output and the service records it skipped without
+            // extracting, charging space or running the engine.
+            // An entry the verdict cannot decide (a prefix-only
+            // NDS verdict carries no info, a 3DS entry carries no
+            // profile) still pays its one extraction in the
+            // service, whose sniff decides then.
+            if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, null)) {
+                out.add(
+                    BatchItem(
+                        source = BatchSource.ZipEntry(zipUri, entryName, entry.index),
+                        output = null,
+                        displayName = "$zipName / $entryFileName",
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entryName.isCiaName(),
+                        isThreeDsRom = entryName.isThreeDsRomName(),
+                    )
+                )
+                continue
+            }
             val outFile = createBatchOutputFile(
                 targetDir = targetDir,
                 baseName = baseName,
@@ -314,6 +342,12 @@ suspend fun buildBatchItemsForZip(
                     isThreeDsRom = entryName.isThreeDsRomName(),
                 )
             )
+        }
+        // A grouped folder created here that took no file (every
+        // entry unsettled or a decided no-op) must not be left
+        // empty in the destination: nothing was written into it.
+        if (createdFiles.isEmpty()) {
+            createdDir?.let { runCatching { it.delete() } }
         }
         return out
     } catch (t: Throwable) {
@@ -370,6 +404,37 @@ suspend fun buildBatchItemsForDirect(
                     continue
                 }
             }
+            // The direct twin of the zip prep decision: an
+            // already-decrypted no-op gets no output file. An NDS
+            // verdict decides from its carried info; a 3DS
+            // verdict needs the header-only profile, sniffed here
+            // (preads only -- a pipe input settles nothing and
+            // keeps its output file, for the service's sniff to
+            // decide on the staged copy).
+            val profile = if (verdict == NdsVerdict.NotNds) {
+                try {
+                    Cia3ds.get(ctx).ciaProfile(entry.uri)
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    null
+                }
+            } else {
+                null
+            }
+            if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
+                out.add(
+                    BatchItem(
+                        source = BatchSource.Direct(entry.uri),
+                        output = null,
+                        displayName = entry.name,
+                        inputSizeBytes = entry.size,
+                        verdict = verdict,
+                        isCia = entry.name.isCiaName(),
+                        isThreeDsRom = entry.name.isThreeDsRomName(),
+                    )
+                )
+                continue
+            }
             val outFile = createBatchOutputFile(
                 targetDir = outDir,
                 baseName = baseName,
@@ -406,7 +471,10 @@ suspend fun buildBatchItemsForDirect(
 // deletes are binder calls, so callers dispatch it on IO.
 fun deleteBatchOutputs(ctx: Context, items: List<BatchItem>) {
     items.forEach { item ->
-        runCatching { DocumentFile.fromSingleUri(ctx, item.output)?.delete() }
+        // A decided no-op item has no output to take back.
+        item.output?.let { out ->
+            runCatching { DocumentFile.fromSingleUri(ctx, out)?.delete() }
+        }
     }
 }
 

@@ -88,6 +88,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.CiaProfile
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.GamePreview
@@ -97,6 +98,7 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.OutputFormat
 import io.github.cia3ds.jni.TitleKind
+import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.service.BatchItem
 import io.github.cia3ds.service.BatchLog
@@ -529,6 +531,52 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
 
     fun isNds(): Boolean = effectiveNdsVerdict() is NdsVerdict.Nds
 
+    // The single-file already-decrypted decision on what the
+    // pick-time sniff/preview already settled: an NDS verdict
+    // carrying its info decides directly; a 3DS single file
+    // decides from its fetched preview's profile fields. A
+    // single-entry zip's 3DS entry has no preview and decides
+    // nothing here -- the service's sniff decides it after the
+    // extraction that sniff needs. True means starting would
+    // only reproduce the input, so no output picker, space
+    // charge or job runs for it at all.
+    fun singleAlreadyDecryptedNoOp(): Boolean {
+        val name = when (inputMode) {
+            InputMode.Zip -> zipEntries.singleOrNull()?.name
+            else -> singleFileName
+        } ?: return false
+        val profile = if (inputMode == InputMode.SingleFile) {
+            gamePreview?.let { p ->
+                CiaProfile(
+                    titleId = p.titleId,
+                    kind = p.kind,
+                    version = p.version,
+                    alreadyDecrypted = p.alreadyDecrypted,
+                    isNcsd = p.isNcsd,
+                )
+            }
+        } else {
+            null
+        }
+        return alreadyDecryptedNoOp(
+            effectiveNdsVerdict(), name, format, ndsFormat, profile,
+        )
+    }
+
+    // Show a UI-decided skip exactly as a service-decided one
+    // renders: the tertiary AlreadyDecrypted pill, the status
+    // line and the one log line, with no job behind it.
+    fun showAlreadyDecryptedSkip() {
+        resetLog()
+        val line = "Already decrypted, nothing to do."
+        logLines.add(line)
+        mirroredLogSize += 1
+        isRunning = false
+        lastResult = DecryptResult.AlreadyDecrypted
+        metadata = DecryptMetadata()
+        status = appContext.getString(R.string.error_already_decrypted)
+    }
+
     // A single decrypt is a one-item job handed to the foreground
     // service, like a batch: the service owns the extraction (for
     // a single zip entry), any sniff the verdict still needs, the
@@ -545,6 +593,16 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         ndsFormat: NdsOutputFormat,
         ignoreLowSpace: Boolean = false,
     ) {
+        // A decided already-decrypted no-op never starts a job:
+        // show the skip and take back the picker's output. The
+        // tap-time check keeps the picker itself from opening
+        // for the common case; this guards every other entry
+        // (the low-space Continue path included).
+        if (singleAlreadyDecryptedNoOp()) {
+            showAlreadyDecryptedSkip()
+            deleteOutputAsync(outUri)
+            return
+        }
         // As in startBatch: the bound service is checked before
         // anything is handed to it. The start button is disabled
         // until bound (canStart); this also covers the low-space
@@ -642,7 +700,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 )
                 lastResult = null
                 status = appContext.getString(R.string.error_generic, msg)
-                deleteOutputAsync(item.output)
+                item.output?.let { deleteOutputAsync(it) }
             }
         }
     }
@@ -944,6 +1002,28 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 var peakCacheBytes = 0L
                 var peakDestBytes = 0L
                 for (cand in spaceCandidates) {
+                    // A candidate the settled verdict (and, for a
+                    // multi-pick direct file, its cached tile
+                    // preview) already decides is an
+                    // already-decrypted no-op charges nothing:
+                    // prep creates no output for it and the
+                    // service will not run it.
+                    val candProfile = cand.uri?.let { multiPickPreviews[it] }
+                        ?.let { p ->
+                            CiaProfile(
+                                titleId = p.titleId,
+                                kind = p.kind,
+                                version = p.version,
+                                alreadyDecrypted = p.alreadyDecrypted,
+                                isNcsd = p.isNcsd,
+                            )
+                        }
+                    if (alreadyDecryptedNoOp(
+                            cand.verdict, cand.name, format, ndsFormat, candProfile,
+                        )
+                    ) {
+                        continue
+                    }
                     val (entryIsNds, entryIsTwlCia) = spaceFlagsForVerdict(
                         cand.verdict,
                         cand.name.isCiaName(),
@@ -1675,6 +1755,12 @@ fun DecryptScreen(state: DecryptUiState) {
         val startAction: () -> Unit = {
                 if (isBatch) {
                     pickOutputTree.launch(null)
+                } else if (state.singleAlreadyDecryptedNoOp()) {
+                    // Already decrypted and the requested output
+                    // is the input's own type: processing would
+                    // only reproduce the input, so skip entirely
+                    // -- no picker, no space charge, no job.
+                    state.showAlreadyDecryptedSkip()
                 } else {
                     val baseName = when (inputMode) {
                         InputMode.SingleFile -> singleFileName?.substringBeforeLast('.')

@@ -1347,6 +1347,10 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
         if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
     }
+    if (sniffed.is_3ds) {
+        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
+        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
+    }
 
     if (parsed && icon.size() == (size_t)kIconDim * kIconDim * 4) {
         jbyteArray arr = env->NewByteArray((jsize)icon.size());
@@ -1354,6 +1358,60 @@ Java_io_github_cia3ds_jni_Cia3ds_nativePreview(
         jfieldID f = env->GetFieldID(cls, "iconRgba", "[B");
         env->SetObjectField(result, f, arr);
         env->DeleteLocalRef(arr);
+    }
+    return result;
+}
+
+/* The header-only 3DS profile behind the already-decrypted
+ * same-type decision (Kotlin Cia3ds.ciaProfile): the fd sniff
+ * alone -- title, kind, decrypted state, NCSD-or-CIA -- with no
+ * staging copy, ctrtool run or seed fetch, so deciding a skip
+ * never pays for the pipeline it skips. Null when the sniff
+ * cannot settle (a pipe fd cannot be pread, or the file is not
+ * a CIA/NCSD): the caller falls through to the decrypt entry,
+ * whose own sniff settles the same fields. A DSiWare CIA is
+ * null here too: it is an NDS-family input and the NDS sniff
+ * decides for it. Never clears g_cancel, like preview: this
+ * call does not poll it, and clearing would steal a stop
+ * pressed for a job queued on g_process_mutex behind it. */
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_cia3ds_jni_Cia3ds_nativeCiaProfile(
+    JNIEnv *env, jobject /*thiz*/, jint inFd) {
+
+    std::lock_guard<std::mutex> lock(g_process_mutex);
+
+    SniffedMetadata sniffed;
+    if (!sniff_metadata_from_fd(inFd, sniffed) || !sniffed.valid
+        || sniffed.is_twl_cia) {
+        return nullptr;
+    }
+    CiaKind kind = classify_kind(sniffed.title_id);
+
+    jclass cls = env->FindClass("io/github/cia3ds/jni/Cia3ds$CiaProfileResult");
+    if (!cls) return nullptr;
+    jmethodID ctor = env->GetMethodID(cls, "<init>", "()V");
+    jobject result = env->NewObject(cls, ctor);
+    if (!result) return nullptr;
+
+    auto set_string = [&](const char *field, const std::string &val) {
+        jfieldID f = env->GetFieldID(cls, field, "Ljava/lang/String;");
+        if (!f) return;
+        jstring js = env->NewStringUTF(val.c_str());
+        env->SetObjectField(result, f, js);
+        env->DeleteLocalRef(js);
+    };
+    set_string("titleId", sniffed.title_id);
+    set_string("kind", kind_to_suffix(kind));
+    set_string("version",
+               sniffed.title_version.empty() ? std::string("0")
+                                             : sniffed.title_version);
+    if (sniffed.already_decrypted) {
+        jfieldID fa = env->GetFieldID(cls, "alreadyDecrypted", "Z");
+        if (fa) env->SetBooleanField(result, fa, JNI_TRUE);
+    }
+    if (sniffed.is_3ds) {
+        jfieldID fn = env->GetFieldID(cls, "isNcsd", "Z");
+        if (fn) env->SetBooleanField(result, fn, JNI_TRUE);
     }
     return result;
 }
