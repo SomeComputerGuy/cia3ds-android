@@ -233,6 +233,12 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // cached preview instead.
     var singlePreviewFetched by mutableStateOf(false)
     private var singleSniffJob: Job? = null
+    // The zip settle scan (and its single-entry retry) and the
+    // multi-pick settle scan, kept like singleSniffJob so a new
+    // input cancels a superseded scan outright instead of leaving
+    // it extracting/sniffing entries the user has moved on from.
+    private var zipScanJob: Job? = null
+    private var multiPickScanJob: Job? = null
     var zipGrouped by mutableStateOf(false)
     var isRunning by mutableStateOf(false)
     var runningJob by mutableStateOf<Job?>(null)
@@ -491,6 +497,10 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         inputGeneration++
         singleSniffJob?.cancel()
         singleSniffJob = null
+        zipScanJob?.cancel()
+        zipScanJob = null
+        multiPickScanJob?.cancel()
+        multiPickScanJob = null
         singleFileUri = null
         singleFileName = null
         singleFileSize = -1L
@@ -1120,7 +1130,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startZipScan(uri: Uri) {
         val scanGeneration = inputGeneration
         zipScanning = true
-        viewModelScope.launch {
+        zipScanJob?.cancel()
+        zipScanJob = viewModelScope.launch {
             try {
                 val entries = withContext(Dispatchers.IO) { scanSettledZip(appContext, uri) }
                 if (inputGeneration == scanGeneration) {
@@ -1152,7 +1163,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startMultiPickScan(uris: List<Uri>) {
         val scanGeneration = inputGeneration
         multiPickScanning = true
-        viewModelScope.launch {
+        multiPickScanJob?.cancel()
+        multiPickScanJob = viewModelScope.launch {
             try {
                 val (entries, skipped) = withContext(Dispatchers.IO) {
                     // One provider query per Uri for name+size (see
@@ -1318,7 +1330,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val zipUri = pickedZipUri ?: return
         val retryGeneration = inputGeneration
         zipScanning = true
-        viewModelScope.launch {
+        zipScanJob?.cancel()
+        zipScanJob = viewModelScope.launch {
             try {
                 val verdict = withContext(Dispatchers.IO) {
                     settleZipEntryVerdict(appContext, zipUri, entry)
