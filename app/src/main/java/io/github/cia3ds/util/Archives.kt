@@ -37,6 +37,21 @@ const val CIA_PREFIX_BYTES = 16 * 1024
 // first live inside the first 0x160 bytes (native nds_core.h).
 const val NDS_HEADER_PREFIX_BYTES = 0x160
 
+// The most entries one archive scan indexes, whichever reader serves
+// it: past this the whole archive refuses TooManyEntries instead of
+// materialising an unbounded index from an untrusted file. The
+// native core enforces the same cap (maxEntries in archive_core.h);
+// the zip reader enforces it here, so both readers refuse hostile
+// indexes the same way.
+const val MAX_ARCHIVE_ENTRIES = 10000
+
+// Aggregate budget for the prefix bytes one scan retains across all
+// entries (each entry's own keeping is keepBytesFor's): once it is
+// spent, later entries are kept without a prefix and their verdict
+// settles from the extracted entry instead. Without it, 10,000
+// .cia-named entries would hold ~160 MiB of prefixes at pick time.
+const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
+
 // The cache directory every archive temp lives in: extracted-entry
 // temps (one at a time per service item, deleted by their owner)
 // and the staged copy a pipe-backed 7z is scanned/extracted from
@@ -208,7 +223,7 @@ suspend fun scanArchive(ctx: Context, uri: Uri, archiveName: String?): ArchiveSc
     }
     return try {
         when (detectArchiveKind(head, archiveName)) {
-            ArchiveKind.Zip -> scanZipArchive(ctx, uri)
+            ArchiveKind.Zip -> scanZipArchive(ctx, uri, archiveName)
             ArchiveKind.Native -> scanNativeArchive(ctx, uri, archiveName)
             null -> ArchiveScan.Refused(ArchiveRefusal.Unsupported)
         }
