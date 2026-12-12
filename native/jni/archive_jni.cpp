@@ -157,36 +157,72 @@ jobject make_scan_result(JNIEnv *env, const ArchiveScanOutcome &outcome) {
         }
         std::vector<jlong> sizeValues;
         sizeValues.reserve(outcome.entries.size());
-        for (size_t i = 0; i < outcome.entries.size(); i++) {
+        /* All-or-nothing, like the array bailout above: any
+         * per-element allocation or Set* failure deletes the
+         * arrays and the result instead of leaving a null hole
+         * (or a pending exception) in an OK result. */
+        bool filled = true;
+        for (size_t i = 0; i < outcome.entries.size() && filled; i++) {
             const ArchiveEntryInfo &entry = outcome.entries[i];
             auto put_bytes = [&](jobjectArray arr, const std::string &bytes) {
                 jbyteArray item = env->NewByteArray((jsize)bytes.size());
-                if (item != nullptr) {
-                    if (!bytes.empty())
-                        env->SetByteArrayRegion(item, 0, (jsize)bytes.size(),
-                                                (const jbyte *)bytes.data());
-                    env->SetObjectArrayElement(arr, (jsize)i, item);
-                    env->DeleteLocalRef(item);
-                } else if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
+                if (item == nullptr) {
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    return false;
                 }
+                bool failed = false;
+                if (!bytes.empty()) {
+                    env->SetByteArrayRegion(item, 0, (jsize)bytes.size(),
+                                            (const jbyte *)bytes.data());
+                    failed = env->ExceptionCheck() == JNI_TRUE;
+                }
+                if (!failed) {
+                    env->SetObjectArrayElement(arr, (jsize)i, item);
+                    failed = env->ExceptionCheck() == JNI_TRUE;
+                }
+                env->DeleteLocalRef(item);
+                if (failed) env->ExceptionClear();
+                return !failed;
             };
-            put_bytes(names, entry.name);
-            if (entry.hasPrefix) {
-                put_bytes(prefixes,
-                          entry.prefix.empty()
-                              ? std::string()
-                              : std::string((const char *)entry.prefix.data(),
-                                            entry.prefix.size()));
+            filled = put_bytes(names, entry.name);
+            if (filled && entry.hasPrefix) {
+                filled = put_bytes(prefixes,
+                                   entry.prefix.empty()
+                                       ? std::string()
+                                       : std::string((const char *)entry.prefix.data(),
+                                                     entry.prefix.size()));
             }
-            sizeValues.push_back((jlong)entry.size);
+            if (filled) sizeValues.push_back((jlong)entry.size);
         }
-        if (count > 0) {
+        if (filled && count > 0) {
             env->SetLongArrayRegion(sizes, 0, count, sizeValues.data());
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                filled = false;
+            }
+        }
+        if (!filled) {
+            env->DeleteLocalRef(names);
+            env->DeleteLocalRef(prefixes);
+            env->DeleteLocalRef(sizes);
+            env->DeleteLocalRef(byteArrayCls);
+            env->DeleteLocalRef(result);
+            env->DeleteLocalRef(cls);
+            return nullptr;
         }
         env->SetObjectField(result, fNames, names);
         env->SetObjectField(result, fPrefixes, prefixes);
         env->SetObjectField(result, fSizes, sizes);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(names);
+            env->DeleteLocalRef(prefixes);
+            env->DeleteLocalRef(sizes);
+            env->DeleteLocalRef(byteArrayCls);
+            env->DeleteLocalRef(result);
+            env->DeleteLocalRef(cls);
+            return nullptr;
+        }
         env->DeleteLocalRef(names);
         env->DeleteLocalRef(prefixes);
         env->DeleteLocalRef(sizes);

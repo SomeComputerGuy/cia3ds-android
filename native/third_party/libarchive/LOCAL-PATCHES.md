@@ -17,8 +17,8 @@ declared in archive_config.h): RAM/4, capped at 512 MiB on
 
 Upstream starts the LZMA/LZMA2 raw decoder with no memory limit
 at all, and 7-Zip allows dictionaries up to 1536 MiB, so a small
-hostile .7z could force a multi-gigabyte allocation. Two hunks in
-`init_decompression()`:
+hostile .7z could force a multi-gigabyte allocation. Hunks in
+`init_decompression()`, plus one in `setup_decode_folder()`:
 
 - After `lzma_properties_decode()`, the decoded `dict_size` is
   clamped to the folder's unpacked size (`zip->
@@ -31,6 +31,11 @@ hostile .7z could force a multi-gigabyte allocation. Two hunks in
 - In the PPMd branch, the declared model size (`msize`) is
   refused with the same error text when it exceeds the limit,
   before `Ppmd7_Alloc()` allocates it.
+- In `setup_decode_folder()`, each BCJ2 sub-stream buffer is
+  refused with the same error text before its `malloc()` when
+  the sub-streams allocated so far plus this one's declared
+  unpack size exceed the limit (all three buffers are live at
+  once, so the check is cumulative, not per-buffer).
 
 ## xz/lzma filter: memlimit (archive_read_support_filter_xz.c)
 

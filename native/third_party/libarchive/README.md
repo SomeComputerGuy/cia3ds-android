@@ -12,9 +12,11 @@ control). Exceptions in this tree: the BLAKE2 files
 (`archive_blake2.h`, `archive_blake2_impl.h`, `archive_blake2s_ref.c`,
 `archive_blake2sp_ref.c`) are triple-licensed CC0/OpenSSL/Apache-2.0,
 the PPMd7 files (`archive_ppmd7.c`, `archive_ppmd7_private.h`,
-`archive_ppmd_private.h`) are public domain, and the BCJ converters
+`archive_ppmd_private.h`) are public domain, the BCJ converters
 embedded in `archive_read_support_format_7zip.c` carry public-domain
-and 0BSD notices (see that file).
+and 0BSD notices (see that file), and the file-flags converters at
+the end of `archive_entry.c` carry a UC Regents BSD notice
+(conditions 1, 2 and 4).
 
 ## Files used
 

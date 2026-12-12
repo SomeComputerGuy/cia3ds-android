@@ -621,10 +621,11 @@ ArchiveScanOutcome archive_scan_fd(int fd, const std::string &archiveName,
         bool rawFormat = out.format == "raw";
         ArchiveEntryInfo info;
         info.name = entry_name(entry, rawFormat);
-        if ((int64_t)info.name.size() > 4096) {
-            out.status = ArchiveStatus::CORRUPT; out.message = "entry name too long";
-            return out;
-        }
+        /* Keep only the name's last 4096 bytes, as the Kotlin
+         * sanitiser does with the leaf (util/FileNames.kt): only the
+         * leaf is ever used, and the tail keeps its extension. */
+        if (info.name.size() > 4096)
+            info.name.erase(0, info.name.size() - 4096);
         bool sizeSet = archive_entry_size_is_set(entry) != 0;
         int64_t declared = sizeSet ? (int64_t)archive_entry_size(entry) : -1;
         if (declared >= 0 && (uint64_t)declared > limits.maxEntryBytes) {
@@ -755,19 +756,20 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
         out.status = ArchiveStatus::CORRUPT; out.message = "entry index out of range";
         return out;
     }
+    /* Mirror scan: a declared size over the cap is refused before
+     * a single byte is written, without trusting the caller to have
+     * scanned first. */
+    if (declaredSet && (uint64_t)declared > limits.maxEntryBytes) {
+        out.status = ArchiveStatus::ENTRY_TOO_LARGE;
+        return out;
+    }
 
     CopyOutcome copyOut;
     std::vector<char> chunk(256 * 1024);
-    uint64_t dstAnchor = 0;
-    {
-        struct stat st;
-        if (fstat(outFd, &st) == 0 && S_ISREG(st.st_mode)) {
-            off_t cur = lseek(outFd, 0, SEEK_CUR);
-            if (cur >= 0) dstAnchor = (uint64_t)cur;
-        }
-    }
-    const uint64_t dropStride = uint64_t(64) * 1024 * 1024;
-    uint64_t dropped = 0;
+    /* No destination page-cache drops here: the destination is a
+     * scratch temp the next stage of the same job immediately
+     * re-reads, which is copy_file.h's no-flush case (the input
+     * side still advises behind in FdSource). */
     for (;;) {
         la_ssize_t n = archive_read_data(opened.a, chunk.data(), chunk.size());
         if (n < 0) {
@@ -787,21 +789,15 @@ ArchiveExtractOutcome archive_extract_fd(int fd, int entryIndex, int64_t expecte
             out.status = ArchiveStatus::CORRUPT; out.message = "entry larger than declared";
             out.bytes = copyOut.copied; return out;
         }
+        if (copyOut.copied + (uint64_t)n > limits.maxEntryBytes) {
+            out.status = ArchiveStatus::ENTRY_TOO_LARGE; out.bytes = copyOut.copied; return out;
+        }
         if (!copy_file_detail::write_all(outFd, chunk.data(), (size_t)n,
                                          copyOut)) {
             out.status = ArchiveStatus::IO_ERROR; out.bytes = copyOut.copied; return out;
         }
         if (!poller.poll()) {
             out.status = ArchiveStatus::CANCELLED; out.bytes = copyOut.copied; return out;
-        }
-        if (copyOut.copied - dropped >= dropStride) {
-            uint64_t len = copyOut.copied - dropped;
-            copy_file_detail::drop_cache_behind(outFd, dstAnchor, len);
-            dstAnchor += len;
-            dropped = copyOut.copied;
-        }
-        if (copyOut.copied > limits.maxEntryBytes) {
-            out.status = ArchiveStatus::ENTRY_TOO_LARGE; out.bytes = copyOut.copied; return out;
         }
     }
     out.bytes = copyOut.copied;
