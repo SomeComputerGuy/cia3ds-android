@@ -64,22 +64,7 @@ fun AboutScreen() {
             // Trimmed here, once, when the load lands -- never in
             // composition, where every recomposition would re-trim
             // the full COPYING text on the main thread.
-            licenses.map { (name, _) -> readLicenseAsset(ctx, name)?.trim() }
-        }
-    }
-    // The vendored third-party texts ship as the same generated assets
-    // (see app/build.gradle.kts), loaded the same way only while the
-    // section is shown. Null map: still loading; a null entry: that
-    // asset could not be read.
-    val thirdPartyLicenseTexts = produceState<Map<Int, String?>?>(null, fullLicenseShown) {
-        if (!fullLicenseShown) {
-            value = null
-            return@produceState
-        }
-        value = withContext(Dispatchers.IO) {
-            thirdPartyLicenseAssets.associate { (titleRes, asset) ->
-                titleRes to readLicenseAsset(ctx, asset)?.trim()
-            }
+            licenseAssets.map { (_, asset) -> readLicenseAsset(ctx, asset)?.trim() }
         }
     }
     val scroll = rememberScrollState()
@@ -171,19 +156,11 @@ fun AboutScreen() {
                     // column they would stretch the page by their
                     // full height and lose the reader's place. Only
                     // the capped viewport is shown at once.
-                    licenses.zip(texts ?: List(licenses.size) { null }).forEach { (license, text) ->
-                        LicenseBox(
-                            labelRes = license.second,
-                            text = if (texts == null) "" else text ?: loadFailed,
-                        )
-                    }
-                    val thirdPartyTexts = thirdPartyLicenseTexts.value
-                    for ((titleRes, _) in thirdPartyLicenseAssets) {
-                        key(titleRes) {
-                            val text = thirdPartyTexts?.get(titleRes)
+                    licenseAssets.zip(texts ?: List(licenseAssets.size) { null }).forEach { (license, text) ->
+                        key(license.first) {
                             LicenseBox(
-                                labelRes = titleRes,
-                                text = if (thirdPartyTexts != null) text ?: loadFailed else "",
+                                labelRes = license.first,
+                                text = if (texts == null) "" else text ?: loadFailed,
                             )
                         }
                     }
@@ -241,12 +218,32 @@ fun AboutScreen() {
     }
 }
 
-// The app's own licence texts, as (asset name, label) pairs: the
-// GPL and MIT texts. The one list drives both the asset load and
-// the boxes, so adding a licence is adding one line here.
-private val licenses = listOf(
-    "COPYING" to R.string.about_license_gpl,
-    "LICENSE" to R.string.about_license_mit,
+// Every licence text shown in the expanded section, as (label,
+// asset name) pairs in display order: the app's own GPL and MIT
+// texts first, then the vendored third-party texts compiled into
+// libcia3ds.so (generated assets, see app/build.gradle.kts).
+// mbedTLS's full Apache text is shown below; ndstool's and libblz's
+// GPL text is the COPYING shown above. The archive decoder libraries
+// (libarchive, liblzma, zstd, bzip2) ride this same list: their
+// LICENSE-* assets are generated beside the Project_CTR ones, and
+// the file-icon-vectors MIT text (the archive tile icons) with them.
+// The one list drives both the asset load and the boxes, so adding a
+// licence is adding one line here.
+private val licenseAssets = listOf(
+    R.string.about_license_gpl to "COPYING",
+    R.string.about_license_mit to "LICENSE",
+    R.string.about_license_project_ctr to "Project_CTR-LICENSE",
+    R.string.about_license_libyaml to "libyaml-LICENSE",
+    R.string.about_license_libfmt to "libfmt-LICENSE",
+    R.string.about_license_libtoolchain to "libtoolchain-LICENSE",
+    R.string.about_license_libnintendo_n3ds to "libnintendo-n3ds-LICENSE",
+    R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
+    R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
+    R.string.about_license_libarchive to "LICENSE-libarchive",
+    R.string.about_license_liblzma to "LICENSE-xz",
+    R.string.about_license_zstd to "LICENSE-zstd",
+    R.string.about_license_bzip2 to "LICENSE-bzip2",
+    R.string.about_license_file_icons to "LICENSE-file-icons",
 )
 
 // One license's label and its height-capped scrolling box. The
@@ -280,25 +277,3 @@ private fun readLicenseAsset(ctx: Context, name: String): String? =
     runCatching {
         ctx.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
     }.getOrNull()
-
-// Heading string resource to generated asset name (app/build.gradle.kts)
-// for every vendored third-party text compiled into libcia3ds.so.
-// mbedTLS's full Apache text is shown below; ndstool's and libblz's
-// GPL text is the COPYING shown above. The archive decoder libraries
-// (libarchive, liblzma, zstd, bzip2) ride this same list: their
-// LICENSE-* assets are generated beside the Project_CTR ones, and
-// the file-icon-vectors MIT text (the archive tile icons) with them.
-private val thirdPartyLicenseAssets = listOf(
-    R.string.about_license_project_ctr to "Project_CTR-LICENSE",
-    R.string.about_license_libyaml to "libyaml-LICENSE",
-    R.string.about_license_libfmt to "libfmt-LICENSE",
-    R.string.about_license_libtoolchain to "libtoolchain-LICENSE",
-    R.string.about_license_libnintendo_n3ds to "libnintendo-n3ds-LICENSE",
-    R.string.about_license_libbroadon_es to "libbroadon-es-LICENSE",
-    R.string.about_license_mbedtls to "mbedTLS-APACHE-2.0",
-    R.string.about_license_libarchive to "LICENSE-libarchive",
-    R.string.about_license_liblzma to "LICENSE-xz",
-    R.string.about_license_zstd to "LICENSE-zstd",
-    R.string.about_license_bzip2 to "LICENSE-bzip2",
-    R.string.about_license_file_icons to "LICENSE-file-icons",
-)

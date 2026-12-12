@@ -253,8 +253,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // of the same pick -- creates a fresh session instead of
     // reusing the closed one (every stage of which refuses as
     // unreadable). A session still owned here is closed when the
-    // pick is replaced/cleared (resetForNewInput) or a new scan
-    // supersedes it. Null between picks and after a hand-off.
+    // pick is replaced/cleared (resetForNewInput). Null between
+    // picks and after a hand-off.
     private var archiveSession: StagedArchiveSession? = null
     // The pick's staged session, created on first use: the scan
     // that starts a pick is its first use, and after a hand-off
@@ -419,6 +419,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // drops its result when the input has since changed.
     var inputGeneration by mutableStateOf(0)
     var preparingBatch by mutableStateOf(false)
+    // The one input-lock rule: while a job (or batch prep) runs, a
+    // space preflight is unconsumed, or an Add files gather is still
+    // collecting its picks, the input cannot change. Every entry
+    // that replaces or appends to the input derives its guard from
+    // this (plus its own scan/sniff window), never re-lists it.
+    val inputLocked: Boolean
+        get() = isRunning || jobRunning || preparingBatch || checkingSpace ||
+            additionalAccepting
     var pendingLowSpace by mutableStateOf<PendingSpaceWarning?>(null)
     // A start the space preflight cleared (or a batch prep that
     // finished) while this coroutine could not call the
@@ -601,16 +609,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
         val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
             batchLogLines.isNotEmpty()
-        val appendedIndex = if (inBatchView) {
+        if (inBatchView) {
             batchLogLines += line
-            batchLogLines.lastIndex
         } else {
             logLines += line
             mirroredLogSize += 1
-            logLines.lastIndex
         }
         LogStream.appendUiLine(appContext, line)
-        if (scrollToEnd && appendedIndex >= 0) {
+        if (scrollToEnd) {
             logFollowing.value = true
         }
     }
@@ -694,10 +700,9 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         previewLoading = false
         // The pending warning names this input's output Uri and
         // its available/needed numbers; a new input must not
-        // inherit either (the incoming-intent path can accept a
-        // file while the dialog is up). The rejection error at the
-        // bottom of the old block goes the same way: every path that
-        // drops the input (tile X, multi-pick removal) drops its error.
+        // inherit either. Every path that drops the input (tile X,
+        // multi-pick removal) drops its error with it
+        // (singleFileError, cleared below).
         // Dropping a single warning (or a pending single start)
         // also takes back the output the picker already created
         // for it: no job will ever write that empty file now.
@@ -842,8 +847,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // must not land as a finished Failure the start pill then
         // shows as a dead "Failed" with no retry. Leave
         // lastResult null and log the refusal, so the pill
-        // stays armed for the same input. (The batch dispatch twin
-        // already worked this way.)
+        // stays armed for the same input.
         val boundService = service ?: run {
             Log.e(TAG, "ERR: decrypt service unavailable")
             val msg = appContext.getString(R.string.error_service_unavailable)
@@ -1119,15 +1123,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // starting one would cancel the running scan and its files
         // would never land, and the duplicate check below cannot
         // see files still being scanned. The Add files button is
-        // disabled in both windows; this guard mirrors the full
-        // entry rule at the state layer (the input-switch
-        // predicate plus both scan windows plus a single file's
-        // still-running sniff), for a picker result already in
-        // flight when the window opened. A fresh pick still
-        // replaces the input through resetForNewInput, which
+        // disabled in both windows; this guard is the state-layer
+        // counterpart (inputLocked plus both scan windows plus a
+        // single file's still-running sniff), for a picker result
+        // already in flight when the window opened. A fresh pick
+        // still replaces the input through resetForNewInput, which
         // cancels a running scan deliberately.
-        if (isRunning || jobRunning || preparingBatch || checkingSpace ||
-            multiPickScanning || additionalAccepting ||
+        if (inputLocked || multiPickScanning ||
             (inputMode == InputMode.SingleFile && previewLoading)
         ) return
         additionalAccepting = true
@@ -1535,21 +1537,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     fun startArchiveScan(uri: Uri, archiveName: String?) {
         val scanGeneration = inputGeneration
         archiveScanning = true
-        // A superseded scan is cancelled, not just generation-
-        // dropped: it would otherwise keep staging/settling to
-        // completion beside its replacement (two staged copies,
-        // a spurious NotEnoughSpace between them). The cancelled
-        // scan's own finally is generation-guarded, so it cannot
-        // clear this scan's spinner either.
-        archiveScanJob?.cancel()
-        // This pick's one staged session, fresh for the new pick
-        // (resetForNewInput already closed and dropped any
-        // previous pick's; the close+drop here covers a scan
-        // relaunched without a reset). The sweep inside the scan
-        // job below then takes whatever a process death left
-        // behind.
-        archiveSession?.close()
-        archiveSession = null
         val session = archiveSessionOrCreate()
         archiveScanJob = viewModelScope.launch {
             try {
@@ -1561,7 +1548,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     // sweep alone would leave them eating cache
                     // across picks that never start a job. No job
                     // or prep is live here (the input gates), and
-                    // the previous scan was cancelled above.
+                    // resetForNewInput cancelled any previous scan.
                     sweepArchiveTmpDir(appContext)
                     scanSettledArchive(appContext, uri, archiveName, session)
                 }
@@ -1658,6 +1645,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         Triple(uri, name ?: uri.lastPathSegment ?: "", size)
                     }
                     val split = multiPickSplit(picked.map { it.second })
+                    val supportedSet = split.supportedIndices.toSet()
+                    val skippedArchiveSet = split.skippedArchiveIndices.toSet()
                     val supported = split.supportedIndices.map { index ->
                         val (uri, name, size) = picked[index]
                         val verdict = when (val sniff = sniffDirectNds(appContext, uri)) {
@@ -1668,13 +1657,13 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                         MultiPickEntryInfo(uri, name, size, verdict)
                     }
                     val skippedList = picked.indices
-                        .filter { it !in split.supportedIndices.toSet() }
+                        .filter { it !in supportedSet }
                         .map { index ->
                             MultiPickSkippedInfo(
                                 picked[index].first,
                                 picked[index].second,
                                 picked[index].third,
-                                isArchive = index in split.skippedArchiveIndices.toSet(),
+                                isArchive = index in skippedArchiveSet,
                             )
                         }
                     supported to skippedList
@@ -2157,7 +2146,6 @@ fun DecryptScreen(state: DecryptUiState) {
     var multiPickSkipped by state::multiPickSkipped
     var multiPickScanning by state::multiPickScanning
     var multiPickScanFailed by state::multiPickScanFailed
-    var additionalAccepting by state::additionalAccepting
     val archiveEntryCount = archiveEntries.size
 
     var format by state::format
@@ -2168,8 +2156,6 @@ fun DecryptScreen(state: DecryptUiState) {
     var requestedFormat by state::requestedFormat
     var archiveGrouped by state::archiveGrouped
 
-    var isRunning by state::isRunning
-    var jobRunning by state::jobRunning
     var runningJob by state::runningJob
     var metadata by state::metadata
     var gamePreview by state::gamePreview
@@ -2182,20 +2168,19 @@ fun DecryptScreen(state: DecryptUiState) {
     // never this root, and so never the input tiles below.
     ServiceMirror(service, state)
 
-    // While a job runs (single, batch or batch prep), a space
-    // check runs, or an Add files gather is still collecting its
-    // picks ahead of the append scan, the input cannot change:
-    // the pickers are disabled on this predicate, the start pill
-    // gates on the gather too (canStart), and an incoming VIEW
-    // intent waits pending on it (see the effect at the bottom of
-    // this composable).
-    val inputSwitchDisabled = isRunning || jobRunning || preparingBatch ||
-        state.checkingSpace || state.additionalAccepting
+    // While the input is locked (DecryptUiState.inputLocked: a job
+    // or batch prep runs, a space check runs, or an Add files gather
+    // is still collecting its picks ahead of the append scan), the
+    // input cannot change: the pickers are disabled on this
+    // predicate, the start pill gates on the gather too (canStart),
+    // and an incoming VIEW intent waits pending on it (see the
+    // effect at the bottom of this composable).
+    val inputSwitchDisabled = state.inputLocked
 
     var pendingLowSpace by state::pendingLowSpace
 
     // Tapping the running bottom bar asks first (see the stop
-    // dialog below); the dialog's Stop does the old stop icon's job.
+    // dialog below).
     var showStopDialog by remember { mutableStateOf(false) }
 
     // Measured height (px) of the controls scroll content, recorded
@@ -2373,8 +2358,8 @@ fun DecryptScreen(state: DecryptUiState) {
         val launchAdditionalPicker: () -> Unit = { pickAdditionalFiles.launch(arrayOf("application/octet-stream", "application/x-nintendo-ds-rom", "application/zip", "*/*")) }
         // The left panel's bottom button (see controlsCard): shown
         // whenever a picked file's tile is showing -- a single file
-        // or a multi-pick selection, never an archive (remove the archive to
-        // pick other files, as today) and never while no input is
+        // or a multi-pick selection, never an archive (remove the
+        // archive to pick other files) and never while no input is
         // loaded (the pick button shows then). It follows the same
         // disabled predicate as the pickers, and stays disabled
         // while a scan/sniff for the showing input is still running
@@ -2389,7 +2374,6 @@ fun DecryptScreen(state: DecryptUiState) {
         }
         val inputButtonShowsClearAll = showInputButton && state.hasSuccessfulRun()
         val inputButtonEnabled = !inputSwitchDisabled && !multiPickScanning &&
-            !additionalAccepting &&
             !(inputMode == InputMode.SingleFile && previewLoading)
         val entryVerdicts = when (inputMode) {
             InputMode.Archive -> archiveEntries.map { it.verdict }
@@ -2423,12 +2407,10 @@ fun DecryptScreen(state: DecryptUiState) {
         } && state.effectiveNdsVerdict() == NdsVerdict.Unknown
         val singleDetecting = singleUnsettled && (previewLoading || archiveScanning)
         // A refused archive scan has no entries to convert, so
-        // neither format row applies to it: without this the
-        // non-batch default below showed the 3DS row (and the tile
-        // its "0 files inside" subtitle) under the refusal text.
-        // A completed scan with no supported entries is the same
-        // state -- same tile, same nothing-to-convert text -- so
-        // it earns the same bare tile and no rows either.
+        // neither format row applies to it. A completed scan with
+        // no supported entries is the same state -- same tile, same
+        // nothing-to-convert text -- so it earns the same bare tile
+        // and no rows either.
         val archiveRefused = inputMode == InputMode.Archive && archiveScanRefusal != null
         val archiveEmpty = inputMode == InputMode.Archive && !archiveScanning &&
             archiveScanRefusal == null && archiveEntryCount == 0
@@ -2447,16 +2429,12 @@ fun DecryptScreen(state: DecryptUiState) {
         // Single-entry archives have no separate preview flight:
         // their entries settled in the pick-time scan, which
         // archiveScanning above already gates.
-        val canStart = !isRunning &&
-            !state.checkingSpace &&
+        val canStart = !state.inputLocked &&
             !previewLoading &&
             !singleUnsettled &&
-            !preparingBatch &&
             service != null &&
-            !jobRunning &&
             !archiveScanning &&
             !multiPickScanning &&
-            !state.additionalAccepting &&
             !batchNoSettled &&
             when (inputMode) {
                 InputMode.SingleFile -> singleFileUri != null
@@ -2504,8 +2482,6 @@ fun DecryptScreen(state: DecryptUiState) {
         // button -- never above the tile, so the tile and the
         // format rows keep the top of the block and the messages
         // stay visible however long the scrolling content is.
-        // Conditions and colours are exactly as each line had at
-        // its old place in the scroll content; only the slot moved.
         val pickMessages: @Composable () -> Unit = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 singleFileError?.let { msg ->
@@ -2988,8 +2964,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         // appends to the selection showing above;
                         // once a run on this input succeeded it is
                         // Clear all instead, removing every tile
-                        // (succeeded and failed alike) exactly as
-                        // removing the last input does today.
+                        // (succeeded and failed alike).
                         OutlinedButton(
                             enabled = inputButtonEnabled,
                             onClick = {
@@ -3181,11 +3156,6 @@ fun DecryptScreen(state: DecryptUiState) {
         )
     }
 
-    // The single-file sniff + preview run in the state
-    // (startSingleSniff, launched at install and on retry), not
-    // in an effect here: a settled file must not be re-sniffed
-    // just because this screen left composition and returned.
-
     // The multi-pick tiles' 3DS previews, fetched off the main
     // thread a few at a time and cached per file in state (see
     // loadMultiPickPreviews); keyed on the entry list so a
@@ -3219,9 +3189,7 @@ fun DecryptScreen(state: DecryptUiState) {
         // gather's append). Leave it pending -- this effect re-runs
         // when the job ends and consumes it then; clearing it here
         // would drop the open silently.
-        if (state.isRunning || state.jobRunning || state.preparingBatch ||
-            state.checkingSpace || state.additionalAccepting
-        ) {
+        if (state.inputLocked) {
             return@LaunchedEffect
         }
         // Forward only: the name lookup and install run on
@@ -3271,8 +3239,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
         // never a count guess: a batch whose prep yielded exactly
         // one item must still mirror as a batch (finished summary,
         // no re-armed start pill), and a one-item single job never
-        // as a batch. Counts were the bug: total==1 flipped a
-        // 1-item batch into the single branch on top of batchJob.
+        // as a batch.
         val isBatchJob = when (bs) {
             is BatchState.Running -> bs.isBatch
             is BatchState.Done -> bs.isBatch

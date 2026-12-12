@@ -73,10 +73,10 @@ object LogStream {
     }
 
     // The log Save/Copy should offer: the current job's log when it
-    // exists and is non-empty, else the previous log, else the
-    // current file (which may not exist yet).
+    // exists and is non-empty, else the previous log, else null
+    // (no log yet: neither file holds anything to offer).
     @Synchronized
-    fun readableFile(ctx: Context): File {
+    fun readableFile(ctx: Context): File? {
         // The first Save/Copy read of the process rotates the
         // previous process's log aside before judging which file
         // to offer, so the offer never serves the unrotated
@@ -86,7 +86,7 @@ object LogStream {
         if (cur.exists() && cur.length() > 0) return cur
         val prev = previousFile(ctx)
         if (prev.exists() && prev.length() > 0) return prev
-        return cur
+        return null
     }
 
     // header is the caller's already-built session header (the
@@ -177,7 +177,9 @@ object LogStream {
             return
         }
         runCatching {
-            val f = readableFile(ctx)
+            // No readable log yet: append to the current file,
+            // creating it as the log a later line is saved from.
+            val f = readableFile(ctx) ?: file(ctx)
             f.parentFile?.mkdirs()
             PrintWriter(FileWriter(f, true)).use { it.println(line) }
         }

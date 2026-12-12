@@ -198,13 +198,13 @@ private fun LogMenu(onSaveLog: () -> Unit) {
 
 // The log Save/Copy dropdown. Opening it resolves LogStream's
 // readable file once (the current job's log when it exists and is
-// non-empty, else the previous process's log) to enable the
-// items; Copy then re-resolves that same file when it runs, so
-// recreation while a picker is up (process death, font/locale
-// change) cannot turn a good copy into a false failure. Save
-// launches the picker registered once in DecryptTopBar, above
-// its width branch (onSaveLog), so a recreation that flips the
-// branch while the picker is open still delivers the result;
+// non-empty, else the previous process's log, else none) to enable
+// the items; Copy then re-resolves when it runs, so it copies the
+// log current at the tap rather than the file judged when the menu
+// opened. Save launches the picker registered once in
+// DecryptTopBar, above its width branch (onSaveLog), so a
+// recreation that flips the branch while the picker is open
+// still delivers the result;
 // the save itself re-resolves the log file when the result
 // lands, for the same reason. The items are disabled while
 // there is no log yet, and a failed save or copy is reported
@@ -226,8 +226,7 @@ private fun LogDropdownMenu(
     LaunchedEffect(expanded) {
         if (expanded) {
             logFile = null
-            val f = withContext(Dispatchers.IO) { LogStream.readableFile(ctx) }
-            logFile = if (f.exists() && f.length() > 0) f else null
+            logFile = withContext(Dispatchers.IO) { LogStream.readableFile(ctx) }
         }
     }
     DropdownMenu(expanded = expanded, onDismissRequest = onDismissRequest) {
@@ -247,7 +246,6 @@ private fun LogDropdownMenu(
                 scope.launch {
                     val text = withContext(Dispatchers.IO) {
                         val f = LogStream.readableFile(ctx)
-                            .takeIf { it.exists() && it.length() > 0 }
                         f?.let {
                             runCatching {
                                 java.io.RandomAccessFile(it, "r").use { raf ->
@@ -362,7 +360,6 @@ internal fun DecryptTopBar(onSettings: () -> Unit, onAbout: () -> Unit) {
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val src = LogStream.readableFile(ctx)
-                    .takeIf { it.exists() && it.length() > 0 }
                 val saved = src != null && runCatching {
                     val os = ctx.contentResolver.openOutputStream(uri, "wt")
                         ?: error("no output stream")
