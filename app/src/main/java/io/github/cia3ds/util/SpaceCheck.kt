@@ -42,13 +42,11 @@ const val EXTRA_COPY_MULTIPLIER = 1.0
 // partition is spliced and the partitions as soon as makerom
 // finishes, so neither stacks on top of that peak, and an
 // already-decrypted conversion skips the region pass entirely.
-// Measured with the host driver on real dumps (direct fd, no
-// staging copy) the work dir peaks at 2.0x the input for the
-// makerom rebuilds (1.997x on the 1.2 GB Smash CIA, 1.96x for an
-// already-decrypted conversion; the NCSD streaming rebuild peaks
-// at the same 2.0x direct-fd: same partitions + one partition's
-// regions), so cache 2.0x + destination output 1.0x = 3.0 covers
-// both 3DS cases (plain and NCSD rebuild).
+// Measured on real dumps (direct fd, no staging copy) the work
+// dir peaks at ~2.0x the input for the makerom rebuilds and for
+// the NCSD streaming rebuild alike (the same partitions + one
+// partition's regions), so cache ~2.0x + destination output
+// 1.0x = 3.0 covers both 3DS cases (plain and NCSD rebuild).
 //
 // needsStaging charges the one staged input copy the native side
 // makes -- and retains for the whole job -- whenever it cannot be
@@ -180,8 +178,9 @@ private fun fsidOf(path: String): Long? =
 // is not a filesystem path), so refreshed(uri) re-opens the uri
 // it is handed read-only and StatFs'es the fd through
 // /proc/self/fd, exactly as the initial resolution did. The
-// caller hands it the current item's output uri -- a document
-// prep created and nothing has deleted yet -- never a stored
+// caller hands it the current item's output uri -- its output
+// document, created at the item's start and nothing deleted yet
+// -- never a stored
 // resolution uri: a failed, skipped or cancelled item's output is
 // taken back (deleted), so re-opening an earlier item's output
 // would fail and the stale destination snapshot would silently
@@ -288,9 +287,10 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     // its volume. The application context rides on SpaceVolumes
     // so refreshed() can re-open uris; the uri itself is not
     // stored -- every refresh hands in the current item's output,
-    // because this resolution uri (the first item's output) may
-    // already have been taken back by the time a later item
-    // refreshes.
+    // because this resolution uri (the first checked item's
+    // output) may already have been taken back -- deleted on
+    // its failure, or renamed to its final name on its success --
+    // by the time a later item refreshes.
     val appCtx = ctx.applicationContext
     val destVolume = destinationUri?.let { uri ->
         val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "r") }

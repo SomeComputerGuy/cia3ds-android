@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -161,8 +162,10 @@ class DecryptionService : Service() {
     // caller: Started means the service owns these items from
     // here; Busy
     // and StartFailed are refusals -- no job was started for these
-    // items, so the caller still owns their prep-created outputs
-    // and must take them back and tell the user. The service
+    // items, so the caller still owns any pre-created outputs
+    // (a single-file picker's file; a deferred batch item
+    // created nothing yet) and must take them back and tell the
+    // user. The service
     // publishes the failed Done itself on StartFailed, but does not
     // delete the outputs there: startBatch runs on the caller's
     // (main) thread, each delete is a DocumentsProvider binder
@@ -280,7 +283,7 @@ class DecryptionService : Service() {
             // The cause stays in the log; the Android 15 daily
             // budget has its own path in onTimeout.
             android.util.Log.e(TAG, "startForeground failed", e)
-            // No job will run for these items. The prep-created
+            // No job will run for these items. Any pre-created
             // outputs stay the caller's to take back on this
             // refusal (see the startBatch doc): deleting them here
             // would run provider binder deletes on the caller's
@@ -308,7 +311,7 @@ class DecryptionService : Service() {
         lock.acquire(WAKE_LOCK_TIMEOUT_MS)
         wakeLock = lock
         _state.value = BatchState.Running(
-            0, items.size, "", emptyList(),
+            0, items.size, "",
             requestedFormat = format,
             requestedNdsFormat = ndsFormat,
             isBatch = isBatch,
@@ -349,7 +352,8 @@ class DecryptionService : Service() {
                 val errLine = "ERR: failed to load native engine: ${t.message}"
                 batchLog.append(errLine)
                 // Nothing ran for any item: take back every
-                // prep-created output.
+                // pre-created output (a deferred batch item
+                // created nothing yet, so there is none).
                 items.forEach { deleteOutput(it) }
                 LogStream.start(this@DecryptionService, header)
                 LogStream.append(errLine)
@@ -375,6 +379,17 @@ class DecryptionService : Service() {
             // process died after the scan.)
             sweepArchiveTmpDir(this@DecryptionService, stagedSession.stagedFiles())
             val results = mutableListOf<BatchResult>()
+            // The live output uri of each deferred item whose
+            // file the service has created at its start (index ->
+            // uri: the ".part" name while the item runs, the
+            // reserved final name once renamed on success), and
+            // the reserved final name of each ".part" still
+            // awaiting that rename. A cancel/failure cleanup takes
+            // back the file that actually exists for an item
+            // before its result lands; an item never reached
+            // created nothing, so its entry is absent.
+            val createdOutputUris = mutableMapOf<Int, Uri>()
+            val partOutputNames = mutableMapOf<Int, String>()
             var failed = 0
             // The session header is computed once for this job and
             // shared by the BatchLog and the log file, so the two
@@ -393,7 +408,8 @@ class DecryptionService : Service() {
             // lazily at the first item's first space check and
             // reused by every item and phase: resolving the cache
             // volume is a local StatFs and the destination volume
-            // an fd open on the first item's output, every output
+            // an fd open on the first checked item's just-created
+            // output, every output
             // of this batch lands in the same folder on the same
             // volume. refreshed() at an item's first space check
             // (checkSpace below) re-reads both volumes -- the
@@ -402,8 +418,10 @@ class DecryptionService : Service() {
             // re-opens the current item's output uri and StatFs'es
             // it through its fd. The current item's output, not
             // the resolution-time one: a failed, skipped or
-            // cancelled item's output is taken back (deleted), so
-            // re-opening the first item's output would fail at
+            // cancelled item's output is taken back (deleted) and
+            // a successful ".part" output is renamed, either of
+            // which can invalidate the resolution-time uri, so
+            // re-opening it would fail at
             // every later refresh and keep gating later items on
             // the batch-start destination snapshot. An archive extract
             // refreshes the cache side only (refreshedCache()
@@ -425,8 +443,8 @@ class DecryptionService : Service() {
                     // (O(1), no publish, no second copy anywhere --
                     // BatchResult carries no log copy). publish()
                     // carries no log either: progress, metadata and
-                    // status only, so a tick copies at most the
-                    // finished-results list, never lines. The UI
+                    // status only, never a copy of the results
+                    // list. The UI
                     // mirror pulls new lines from batchLog by
                     // cursor whenever its (conflated) version flow
                     // moves, so a burst of engine lines is one
@@ -449,7 +467,6 @@ class DecryptionService : Service() {
                             index = index,
                             total = items.size,
                             currentName = item.displayName,
-                            finishedSoFar = results.toList(),
                             currentPercent = currentPercent,
                             currentMetadata = currentMetadata,
                             statusMessage = currentStatus,
@@ -526,13 +543,13 @@ class DecryptionService : Service() {
 
                     // The batch's one volume resolution (see the
                     // batch-level spaceVolumes above), taken lazily
-                    // at the first space check from the first item's
+                    // at the first space check from that item's
                     // output: every output of this batch is in the
                     // same folder on the same volume. Later items
                     // refresh both volumes once, at their first
-                    // check, against this item's output (prep-created
-                    // and not yet deleted) -- the previous item's
-                    // output shrank the destination and its temp
+                    // check, against this item's output (created at
+                    // its start and not yet deleted or renamed) --
+                    // the previous item's output shrank the destination and its temp
                     // deletion freed cache again. Only an item with
                     // an output refreshes: a prep-decided no-op or
                     // prep failure never reaches a space check, so
@@ -540,11 +557,11 @@ class DecryptionService : Service() {
                     // item's taken-back output.
                     fun checkSpace(cacheNeededBytes: Long, destNeededBytes: Long): SpaceCheckResult {
                         var volumes = spaceVolumes
-                        val outUri = item.output
+                        val outUri = createdOutputUris[index] ?: item.output
                         if (volumes == null) {
                             volumes = resolveSpaceVolumes(
                                 this@DecryptionService,
-                                items.firstOrNull { it.output != null }?.output,
+                                outUri,
                             )
                             spaceVolumes = volumes
                             spaceVolumesRefreshedForItem = index
@@ -570,8 +587,9 @@ class DecryptionService : Service() {
                         // probe or space charge), and again below
                         // on the authoritative sniff's info/profile
                         // (before the space gate). A skipped item
-                        // writes nothing: its prep-created output,
-                        // if one exists, is taken back by the
+                        // writes nothing: its output created at
+                        // this item's start, if one exists by the
+                        // later decision, is taken back by the
                         // non-Success cleanup like every result
                         // that wrote nothing.
                         fun alreadyDecryptedSkip(): DecryptResult {
@@ -596,7 +614,24 @@ class DecryptionService : Service() {
                             publish()
                             return failure
                         }
-                        val outputUri = item.output ?: return alreadyDecryptedSkip()
+                        // A prep-decided no-op is the one item
+                        // with neither a pre-created output nor a
+                        // reserved (deferred) one: skip it without
+                        // creating anything. A deferred item
+                        // proceeds -- its file is created below,
+                        // after the decisions that can still skip
+                        // it here without one.
+                        if (item.output == null && item.outputName == null) {
+                            return alreadyDecryptedSkip()
+                        }
+                        // The raw input name for the no-op
+                        // decisions below (#6): prep's carried
+                        // name, never re-derived from the
+                        // displayName label (the single-picker
+                        // fallback stays for items built outside
+                        // prep, whose displayName is the picked
+                        // file's own name).
+                        val inputName = item.inputName.ifEmpty { item.displayName }
                         // The item's 3DS profile, carried from prep
                         // or the single-file preview when one was
                         // handed along (Settled, null included): the
@@ -625,12 +660,40 @@ class DecryptionService : Service() {
                             ensureActive()
                         }
                         if (alreadyDecryptedNoOp(
-                                item.verdict, item.displayName, format, ndsFormat,
+                                item.verdict, inputName, format, ndsFormat,
                                 settledProfile,
                             )
                         ) {
                             return alreadyDecryptedSkip()
                         }
+                        // The item's output, now that every
+                        // decision that can skip the item without
+                        // a file has passed: a pre-created single
+                        // output as handed, else the deferred
+                        // batch file created at this item's start
+                        // -- "<resname>.part" where the provider
+                        // supports rename (renamed to the reserved
+                        // name on success, by the completion tail
+                        // below), the reserved name itself where
+                        // it does not. From here at most this one
+                        // file exists unfinished if the process
+                        // dies mid-item.
+                        val outputUri = item.output ?: createDeferredItemOutput(item)
+                            ?.let { (uri, isPart) ->
+                                createdOutputUris[index] = uri
+                                if (isPart) {
+                                    partOutputNames[index] = item.outputName!!
+                                }
+                                uri
+                            }
+                            ?: run {
+                                val err = "could not create output file for ${item.displayName}"
+                                android.util.Log.e(TAG, err)
+                                addLog("ERR: $err")
+                                LogStream.append("ERR: $err")
+                                publish()
+                                return DecryptResult.Failure(err)
+                            }
                         val inputUri: Uri = when (val src = item.source) {
                             is BatchSource.Direct -> src.uri
                             is BatchSource.ArchiveEntry -> {
@@ -837,7 +900,7 @@ class DecryptionService : Service() {
                                 } else {
                                     NdsVerdict.NotNds
                                 },
-                                item.displayName, format, ndsFormat, profile,
+                                inputName, format, ndsFormat, profile,
                             )
                         ) {
                             return alreadyDecryptedSkip()
@@ -1014,21 +1077,56 @@ class DecryptionService : Service() {
                             }
                         }
                     }
-                    val r = try {
+                    var r = try {
                         runItem()
                     } finally {
                         // Each item deletes its own temp here, on
                         // every exit including cancellation.
                         tempFile?.let { runCatching { it.delete() } }
                     }
+                    // A success written under a ".part" name takes
+                    // its reserved final name now: only a renamed
+                    // file is reported (and left in the folder) as
+                    // this item's output. A rename that fails
+                    // fails the item -- recording Success over a
+                    // ".part" the user did not ask for would lose
+                    // the output as surely as deleting it, and
+                    // the non-Success cleanup below takes the
+                    // ".part" back with it.
+                    val partName = partOutputNames[index]
+                    if (r is DecryptResult.Success && partName != null) {
+                        val partUri = createdOutputUris[index]
+                        val renamed = partUri?.let { uri ->
+                            runCatching {
+                                DocumentsContract.renameDocument(
+                                    contentResolver, uri, partName,
+                                )
+                            }.getOrNull()
+                        }
+                        if (renamed != null) {
+                            createdOutputUris[index] = renamed
+                            partOutputNames.remove(index)
+                        } else {
+                            val err = "could not rename completed output to $partName"
+                            android.util.Log.e(TAG, err)
+                            addLog("ERR: $err")
+                            LogStream.append("ERR: $err")
+                            publish()
+                            r = DecryptResult.Failure(err)
+                        }
+                    }
                     if (shouldDeleteBatchOutput(r)) {
-                        // Every non-Success result: the empty
-                        // prep-created output, or the partial data
-                        // an engine Failure wrote into it. A
-                        // correctly named 0-byte (or truncated)
-                        // file must not survive looking like a
-                        // real decrypt.
-                        deleteOutput(item)
+                        // Every non-Success result: the item's
+                        // unfinished output -- a ".part" (or, on a
+                        // provider without rename, the truncated
+                        // final-name file) holding nothing usable,
+                        // whether still empty or the partial data
+                        // an engine Failure wrote. It must not
+                        // survive looking like a real decrypt: a
+                        // ".part" never does, and the final-name
+                        // file is taken back with it.
+                        deleteOutput(item, createdOutputUris.remove(index))
+                        partOutputNames.remove(index)
                     }
                     if (r is DecryptResult.Failure) failed += 1
                     results += BatchResult(item.displayName, r, currentMetadata)
@@ -1047,12 +1145,16 @@ class DecryptionService : Service() {
                 // with stopping=true, so the bar showed
                 // "Stopping…" and offered no start.
                 // Take back the current item's and every unreached
-                // item's prep-created output: the current item may
-                // hold only the empty prep file (or partial engine
-                // data), the rest hold nothing but the empty file.
+                // item's output: the current item may hold only
+                // its just-created ".part" (or partial engine
+                // data in it), the rest hold nothing but a
+                // pre-created single output, if any -- a deferred
+                // item never reached created no file at all.
                 // Items whose result already landed are past the
                 // cut and keep their (successful) outputs.
-                unfinishedItems(items, results.size).forEach { deleteOutput(it) }
+                unfinishedItems(items, results.size).forEachIndexed { off, it ->
+                    deleteOutput(it, createdOutputUris[results.size + off])
+                }
                 // End the item sections first: the cancel lines
                 // below are job-level lines, so they land in the
                 // log's uncapped tail after the last section's
@@ -1087,7 +1189,9 @@ class DecryptionService : Service() {
                 android.util.Log.e(TAG, "batch stopped unexpectedly", t)
                 val failure = DecryptResult.Failure(t.message ?: "unexpected error")
                 val cutOff = unfinishedItems(items, results.size)
-                cutOff.forEach { deleteOutput(it) }
+                cutOff.forEachIndexed { off, it ->
+                    deleteOutput(it, createdOutputUris[results.size + off])
+                }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
                 // End the item sections first, as on the cancel
@@ -1142,8 +1246,11 @@ class DecryptionService : Service() {
                 // The log itself already sits in this job's
                 // BatchLog (read by cursor into the UI mirror);
                 // Cancelled carries the total, isBatch, the cancel
-                // reason and the finished results (here the last
-                // Running tick's), as the body's own cancel path does.
+                // reason and no results here (a job cancelled
+                // before its body ran finished none; a body that
+                // ran and cancelled itself settled Cancelled with
+                // its real results above), as the body's own
+                // cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
                     // A job cancelled before its body ran never
@@ -1170,7 +1277,7 @@ class DecryptionService : Service() {
                         } finally {
                             _state.value = BatchState.Cancelled(
                                 running.total, running.isBatch, cancelReason,
-                                running.finishedSoFar,
+                                emptyList(),
                             )
                             stopForegroundCompat()
                             stopSelf()
@@ -1188,14 +1295,67 @@ class DecryptionService : Service() {
         return BatchStart.Started
     }
 
-    // Take back one item's prep-created output (see
-    // shouldDeleteBatchOutput). A delete that fails is only a
-    // leftover empty/partial file; never let it fail the job.
-    private fun deleteOutput(item: BatchItem) {
-        val out = item.output ?: return
+    // Take back one item's output (see shouldDeleteBatchOutput):
+    // the file the service created at the item's start when one
+    // is handed, else a pre-created output. A delete that fails
+    // is only a leftover unfinished file; never let it fail the
+    // job.
+    private fun deleteOutput(item: BatchItem, createdUri: Uri? = null) {
+        val out = createdUri ?: item.output ?: return
         runCatching {
             DocumentFile.fromSingleUri(this, out)?.delete()
         }.onFailure { android.util.Log.e(TAG, "failed to delete output for ${item.displayName}", it) }
+    }
+
+    // Creates a deferred batch item's output at its start, in the
+    // folder prep reserved its name for: the ".part" name where
+    // the created document supports rename (its caller records
+    // the reserved final name and renames to it on success), else
+    // the reserved final name directly. The rename-support probe
+    // reads the just-created ".part" document's own flags -- the
+    // authoritative word for that document -- and a provider
+    // without rename support takes the probe back unused and gets
+    // the final name instead: its one in-progress file then
+    // carries the finished name, truncated if the process dies
+    // mid-item, where a rename-supporting provider's never does.
+    // Returns the created uri and whether it is the ".part" one,
+    // or null when no file could be created.
+    private fun createDeferredItemOutput(item: BatchItem): Pair<Uri, Boolean>? {
+        val dirUri = item.outputDirUri ?: return null
+        val finalName = item.outputName ?: return null
+        val dir = runCatching { DocumentFile.fromTreeUri(this, dirUri) }.getOrNull()
+            ?: runCatching { DocumentFile.fromSingleUri(this, dirUri) }.getOrNull()
+            ?: return null
+        val part = dir.createFile("application/octet-stream", batchOutputPartName(finalName))
+            ?: return null
+        if (documentSupportsRename(part.uri)) {
+            return part.uri to true
+        }
+        runCatching { part.delete() }
+        val direct = dir.createFile("application/octet-stream", finalName) ?: return null
+        return direct.uri to false
+    }
+
+    // Whether a document's flags carry FLAG_SUPPORTS_RENAME: the
+    // probe behind createDeferredItemOutput. A document that
+    // cannot be queried reads as no rename support -- the caller
+    // then creates the final name directly, which needs no
+    // rename and no probe verdict to be right.
+    private fun documentSupportsRename(documentUri: Uri): Boolean {
+        val flags = try {
+            contentResolver.query(
+                documentUri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null, null, null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            } ?: 0
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            android.util.Log.w(TAG, "rename-support probe failed for $documentUri", t)
+            0
+        }
+        return flags and DocumentsContract.Document.FLAG_SUPPORTS_RENAME != 0
     }
 
     fun cancel(reason: CancelReason = CancelReason.User) {
@@ -1367,7 +1527,7 @@ class DecryptionService : Service() {
 // Busy: a previous job still owns the service, so nothing was
 // started. StartFailed: the service could not enter the
 // foreground; it publishes the failed Done itself. On either
-// refusal the caller still owns the prep-created outputs and
+// refusal the caller still owns any pre-created outputs and
 // must take them back and say so.
 enum class BatchStart {
     Started,
@@ -1377,13 +1537,26 @@ enum class BatchStart {
 
 data class BatchItem(
     val source: BatchSource,
-    // Null only where prep created no output file: a prep-decided
+    // A pre-created output (the single-file picker's file): the
+    // engine writes it directly. Null on a deferred batch item
+    // (outputName/outputDirUri below: the service creates the
+    // file at the item's start), on a prep-decided
     // already-decrypted no-op (the service records it skipped
     // without extracting, charging space or running the engine),
-    // or a prep failure (prepFailure set: the service records it
-    // failed the same way, without running). Every other item
-    // carries the prep/picker-created output the engine writes.
+    // and on a prep failure (prepFailure set: the service records
+    // it failed the same way, without running).
     val output: Uri?,
+    // The output name batch prep reserved for this item and the
+    // folder document uri it lands in, set only on a deferred
+    // batch item (output null with both non-null): the service
+    // creates the file at the item's start -- "<name>.part" on a
+    // provider whose documents support rename, renamed to this
+    // name on success, the name itself otherwise -- so batch prep
+    // creates no file a process death could strand looking
+    // finished. Null on a pre-created single output and on a
+    // no-op/prep-failure item.
+    val outputName: String? = null,
+    val outputDirUri: Uri? = null,
     val displayName: String,
     // -1 when the provider reported no input size (unknown): the
     // space charges then read Unknown and proceed, instead of
@@ -1405,6 +1578,16 @@ data class BatchItem(
     // the service from displayName, which is only a human-readable
     // label.
     val isCia: Boolean = false,
+    // The raw input name (an archive entry's name, a picked
+    // file's name) whose extension decides the already-decrypted
+    // no-op, carried at prep next to isCia: the service never
+    // re-derives an extension from displayName, which for an
+    // archive item is an "archive / entry" label whose derivation
+    // worked only by accident of that label's shape. Empty only
+    // on an item built outside prep (the single-file picker
+    // path), where displayName is that picked file's own name (or
+    // its archive-entry label) and the service falls back to it.
+    val inputName: String = "",
     // The header-only 3DS profile for this item when one has been
     // sniffed (batch prep for a direct file, or the single-file
     // preview), next to the verdict the way NdsInfo rides on it.
@@ -1416,14 +1599,15 @@ data class BatchItem(
     val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
     // A prep-decided failure (its text is the localized prep
     // string for the cause: R.string.archive_prep_file_type_unknown
-    // when the entry's type stayed unknown,
-    // R.string.archive_prep_output_failed when its output file
-    // could not be created, or the settling extraction's plain
-    // refusal text): prep could not hand this entry a real item
-    // -- no output file exists -- so the item rides along with a
-    // null output and this Failure, and the service records it
-    // failed without extracting, charging space or running the
-    // engine. This is what keeps a dropped entry visible: named
+    // when the entry's type stayed unknown, or the settling
+    // extraction's plain refusal text): prep could not hand
+    // this entry a real item -- no output name was reserved --
+    // so the item rides along with a null output and this
+    // Failure, and the service records it failed without
+    // extracting, charging space or running the engine. (An
+    // output the service itself cannot create at the item's
+    // start is this job's own Failure then, not a prepFailure.)
+    // This is what keeps a dropped entry visible: named
     // in its log section, counted in the summary, like any other
     // failed item.
     val prepFailure: DecryptResult.Failure? = null,
@@ -1498,7 +1682,6 @@ sealed interface BatchState {
         val index: Int,
         val total: Int,
         val currentName: String,
-        val finishedSoFar: List<BatchResult>,
         val currentPercent: Int = 0,
         val currentMetadata: DecryptMetadata = DecryptMetadata(),
         val statusMessage: String = "",
@@ -1524,6 +1707,14 @@ sealed interface BatchState {
 
 private fun spacePreflightLogLine(verdict: String, inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight $verdict: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
+
+// The in-progress name a deferred batch output is written under
+// until its success rename to the reserved final name: the suffix
+// is what keeps a file stranded by a process death from looking
+// like a finished decrypt. Internal (not private) beside
+// shouldDeleteBatchOutput in BatchPrep, so the naming rule is
+// unit-testable with the other batch policies.
+internal fun batchOutputPartName(finalName: String): String = "$finalName.part"
 
 // Bounds a leaked wake lock; job completion releases it long
 // before this in every realistic batch.

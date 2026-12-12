@@ -915,21 +915,19 @@ data class NdsInfo(
     val isTwlCia: Boolean = false,
     val icon: Bitmap? = null,
 ) {
-    // Every area the sniff can judge is already decrypted (or has
-    // no area to decrypt) and at least one area actually is
-    // decrypted: the secure area is decrypted or absent, and a
-    // DSi family's modcrypt areas are absent. Modcrypt Decrypted
-    // does not count as done: that state exists only with header
-    // 0x1C bit1 still set over plain areas, which bit-keyed
-    // readers would re-encrypt; opsFor requests the modcrypt op
-    // for it so the flag gets cleared (the output then re-sniffs
-    // modcrypt None, which does count). An unknown anywhere
-    // applicable is no finding of decrypted, and a ROM with no
-    // decryptable area at all (homebrew) does not count either.
+    // The secure area is decrypted and, for a DSi family, its
+    // modcrypt areas are absent. Modcrypt Decrypted does not
+    // count as done: that state exists only with header 0x1C bit1
+    // still set over plain areas, which bit-keyed readers would
+    // re-encrypt; opsFor requests the modcrypt op for it so the
+    // flag gets cleared (the output then re-sniffs modcrypt None,
+    // which does count). An unknown anywhere applicable is no
+    // finding of decrypted, and a DSi ROM with no secure area and
+    // no modcrypt areas is treated like homebrew -- not "already
+    // decrypted": it has no decryptable area at all.
     val alreadyDecrypted: Boolean
-        get() = (secure == NdsAreaState.Decrypted || secure == NdsAreaState.None) &&
-            (!family.isDsi || modcrypt == NdsAreaState.None) &&
-            (secure == NdsAreaState.Decrypted || modcrypt == NdsAreaState.Decrypted)
+        get() = secure == NdsAreaState.Decrypted &&
+            (!family.isDsi || modcrypt == NdsAreaState.None)
 
     companion object {
         fun fromNative(raw: String?): NdsInfo? {
