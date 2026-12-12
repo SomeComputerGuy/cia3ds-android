@@ -56,6 +56,13 @@ class DecryptionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var batchJob: Job? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    // Why the current job is being cancelled, set by cancel()
+    // before the job is signalled: the completion paths publish
+    // it on BatchState.Cancelled so the UI can tell a user stop
+    // from the Android 15 foreground-time-limit stop instead of
+    // reporting both as "cancelled by user". Reset per job in
+    // startBatch.
+    @Volatile private var cancelReason: CancelReason = CancelReason.User
 
     override fun onBind(intent: Intent?): IBinder = LocalBinder()
 
@@ -103,7 +110,7 @@ class DecryptionService : Service() {
         super.onTimeout(startId, type)
         android.util.Log.w(TAG, "dataSync time limit reached; cancelling job")
         LogStream.append("${getString(R.string.error_fg_limit)}; cancelling job")
-        cancel()
+        cancel(CancelReason.ForegroundTimeLimit)
         stopForegroundCompat()
         stopSelf(startId)
     }
@@ -141,7 +148,21 @@ class DecryptionService : Service() {
     // refusal (on IO). Returning Unit here would drop the request
     // silently: the caller could neither clean up nor say
     // anything.
-    fun startBatch(items: List<BatchItem>, format: OutputFormat, ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds): BatchStart {
+    // isBatch is the dispatcher's own classification (a batch whose
+    // prep yielded one item is still a batch): it rides on every
+    // BatchState this job publishes, so the UI never has to guess
+    // single-vs-batch from item counts. ignoreLowSpace is the
+    // single job's low-space Continue: the user was already warned
+    // by the preflight and chose to start anyway, so the per-item
+    // space checks below must not refuse the same job again.
+    fun startBatch(
+        items: List<BatchItem>,
+        format: OutputFormat,
+        ndsFormat: NdsOutputFormat = NdsOutputFormat.Nds,
+        isBatch: Boolean,
+        ignoreLowSpace: Boolean = false,
+    ): BatchStart {
+        cancelReason = CancelReason.User
         // The single view's format/trim fallback notices, per
         // item, shared by every settle summary below: a batch
         // success saved as .cia instead of the requested rebuild
@@ -193,7 +214,7 @@ class DecryptionService : Service() {
                 LogStream.stop()
             }
             _batchLog.value = batchLog
-            _state.value = BatchState.Done(results, format, ndsFormat)
+            _state.value = BatchState.Done(results, format, ndsFormat, isBatch)
             stopForegroundCompat()
             if (notify) postDoneNotification(results)
             stopSelf()
@@ -250,6 +271,7 @@ class DecryptionService : Service() {
             0, items.size, "", emptyList(),
             requestedFormat = format,
             requestedNdsFormat = ndsFormat,
+            isBatch = isBatch,
         )
         // Items whose result has landed, counted outside the job
         // body so the completion backstop below can tell (for a
@@ -355,6 +377,7 @@ class DecryptionService : Service() {
                             statusMessage = currentStatus,
                             requestedFormat = format,
                             requestedNdsFormat = ndsFormat,
+                            isBatch = isBatch,
                         )
                     }
                     publish()
@@ -446,10 +469,17 @@ class DecryptionService : Service() {
                                 // failure.
                                 val (preExtractCacheBytes, preExtractDestBytes) =
                                     spaceCharge(item.verdict, zipTemp = true)
-                                val preExtractLow = checkSpace(
-                                    preExtractCacheBytes,
-                                    preExtractDestBytes,
-                                ) as? SpaceCheckResult.Low
+                                // A low-space Continue already warned
+                                // the user: do not refuse the same
+                                // charge again here.
+                                val preExtractLow = if (ignoreLowSpace) {
+                                    null
+                                } else {
+                                    checkSpace(
+                                        preExtractCacheBytes,
+                                        preExtractDestBytes,
+                                    ) as? SpaceCheckResult.Low
+                                }
                                 if (preExtractLow != null) {
                                     return lowSpaceFailure(
                                         preExtractLow.needed,
@@ -527,7 +557,7 @@ class DecryptionService : Service() {
                         // engine itself.
                         var preSniffCharge: Pair<Long, Long>? = null
                         var preSniffResult: SpaceCheckResult? = null
-                        if (item.verdict != NdsVerdict.NotNds) {
+                        if (!ignoreLowSpace && item.verdict != NdsVerdict.NotNds) {
                             val charge = spaceCharge(
                                 item.verdict,
                                 needsStaging = itemNeedsStaging,
@@ -668,6 +698,12 @@ class DecryptionService : Service() {
                             LogStream.append(line)
                             publish()
                             DecryptResult.AlreadyDecrypted
+                        } else if (ignoreLowSpace) {
+                            val msg = "space preflight skipped: user continued past the low-space warning"
+                            android.util.Log.w(TAG, msg)
+                            addLog(msg)
+                            LogStream.append(msg)
+                            runEngineCancellable()
                         } else when (val space =
                             // Reuse the pre-sniff verdict when the
                             // sniffed charge is the pair already
@@ -728,10 +764,15 @@ class DecryptionService : Service() {
                 // Items whose result already landed are past the
                 // cut and keep their (successful) outputs.
                 unfinishedItems(items, results.size).forEach { deleteOutput(it) }
+                if (cancelReason == CancelReason.ForegroundTimeLimit) {
+                    val limitLine = getString(R.string.error_fg_limit)
+                    batchLog.append(limitLine)
+                    LogStream.append(limitLine)
+                }
                 batchLog.append("== batch cancelled ==")
                 LogStream.append("== batch cancelled ==")
                 LogStream.stop()
-                _state.value = BatchState.Cancelled(items.size)
+                _state.value = BatchState.Cancelled(items.size, isBatch, cancelReason)
                 stopForegroundCompat()
                 throw e
             } catch (t: Throwable) {
@@ -796,8 +837,8 @@ class DecryptionService : Service() {
             if (batchJob === job) {
                 // The log itself already sits in this job's
                 // BatchLog (read by cursor into the UI mirror);
-                // Cancelled carries only the total, as the body's
-                // own cancel path does.
+                // Cancelled carries the total, isBatch and the
+                // cancel reason, as the body's own cancel path does.
                 val running = _state.value as? BatchState.Running
                 if (running != null) {
                     // A job cancelled before its body ran never
@@ -823,7 +864,7 @@ class DecryptionService : Service() {
                             }
                         } finally {
                             _state.value =
-                                BatchState.Cancelled(running.total)
+                                BatchState.Cancelled(running.total, running.isBatch, cancelReason)
                             stopForegroundCompat()
                             stopSelf()
                             if (batchJob === job) batchJob = null
@@ -849,7 +890,10 @@ class DecryptionService : Service() {
         }.onFailure { android.util.Log.e(TAG, "failed to delete output for ${item.displayName}", it) }
     }
 
-    fun cancel() {
+    fun cancel(reason: CancelReason = CancelReason.User) {
+        // Record why before signalling: the job's completion path
+        // reads it when it publishes BatchState.Cancelled.
+        cancelReason = reason
         // Signal only. The batch job observes the cancellation at
         // its next step (or finishes its native call, which polls
         // the flag above) and its completion path sets Cancelled,
@@ -1048,15 +1092,28 @@ data class BatchResult(
     val metadata: DecryptMetadata = DecryptMetadata(),
 )
 
+// Why a job was cancelled: the user stopped it, or Android 15
+// spent the dataSync foreground-service budget (onTimeout). The
+// UI shows the foreground-limit wording for the latter instead
+// of claiming the user cancelled.
+enum class CancelReason {
+    User,
+    ForegroundTimeLimit,
+}
+
 sealed interface BatchState {
     data object Idle : BatchState
-    // Carries only the total, so the UI can tell a single cancel
-    // from a batch cancel after relaunch (when no input is loaded
-    // to say which it was). The log up to the cancel lives in the
-    // job's BatchLog (DecryptionService.batchLog), pulled into
-    // the UI mirror by cursor like every other line.
+    // Carries the total, the dispatcher's batch classification and
+    // the cancel reason, so the UI can tell a single cancel from
+    // a batch cancel (and a user stop from the time limit) after
+    // relaunch, when no input is loaded to say which it was. The
+    // log up to the cancel lives in the job's BatchLog
+    // (DecryptionService.batchLog), pulled into the UI mirror by
+    // cursor like every other line.
     data class Cancelled(
         val total: Int = 0,
+        val isBatch: Boolean = false,
+        val reason: CancelReason = CancelReason.User,
     ) : BatchState
     // Per-tick progress only: no log lines ride along (neither the
     // running item's nor the whole-batch log -- both live in the
@@ -1071,11 +1128,15 @@ sealed interface BatchState {
         val statusMessage: String = "",
         val requestedFormat: OutputFormat,
         val requestedNdsFormat: NdsOutputFormat,
+        // The dispatcher's classification, not a count guess: a
+        // one-item batch publishes true here.
+        val isBatch: Boolean,
     ) : BatchState
     data class Done(
         val results: List<BatchResult>,
         val requestedFormat: OutputFormat,
         val requestedNdsFormat: NdsOutputFormat,
+        val isBatch: Boolean,
     ) : BatchState
 }
 

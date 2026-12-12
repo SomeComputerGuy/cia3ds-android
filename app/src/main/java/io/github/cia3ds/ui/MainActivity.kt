@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -141,11 +140,15 @@ fun Cia3dsApp(incomingUri: MutableState<Uri?>) {
                     }
                 },
             ) { innerPadding ->
+                // Scaffold's content padding already includes the
+                // window insets (no bottom bar, so its bottom is
+                // exactly the navigation-bar inset): adding
+                // navigationBarsPadding() on top would double it
+                // and leave a dead band under the bottom bar.
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
-                        .navigationBarsPadding(),
+                        .padding(innerPadding),
                 ) {
                     when (screen) {
                         Screen.Decrypt -> DecryptScreen(decryptState)
@@ -246,7 +249,26 @@ private fun LogMenu() {
                                         raf.seek(start)
                                         val buf = ByteArray((raf.length() - start).toInt())
                                         raf.readFully(buf)
-                                        String(buf, Charsets.UTF_8)
+                                        // A tail cut lands at an
+                                        // arbitrary byte: start at
+                                        // the next line boundary so
+                                        // the paste never begins
+                                        // mid-line (or mid-UTF-8
+                                        // character), and mark the
+                                        // truncation for whoever
+                                        // reads the pasted log.
+                                        val tailStart = if (start > 0) {
+                                            val nl = buf.indexOf('\n'.code.toByte())
+                                            if (nl >= 0) nl + 1 else buf.size
+                                        } else {
+                                            0
+                                        }
+                                        val tail = String(buf, tailStart, buf.size - tailStart, Charsets.UTF_8)
+                                        if (start > 0) {
+                                            ctx.getString(R.string.log_copy_truncated) + "\n" + tail
+                                        } else {
+                                            tail
+                                        }
                                     }
                                 }.getOrNull()
                             }

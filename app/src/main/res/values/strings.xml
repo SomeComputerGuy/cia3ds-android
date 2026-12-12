@@ -8,6 +8,7 @@
     <string name="log_copy">Copy log</string>
     <string name="log_save_failed">Could not save the log.</string>
     <string name="log_copy_failed">Could not copy the log.</string>
+    <string name="log_copy_truncated">[log truncated — earlier lines omitted]</string>
 
     <string name="settings_title">Settings</string>
     <string name="settings_appearance_title">Appearance</string>
