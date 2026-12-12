@@ -161,12 +161,20 @@ private fun fsidOf(path: String): Long? =
 // refreshed() re-reads both: the cache side is a local path, so
 // its StatFs is a plain local read; the destination side is a SAF
 // uri (no trustworthy local path exists for one -- a document id
-// is not a filesystem path), so refreshed() re-opens it read-only
-// and StatFs'es the fd through /proc/self/fd, exactly as the
-// initial resolution did. A side that no longer resolves keeps
-// the snapshot it had. The service refreshes after an extract and
-// at each item boundary, so later items gate on the free space
-// the earlier ones left, never on the batch-start snapshot.
+// is not a filesystem path), so refreshed(uri) re-opens the uri
+// it is handed read-only and StatFs'es the fd through
+// /proc/self/fd, exactly as the initial resolution did. The
+// caller hands it the current item's output uri -- a document
+// prep created and nothing has deleted yet -- never just the
+// stored resolution uri: a failed, skipped or cancelled item's
+// output is taken back (deleted), so re-opening the first item's
+// output would fail at every later refresh and the stale
+// destination snapshot would silently survive the batch. A
+// caller with no current output passes null and refreshed()
+// falls back to the stored uri; a side whose open fails keeps
+// the snapshot it had. The service refreshes after an extract
+// and at each item boundary, so later items gate on the free
+// space the earlier ones left, never on the batch-start snapshot.
 class SpaceVolumes internal constructor(
     private val cacheVolume: SpaceVolume?,
     private val destVolume: SpaceVolume?,
@@ -175,10 +183,12 @@ class SpaceVolumes internal constructor(
     private val destUri: Uri? = null,
 ) {
     // A copy of these volumes with free space re-read: cache from
-    // its path, destination by re-opening its uri read-only and
-    // StatFs'ing the fd. A side that no longer resolves keeps the
-    // snapshot it had.
-    fun refreshed(): SpaceVolumes {
+    // its path, destination by re-opening destinationUri
+    // read-only and StatFs'ing the fd (null falls back to the
+    // stored uri). The copy stores the uri used, so a later null
+    // refresh falls back to the most recent document handed in.
+    // A side that no longer resolves keeps the snapshot it had.
+    fun refreshed(destinationUri: Uri?): SpaceVolumes {
         val freshCache = if (cacheVolume == null || cachePath == null) {
             cacheVolume
         } else {
@@ -186,7 +196,7 @@ class SpaceVolumes internal constructor(
                 ?.let { cacheVolume.copy(availableBytes = it) } ?: cacheVolume
         }
         val ctx = destCtx
-        val uri = destUri
+        val uri = destinationUri ?: destUri
         val freshDest = if (ctx == null || uri == null) {
             destVolume
         } else {
@@ -195,7 +205,7 @@ class SpaceVolumes internal constructor(
                 .getOrNull()
             pfd?.use { volumeFromFd(it) } ?: destVolume
         }
-        return SpaceVolumes(freshCache, freshDest, cachePath, destCtx, destUri)
+        return SpaceVolumes(freshCache, freshDest, cachePath, destCtx, uri)
     }
 
     fun checkFreeSpace(
@@ -255,8 +265,11 @@ fun resolveSpaceVolumes(ctx: Context, destinationUri: Uri?): SpaceVolumes {
     // itself, StatFs'ed through /proc/self/fd: a SAF uri's document
     // id is not a filesystem path, so no local-path guess can name
     // its volume. The uri (and the application context, to re-open
-    // it) ride on SpaceVolumes so refreshed() can re-read the same
-    // volume later without re-deriving anything.
+    // uris) ride on SpaceVolumes: the uri is refreshed()'s
+    // fallback when a caller has no current output document to
+    // hand it -- the service hands the current item's output on
+    // every refresh that has one, because this resolution uri
+    // (the first item's output) may already have been taken back.
     val appCtx = ctx.applicationContext
     val destVolume = destinationUri?.let { uri ->
         val pfd = runCatching { appCtx.contentResolver.openFileDescriptor(uri, "r") }

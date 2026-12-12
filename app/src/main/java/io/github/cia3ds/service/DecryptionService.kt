@@ -354,13 +354,18 @@ class DecryptionService : Service() {
             // volume is a local StatFs and the destination volume
             // an fd open on the first item's output, every output
             // of this batch lands in the same folder on the same
-            // volume, and the destination uri rides along so a
-            // refresh can re-open it. refreshed() (per item below,
-            // and after each zip extract) re-reads the free space
-            // of both volumes -- the previous item's output and
-            // temp deletion, this item's extracted temp -- without
-            // re-resolving the destination volume to a path (the
-            // uri is re-opened and StatFs'ed through its fd).
+            // volume. refreshed() (per item below, and after each
+            // zip extract) re-reads the free space of both
+            // volumes -- the previous item's output and temp
+            // deletion, this item's extracted temp -- without
+            // re-resolving the destination volume to a path: it
+            // re-opens the current item's output uri and StatFs'es
+            // it through its fd. The current item's output, not
+            // the resolution-time one: a failed, skipped or
+            // cancelled item's output is taken back (deleted), so
+            // re-opening the first item's output would fail at
+            // every later refresh and keep gating later items on
+            // the batch-start destination snapshot.
             var spaceVolumes: SpaceVolumes? = null
             try {
                 items.forEachIndexed { index, item ->
@@ -371,11 +376,14 @@ class DecryptionService : Service() {
                     // Re-read free space for this item: the last
                     // item's output shrank the destination and its
                     // temp deletion freed cache again. Cache by
-                    // path, destination by re-opening its uri (see
-                    // the batch-level spaceVolumes above); a no-op
-                    // for the first item, which resolves lazily
-                    // below.
-                    spaceVolumes = spaceVolumes?.refreshed()
+                    // path, destination by re-opening this item's
+                    // output uri (prep-created and not yet deleted;
+                    // null only for a prep-decided no-op item,
+                    // which refreshed() falls back to the stored
+                    // uri for) -- see the batch-level spaceVolumes
+                    // above. The ?. makes it a no-op for the first
+                    // item, which resolves lazily below.
+                    spaceVolumes = spaceVolumes?.refreshed(item.output)
                     // The item's lines live only in batchLog's
                     // section for this item: addLog appends there
                     // (O(1), no publish, no second copy anywhere --
@@ -606,10 +614,11 @@ class DecryptionService : Service() {
                                 // check overstates free space by the
                                 // temp's size from here on. Refresh
                                 // both volumes (cache by path, the
-                                // destination by re-opening its uri)
-                                // so the pre-sniff check gates on
-                                // fresh free space.
-                                spaceVolumes = spaceVolumes?.refreshed()
+                                // destination by re-opening this
+                                // item's output uri, which still
+                                // exists here) so the pre-sniff check
+                                // gates on fresh free space.
+                                spaceVolumes = spaceVolumes?.refreshed(outputUri)
                                 Uri.fromFile(tmp)
                             }
                         }
