@@ -10,8 +10,10 @@ import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 class ArchivesTest {
@@ -346,6 +348,175 @@ class ArchivesTest {
             fail("unsupported-method zip must refuse, not scan empty")
         } catch (e: ZipScanRefusal) {
             assertEquals(ArchiveRefusal.Unsupported, e.refusal)
+        }
+    }
+
+    // --- the seekable (central directory) scan: the same refusals and
+    // name policy as the streaming scan, over a plain ZipFile ---
+
+    private fun zipBytesOf(vararg entries: Pair<String, ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            for ((name, data) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(data)
+                zip.closeEntry()
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun scanSeekable(
+        bytes: ByteArray,
+        fallbackBase: String = "archive",
+        maxEntries: Int = MAX_ARCHIVE_ENTRIES,
+        prefixBudgetBytes: Int = MAX_RETAINED_PREFIX_BYTES,
+    ): List<ArchiveEntryInfo> {
+        val file = File.createTempFile("arc-zip-test", ".zip")
+        try {
+            file.writeBytes(bytes)
+            // The host ZipFile refuses an encrypted or bad-method
+            // central directory at open, before any scan runs; the
+            // SAF glue maps that failure the same way (and then the
+            // streaming fallback refuses it too), so mirror it here.
+            val zip = try {
+                ZipFile(file)
+            } catch (e: java.util.zip.ZipException) {
+                zipRefusalForMessage(e.message)?.let { throw ZipScanRefusal(it) }
+                throw e
+            }
+            return zip.use {
+                runBlocking { scanSeekableZipEntries(it, fallbackBase, maxEntries, prefixBudgetBytes) }
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun seekableReadableZipScansWithPrefixAndSize() {
+        val entries = scanSeekable(plainZipBytes())
+        assertEquals(1, entries.size)
+        val entry = entries.single()
+        assertEquals("game.nds", entry.name)
+        assertEquals(300L, entry.size)
+        assertEquals(0, entry.index)
+        assertEquals(300, entry.prefix?.size)
+    }
+
+    @Test
+    fun seekableEncryptedZipRefusesAsEncrypted() {
+        val bytes = requireNotNull(javaClass.getResourceAsStream("/zip/encrypted.zip")) {
+            "encrypted zip fixture missing"
+        }.readBytes()
+        try {
+            scanSeekable(bytes)
+            fail("encrypted zip must refuse on the seekable scan too")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.Encrypted, e.refusal)
+        }
+    }
+
+    @Test
+    fun seekableUnsupportedMethodRefusesAsUnsupported() {
+        val bytes = plainZipBytes()
+        patchZipMethod(bytes, 12)
+        try {
+            scanSeekable(bytes)
+            fail("unsupported-method zip must refuse on the seekable scan too")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.Unsupported, e.refusal)
+        }
+    }
+
+    @Test
+    fun seekableCorruptProbeKeepsTheEntryAndTheRestOfTheIndex() {
+        // A deflated first entry whose compressed data is smashed:
+        // the one-byte probe fails without any encryption, so the
+        // central-directory entry (size known) and the entries after
+        // it stay in the index instead of the scan falling back to a
+        // partial streaming prefix.
+        val badData = ByteArray(1000) { (it % 251).toByte() }
+        val goodData = ByteArray(400) { (it % 251).toByte() }
+        val bytes = zipBytesOf("bad.bin" to badData, "good.nds" to goodData)
+        // First local header at 0: name length at 26, extra length
+        // at 28, compressed data right after. 0xFF bytes open with
+        // reserved deflate block type 3, which the inflater refuses.
+        fun u16At(offset: Int) = (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8)
+        val dataStart = 30 + u16At(26) + u16At(28)
+        for (i in dataStart until dataStart + 4) bytes[i] = 0xFF.toByte()
+        val entries = scanSeekable(bytes)
+        assertEquals(2, entries.size)
+        assertEquals("bad.bin", entries[0].name)
+        assertEquals(badData.size.toLong(), entries[0].size)
+        assertNull(entries[0].prefix)
+        assertEquals("good.nds", entries[1].name)
+        assertEquals(NDS_HEADER_PREFIX_BYTES, entries[1].prefix?.size)
+    }
+
+    @Test
+    fun zipNamesSanitizedTheSameInBothScans() {
+        val bytes = zipBytesOf(
+            "a\\b\\game.nds" to ByteArray(400),
+            "ga\u0001me.cia" to ByteArray(400),
+            "x".repeat(300) + ".cia" to ByteArray(10),
+        )
+        val seekable = scanSeekable(bytes)
+        val streamed = runBlocking { scanZipEntries(ByteArrayInputStream(bytes)) }
+        val expected = listOf("game.nds", "game.cia")
+        assertEquals(expected, seekable.subList(0, 2).map { it.name })
+        assertEquals(expected, streamed.subList(0, 2).map { it.name })
+        // The 300-char stem caps at 255 UTF-8 bytes, extension kept.
+        assertEquals(255, seekable[2].name.toByteArray(Charsets.UTF_8).size)
+        assertTrue(seekable[2].name.endsWith(".cia"))
+        assertEquals(seekable.map { it.name }, streamed.map { it.name })
+    }
+
+    @Test
+    fun zipEntryCapRefusesTooManyEntriesInBothScans() {
+        val bytes = zipBytesOf(
+            "a.txt" to ByteArray(1),
+            "b.txt" to ByteArray(1),
+            "c.txt" to ByteArray(1),
+        )
+        try {
+            scanSeekable(bytes, maxEntries = 2)
+            fail("seekable scan past the entry cap must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
+        }
+        try {
+            runBlocking { scanZipEntries(ByteArrayInputStream(bytes), maxEntries = 2) }
+            fail("streaming scan past the entry cap must refuse")
+        } catch (e: ZipScanRefusal) {
+            assertEquals(ArchiveRefusal.TooManyEntries, e.refusal)
+        }
+        // Exactly at the cap scans fine.
+        assertEquals(2, scanSeekable(bytes, maxEntries = 3).size - 1)
+    }
+
+    @Test
+    fun retainedPrefixBudgetKeepsEntriesWithoutPrefixes() {
+        val bytes = zipBytesOf(
+            "one.nds" to ByteArray(400) { 1 },
+            "two.nds" to ByteArray(400) { 2 },
+        )
+        // Room for exactly one header prefix: the second entry is
+        // kept, prefix null (its verdict settles from the extract).
+        for (entries in listOf(
+            scanSeekable(bytes, prefixBudgetBytes = NDS_HEADER_PREFIX_BYTES),
+            runBlocking {
+                scanZipEntries(
+                    ByteArrayInputStream(bytes),
+                    prefixBudgetBytes = NDS_HEADER_PREFIX_BYTES,
+                )
+            },
+        )) {
+            assertEquals(2, entries.size)
+            assertEquals(NDS_HEADER_PREFIX_BYTES, entries[0].prefix?.size)
+            assertEquals(400L, entries[1].size)
+            assertNull(entries[1].prefix)
         }
     }
 
