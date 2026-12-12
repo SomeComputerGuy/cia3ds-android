@@ -27,6 +27,7 @@ import io.github.cia3ds.jni.NdsSniffResult
 import io.github.cia3ds.jni.NdsVerdict
 import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.ui.MainActivity
+import io.github.cia3ds.util.ARCHIVE_TMP_DIR_NAME
 import io.github.cia3ds.util.ArchiveExtract
 import io.github.cia3ds.util.ArchiveKind
 import io.github.cia3ds.util.LogStream
@@ -37,7 +38,6 @@ import io.github.cia3ds.util.StagedArchiveSession
 import io.github.cia3ds.util.sweepArchiveTmpDir
 import io.github.cia3ds.util.archiveRefusalText
 import io.github.cia3ds.util.extractArchiveEntryToTemp
-import io.github.cia3ds.util.inputExtensionOf
 import io.github.cia3ds.util.inputNeedsStaging
 import io.github.cia3ds.util.resolveSpaceVolumes
 import io.github.cia3ds.util.spaceChargeBytes
@@ -255,6 +255,10 @@ class DecryptionService : Service() {
         // message -- the one log line below is its only trace.
         fun stillStopping() {
             val line = getString(R.string.service_still_stopping)
+            // Panel side: once the settling job has finished its
+            // log, BatchLog routes this to the tail after the
+            // summary (finish ended the sections), matching the
+            // file side below.
             _batchLog.value?.append(line)
             // Queued like every other caller-thread line: startBatch
             // runs on the main thread, and the file write must not
@@ -283,7 +287,7 @@ class DecryptionService : Service() {
             // main thread, and the caller does it on IO anyway.
             val msg = getString(R.string.error_service_start_failed)
             val failedResults = items.map { BatchResult(it.displayName, DecryptResult.Failure(msg)) }
-            val batchLog = BatchLog(SessionInfo.header(), MAX_PER_FILE_LOG)
+            val batchLog = BatchLog(SessionInfo.header())
             settleDone(batchLog, failedResults, writeLogFile = false, notify = false)
             return BatchStart.StartFailed
         }
@@ -340,7 +344,7 @@ class DecryptionService : Service() {
                 val failure = DecryptResult.Failure(t.message ?: "load failed")
                 val failedResults = items.map { BatchResult(it.displayName, failure) }
                 val header = SessionInfo.header()
-                val batchLog = BatchLog(header, MAX_PER_FILE_LOG)
+                val batchLog = BatchLog(header)
                 val errLine = "ERR: failed to load native engine: ${t.message}"
                 batchLog.append(errLine)
                 // Nothing ran for any item: take back every
@@ -355,7 +359,7 @@ class DecryptionService : Service() {
                 stagedSession.close()
                 return@launch
             }
-            val tmpRoot = cacheDir.resolve("cia3ds-archive-tmp").apply { mkdirs() }
+            val tmpRoot = cacheDir.resolve(ARCHIVE_TMP_DIR_NAME).apply { mkdirs() }
             // Sweep temps orphaned by a process death mid-job,
             // which nothing else deletes. Everything present is
             // stale here: startBatch's guards mean no batch or
@@ -374,7 +378,7 @@ class DecryptionService : Service() {
             // shared by the BatchLog and the log file, so the two
             // start with identical lines (see LogStream.start).
             val header = SessionInfo.header()
-            val batchLog = BatchLog(header, MAX_PER_FILE_LOG)
+            val batchLog = BatchLog(header)
             _batchLog.value = batchLog
             LogStream.start(this@DecryptionService, header)
             LogStream.append("== batch start: ${items.size} item(s) ==")
@@ -866,14 +870,30 @@ class DecryptionService : Service() {
                                         // chunk (~256 KiB); only a
                                         // percent or message change
                                         // is worth a state publish.
-                                        // The notification below
-                                        // already gated on percent.
+                                        // The notification post
+                                        // below is gated the same
+                                        // way, and only for a
+                                        // one-item job.
                                         val changed = upd.percent != currentPercent ||
                                             (upd.message.isNotEmpty() && upd.message != currentStatus)
                                         currentPercent = upd.percent
                                         if (upd.message.isNotEmpty()) currentStatus = upd.message
                                         if (changed) publish()
-                                        if (upd.percent != lastNotifiedPercent) {
+                                        // Only a one-item job's
+                                        // notification shows the
+                                        // percent (buildNotification):
+                                        // a batch's shows items
+                                        // done/total, posted at item
+                                        // boundaries (the
+                                        // updateNotification at this
+                                        // item's start), so re-posting
+                                        // per percent would send
+                                        // thousands of identical
+                                        // notifications -- and shed
+                                        // the boundary update behind
+                                        // them -- for no visible
+                                        // change.
+                                        if (items.size == 1 && upd.percent != lastNotifiedPercent) {
                                             lastNotifiedPercent = upd.percent
                                             updateNotification(items.size, index, failed, upd.percent)
                                         }
@@ -1022,6 +1042,13 @@ class DecryptionService : Service() {
                 // Items whose result already landed are past the
                 // cut and keep their (successful) outputs.
                 unfinishedItems(items, results.size).forEach { deleteOutput(it) }
+                // End the item sections first: the cancel lines
+                // below are job-level lines, so they land in the
+                // log's uncapped tail after the last section's
+                // dropped-counter line (panel order = log-file
+                // order), never counted dropped inside a section
+                // that is at its cap.
+                batchLog.closeSections()
                 if (cancelReason == CancelReason.ForegroundTimeLimit) {
                     val limitLine = getString(R.string.error_fg_limit)
                     batchLog.append(limitLine)
@@ -1052,6 +1079,13 @@ class DecryptionService : Service() {
                 cutOff.forEach { deleteOutput(it) }
                 val finalResults = results.toList() +
                     cutOff.map { BatchResult(it.displayName, failure) }
+                // End the item sections first, as on the cancel
+                // path: the error line is a job-level line, so it
+                // lands in the tail after the last section's
+                // dropped-counter line and before the summary
+                // settleDone appends after it -- the same order
+                // the log file gets them in.
+                batchLog.closeSections()
                 val errLine =
                     "ERR: batch stopped unexpectedly: ${t.message ?: "unexpected error"}"
                 batchLog.append(errLine)
@@ -1212,8 +1246,8 @@ class DecryptionService : Service() {
 
     // The notification intents never change, but creating a
     // PendingIntent is a binder round-trip to system_server and
-    // the running notification is rebuilt once per percent change
-    // per item (see updateNotification's callers): create each
+    // the running notification is rebuilt per percent change of a
+    // one-item job (see updateNotification's callers): create each
     // once and reuse it for the running and done notifications.
     private val contentPendingIntent: PendingIntent by lazy {
         PendingIntent.getActivity(
@@ -1476,7 +1510,6 @@ sealed interface BatchState {
 private fun spacePreflightLogLine(verdict: String, inputBytes: Long, neededBytes: Long, availableBytes: Long): String =
     "space preflight $verdict: inputBytes=$inputBytes neededBytes=$neededBytes availableBytes=$availableBytes"
 
-private const val MAX_PER_FILE_LOG = 50000
 // Bounds a leaked wake lock; job completion releases it long
 // before this in every realistic batch.
 private const val WAKE_LOCK_TIMEOUT_MS = 86_400_000L

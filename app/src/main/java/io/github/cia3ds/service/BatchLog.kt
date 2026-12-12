@@ -19,15 +19,21 @@ import kotlinx.coroutines.flow.asStateFlow
 // per-file log always was, but the bound never moves a line: once
 // a body reaches maxLinesPerItem it stops growing -- further lines
 // are counted, not stored -- and closing the section (the next
-// item beginning, or finish) appends one "... N lines dropped"
-// line carrying the count. The visible sequence is therefore
+// item beginning, or the sections ending: finish, cancel, or an
+// unexpected error) appends one "... N lines dropped" line
+// carrying the count. Lines written after the sections end are
+// job-level lines (a cancel reason, an error, a late refusal):
+// they go to the uncapped tail after every section, never into
+// a closed section, so the panel order matches the saved log
+// (LogStream) order. The visible sequence is therefore
 // append-only and a reader's cursor stays valid however far the
 // writer overran the cap, so a read is a slice from the cursor,
 // never a whole-log resync copy.
 //
 // Storage is the visible segments themselves: the header (plus any
 // lines logged before the first item), one Section per item, and
-// the finish summary. Assembling the visible sequence happens
+// the tail (the finish summary, plus any job-level lines written
+// after the sections ended). Assembling the visible sequence happens
 // only on a read, and a slice read skips whole segments by size,
 // copying just the slice.
 //
@@ -111,12 +117,17 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
     )
 
     // The header and any pre-first-item lines (the engine-load
-    // failure path), then the sections, then the finish summary:
-    // the visible sequence, in order. Only a section body is ever
-    // capped; everything else only grows.
+    // failure path), then the sections, then the tail: the finish
+    // summary and any job-level lines written after the sections
+    // ended. Only a section body is ever capped; everything else
+    // only grows.
     private val headLines = header.toMutableList()
     private val sections = mutableListOf<Section>()
     private val tailLines = mutableListOf<String>()
+    // Set by closeSections (which finish also uses): the item
+    // phase is over, so append routes to the tail, not to the
+    // last section.
+    private var sectionsEnded = false
 
     private val _version = MutableStateFlow(0)
     val version: StateFlow<Int> = _version.asStateFlow()
@@ -197,15 +208,38 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
         _version.value++
     }
 
+    // Ends the item sections: closes the last one (its
+    // dropped-counter line, if any, becomes its body's last
+    // line) and marks them ended, so lines appended from here
+    // on are job-level lines and land in the uncapped tail,
+    // after every section -- in the same order the log file
+    // gets them. The finished, cancelled and unexpected-error
+    // paths all end the sections this way before writing their
+    // job-level lines or summary, so a section at its cap shows
+    // its counter instead of silently swallowing those lines as
+    // dropped, and a late line after finish (the
+    // still-stopping refusal) lands after the summary it
+    // follows in time rather than inside the closed section
+    // above it. Idempotent: ending twice adds nothing the
+    // second time.
+    @Synchronized
+    fun closeSections() {
+        sections.lastOrNull()?.closeBody()
+        sectionsEnded = true
+        _version.value++
+    }
+
     @Synchronized
     fun append(line: String) {
         val section = sections.lastOrNull()
-        if (section == null) {
+        when {
+            // The sections have ended (finish, cancel, error):
+            // a job-level line, never into a closed section.
+            sectionsEnded -> tailLines += line
             // Before the first item (the engine-load failure
             // path): belongs to no section and is never capped.
-            headLines += line
-        } else {
-            section.append(line)
+            section == null -> headLines += line
+            else -> section.append(line)
         }
         _version.value++
     }
@@ -225,9 +259,10 @@ class BatchLog(header: List<String>, private val maxLinesPerItem: Int = DEFAULT_
         summaryLine: (ok: Int, skipped: Int, failed: Int) -> String,
         fallbackLine: (BatchResult) -> List<String> = { emptyList() },
     ): List<String> {
-        // Finishing closes the last section (its dropped-counter
-        // line, if any, lands before this summary).
-        sections.lastOrNull()?.closeBody()
+        // Finishing ends the sections (their last dropped-counter
+        // line, if any, lands before this summary, and lines
+        // appended after finish go to the tail after it).
+        closeSections()
         val ok = results.count { it.result is DecryptResult.Success }
         val skipped = results.count { it.result is DecryptResult.AlreadyDecrypted }
         val failed = results.count { it.result is DecryptResult.Failure }

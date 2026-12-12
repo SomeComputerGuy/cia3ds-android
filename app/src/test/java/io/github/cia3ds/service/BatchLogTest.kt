@@ -236,6 +236,80 @@ class BatchLogTest {
     }
 
     @Test
+    fun cancelLinesAfterCappedSectionFollowDroppedCounter() {
+        // The cancel path: the section is at its cap, so the
+        // reason lines that follow must not be counted dropped
+        // inside it -- closeSections first puts its counter line
+        // at the body's end, and the job-level lines land after
+        // it in the uncapped tail, in log-file order.
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
+        log.beginItem(0, 1, "a")
+        log.append("1")
+        log.append("2")
+        log.append("3") // past the cap: counted, not stored
+        log.closeSections()
+        log.append("limit reached")
+        log.append("== batch cancelled ==")
+        // Ending the sections twice adds no second counter line.
+        log.closeSections()
+        assertEquals(
+            listOf(
+                "H", "== 1/1 a ==", "1", "2", "... 1 lines dropped",
+                "limit reached", "== batch cancelled ==",
+            ),
+            visible(log),
+        )
+    }
+
+    @Test
+    fun errorLineAfterClosingSectionsPrecedesSummary() {
+        // The unexpected-error path: close, write the error line,
+        // then finish -- the summary settleDone appends lands
+        // after the error line in the tail, as in the log file.
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
+        log.beginItem(0, 1, "a")
+        log.append("1")
+        log.append("2")
+        log.append("3")
+        log.closeSections()
+        log.append("ERR: boom")
+        log.finish(emptyList(), { _, _, _ -> "done" })
+        assertEquals(
+            listOf(
+                "H", "== 1/1 a ==", "1", "2", "... 1 lines dropped",
+                "ERR: boom", "", "done",
+            ),
+            visible(log),
+        )
+    }
+
+    @Test
+    fun lineAppendedAfterFinishLandsAfterSummary() {
+        // A late job-level line after finish (the still-stopping
+        // refusal, written while the job settles): it lands in
+        // the tail after the summary it follows in time, never
+        // inside the closed section above it -- and it shows
+        // even though that section is at its cap.
+        val log = BatchLog(listOf("H"), maxLinesPerItem = 2)
+        log.beginItem(0, 1, "a")
+        log.append("1")
+        log.append("2")
+        log.append("3") // past the cap
+        log.finish(
+            listOf(BatchResult("a", DecryptResult.Success)),
+            { _, _, _ -> "done" },
+        )
+        log.append("refused")
+        assertEquals(
+            listOf(
+                "H", "== 1/1 a ==", "1", "2", "... 1 lines dropped",
+                "", "done", "refused",
+            ),
+            visible(log),
+        )
+    }
+
+    @Test
     fun cursorMirrorMatchesNaiveModelUnderRandomOps() {
         val cap = 7
         val log = BatchLog(listOf("H"), maxLinesPerItem = cap)
