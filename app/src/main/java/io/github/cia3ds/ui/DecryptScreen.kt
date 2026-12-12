@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -3536,24 +3537,30 @@ private fun ArchiveFormatIcon(kind: ArchiveIconKind, modifier: Modifier = Modifi
         ArchiveIconKind.Zst -> R.drawable.file_icon_zip_no_label to "ZST"
         ArchiveIconKind.Lzma -> R.drawable.file_icon_zip_no_label to "LZMA"
     }
-    BoxWithConstraints(modifier) {
-        Icon(
-            painter = painterResource(drawable),
-            contentDescription = null,
-            tint = Color.Unspecified,
-            modifier = Modifier.fillMaxSize(),
-        )
-        if (label != null) {
-            Text(
-                text = label,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = with(LocalDensity.current) { (maxHeight * 0.21f).toSp() },
-                maxLines = 1,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = maxWidth * 0.083f, top = maxHeight * 0.055f),
+    // The icon's own 72:96 shape, centred in whatever box the
+    // caller gives (the square game-icon slot, the small badge
+    // box): an Image fitted by the painter's intrinsic size
+    // alone overflows the slot and clips its left edge.
+    Box(modifier, contentAlignment = Alignment.Center) {
+        BoxWithConstraints(Modifier.aspectRatio(72f / 96f).fillMaxHeight()) {
+            Image(
+                painter = painterResource(drawable),
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize(),
             )
+            if (label != null) {
+                Text(
+                    text = label,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = with(LocalDensity.current) { (maxHeight * 0.21f).toSp() },
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = maxWidth * 0.083f, top = maxHeight * 0.055f),
+                )
+            }
         }
     }
 }
