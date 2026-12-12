@@ -115,7 +115,7 @@
     <string name="error_service_unavailable">decrypt service unavailable</string>
     <string name="error_fg_limit">Android\'s background time limit was reached. Try again later.</string>
     <string name="error_service_start_failed">could not start the background decrypt service</string>
-    <string name="error_service_busy">Busy: the previous job is still finishing. Try again in a moment.</string>
+    <string name="service_still_stopping">The previous job is still stopping.</string>
     <string name="error_batch_prepare_failed">batch preparation failed</string>
     <string name="error_already_decrypted">Already decrypted, nothing to do.</string>
     <string name="already_decrypted">Already decrypted</string>
@@ -140,6 +140,7 @@
     <string name="progress_done">Done</string>
     <string name="progress_failed">Failed</string>
     <string name="progress_cancelled">Cancelled</string>
+    <string name="progress_stopping">Stopping…</string>
     <string name="tap_to_stop">Tap to stop</string>
     <string name="stop_decrypting_title">Stop decrypting?</string>
     <string name="stop_decrypting">Stop decrypting</string>

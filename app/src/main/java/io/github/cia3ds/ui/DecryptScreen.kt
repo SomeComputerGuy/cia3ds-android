@@ -283,7 +283,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     // job. Cleared whenever the mirror runs unbound.
     var serviceMirrorSettled by mutableStateOf(false)
     var percent by mutableStateOf(0)
-    var status by mutableStateOf("")
     var lastResult by mutableStateOf<DecryptResult?>(null)
     var metadata by mutableStateOf(DecryptMetadata())
     var gamePreview by mutableStateOf<GamePreview?>(null)
@@ -426,6 +425,50 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         singleLogSeenEvictions = read.evictions
     }
 
+    // Append one user-facing outcome line to the log the user is
+    // looking at, at the moment it happens: a refusal or outcome
+    // no service log line covers (a service that could not start,
+    // a failed batch preparation, a finished single job's result
+    // wording). There is no separate status line over the panel:
+    // this log is the one place such a message shows, and a job
+    // outcome additionally stays in the bottom bar as before.
+    // The batch mirror when the batch view is showing and has
+    // lines (its panel falls back to logLines while it is still
+    // empty), else the single log under its header, counted with
+    // the mirrored body so a later replaceLogBody or catch-up
+    // keeps the header/body split. A repeat of the line already
+    // last -- a replayed mirror pass, or an outcome the service
+    // log already ends with -- is not appended twice.
+    // scrollToEnd is for messages that happen before any job
+    // starts (a refusal, a failed preparation): no panel tick
+    // follows them, and a reader scrolled up in an earlier log
+    // would never see them appended under the panel's pin-only-
+    // at-the-bottom rule, so the panel is scrolled to the new
+    // last line explicitly.
+    fun appendLogLine(line: String, scrollToEnd: Boolean = false) {
+        val inBatchView = (batchJob || runningBatch?.isBatch == true) &&
+            batchLogLines.isNotEmpty()
+        val appendedIndex = if (inBatchView) {
+            if (batchLogLines.lastOrNull() != line) {
+                batchLogLines += line
+                batchLogLines.lastIndex
+            } else {
+                -1
+            }
+        } else if (logLines.lastOrNull() != line) {
+            logLines += line
+            mirroredLogSize += 1
+            logLines.lastIndex
+        } else {
+            -1
+        }
+        if (scrollToEnd && appendedIndex >= 0) {
+            viewModelScope.launch {
+                runCatching { logListState.scrollToItem(appendedIndex) }
+            }
+        }
+    }
+
     fun resetRuntime() {
         isRunning = false
         singleJob = false
@@ -439,7 +482,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         runningJob?.cancel()
         runningJob = null
         percent = 0
-        status = ""
         lastResult = null
         metadata = DecryptMetadata()
         resetLog()
@@ -564,8 +606,8 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
     }
 
     // Show a UI-decided skip exactly as a service-decided one
-    // renders: the tertiary AlreadyDecrypted pill, the status
-    // line and the one log line, with no job behind it.
+    // renders: the tertiary AlreadyDecrypted pill and the one
+    // log line, with no job behind it.
     fun showAlreadyDecryptedSkip() {
         resetLog()
         val line = "Already decrypted, nothing to do."
@@ -574,7 +616,6 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         isRunning = false
         lastResult = DecryptResult.AlreadyDecrypted
         metadata = DecryptMetadata()
-        status = appContext.getString(R.string.error_already_decrypted)
     }
 
     // A single decrypt is a one-item job handed to the foreground
@@ -611,14 +652,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         // start, or the service is busy) is not a started job: it
         // must not land as a finished Failure the start pill then
         // shows as a dead "Failed" with no retry. Leave
-        // lastResult null and show the status only, so the pill
+        // lastResult null and log the refusal, so the pill
         // stays armed for the same input. (The batch dispatch twin
-        // already worked this way, via status alone.)
+        // already worked this way.)
         val boundService = service ?: run {
             Log.e(TAG, "ERR: decrypt service unavailable")
             val msg = appContext.getString(R.string.error_service_unavailable)
             lastResult = null
-            status = appContext.getString(R.string.error_generic, msg)
+            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
             // The picker already created this (still empty) output;
             // no job will ever write it now.
             deleteOutputAsync(outUri)
@@ -665,7 +706,7 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (!DecryptionService.launch(appContext)) {
             val msg = appContext.getString(R.string.error_service_start_failed)
             lastResult = null
-            status = appContext.getString(R.string.error_generic, msg)
+            appendLogLine(appContext.getString(R.string.error_generic, msg), scrollToEnd = true)
             deleteOutputAsync(outUri)
             return
         }
@@ -684,24 +725,28 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 singleJob = true
                 isRunning = true
                 percent = 0
-                status = if (inputMode == InputMode.Zip) appContext.getString(R.string.status_extracting_zip) else ""
                 lastResult = null
                 metadata = DecryptMetadata()
                 resetLog()
                 requestedFormat = format
             }
-            BatchStart.Busy, BatchStart.StartFailed -> {
-                // Busy is not a failure (nothing started): its own
-                // wording, not the generic failure prefix.
+            BatchStart.Busy -> {
+                // No user-facing message: the service keeps the
+                // job Running until its native call has really
+                // returned, so this guard is a safety net that
+                // leaves only its own log line in the service.
                 lastResult = null
-                status = if (startResult == BatchStart.Busy) {
-                    appContext.getString(R.string.error_service_busy)
-                } else {
+                item.output?.let { deleteOutputAsync(it) }
+            }
+            BatchStart.StartFailed -> {
+                lastResult = null
+                appendLogLine(
                     appContext.getString(
                         R.string.error_generic,
                         appContext.getString(R.string.error_service_start_failed),
-                    )
-                }
+                    ),
+                    scrollToEnd = true,
+                )
                 item.output?.let { deleteOutputAsync(it) }
             }
         }
@@ -1346,16 +1391,18 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         if (service == null) {
             val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_unavailable),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_unavailable),
+                ),
+                scrollToEnd = true,
             )
             return
         }
         if (preparingBatch) return
         val prepareGeneration = inputGeneration
         preparingBatch = true
-        status = ""
         runningJob = viewModelScope.launch {
             try {
                 val items = withContext(Dispatchers.IO) {
@@ -1401,11 +1448,14 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                     val err = "ERR: no files could be prepared for batch output"
                     Log.e(TAG, err)
                     // The batch log panel shows the service log, which
-                    // has not started yet; the status line is the
+                    // has not started yet; this log line is the
                     // visible channel for a preparation failure.
-                    status = appContext.getString(
-                        R.string.error_generic,
-                        appContext.getString(R.string.error_batch_no_files_prepared),
+                    appendLogLine(
+                        appContext.getString(
+                            R.string.error_generic,
+                            appContext.getString(R.string.error_batch_no_files_prepared),
+                        ),
+                        scrollToEnd = true,
                     )
                     return@launch
                 }
@@ -1419,16 +1469,19 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 pendingStart = PendingStart.PreparedBatch(items, capturedFormat, capturedNdsFormat)
             } catch (t: CancellationException) {
                 if (inputGeneration == prepareGeneration) {
-                    status = appContext.getString(R.string.single_cancelled)
+                    appendLogLine(appContext.getString(R.string.single_cancelled), scrollToEnd = true)
                 }
                 throw t
             } catch (t: Throwable) {
                 if (inputGeneration == prepareGeneration) {
                     val err = "ERR: batch preparation failed: ${t.message}"
                     Log.e(TAG, err, t)
-                    status = appContext.getString(
-                        R.string.error_generic,
-                        appContext.getString(R.string.error_batch_prepare_failed),
+                    appendLogLine(
+                        appContext.getString(
+                            R.string.error_generic,
+                            appContext.getString(R.string.error_batch_prepare_failed),
+                        ),
+                        scrollToEnd = true,
                     )
                 }
             } finally {
@@ -1458,17 +1511,23 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
         val boundService = service ?: run {
             val err = "ERR: decrypt service unavailable"
             Log.e(TAG, err)
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_unavailable),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_unavailable),
+                ),
+                scrollToEnd = true,
             )
             deleteOutputsAsync(items)
             return
         }
         if (!DecryptionService.launch(appContext)) {
-            status = appContext.getString(
-                R.string.error_generic,
-                appContext.getString(R.string.error_service_start_failed),
+            appendLogLine(
+                appContext.getString(
+                    R.string.error_generic,
+                    appContext.getString(R.string.error_service_start_failed),
+                ),
+                scrollToEnd = true,
             )
             deleteOutputsAsync(items)
             return
@@ -1485,18 +1544,21 @@ class DecryptUiState(application: Application) : AndroidViewModel(application) {
                 clearBatchMirror()
                 logPreviousSize.value = 0
             }
-            BatchStart.Busy, BatchStart.StartFailed -> {
+            BatchStart.Busy -> {
+                // No user-facing message, as at the single
+                // dispatch: the service safety net's own log line
+                // is the only trace.
                 deleteOutputsAsync(items)
-                // Busy is not a failure (nothing started): its own
-                // wording, not the generic failure prefix.
-                status = if (startResult == BatchStart.Busy) {
-                    appContext.getString(R.string.error_service_busy)
-                } else {
+            }
+            BatchStart.StartFailed -> {
+                deleteOutputsAsync(items)
+                appendLogLine(
                     appContext.getString(
                         R.string.error_generic,
                         appContext.getString(R.string.error_service_start_failed),
-                    )
-                }
+                    ),
+                    scrollToEnd = true,
+                )
             }
         }
     }
@@ -1662,7 +1724,7 @@ fun DecryptScreen(state: DecryptUiState) {
         // The check that produced this event is consumed now: its
         // busy flag (checkingSpace, which held the pill/input
         // disabled) clears whatever the dispatch does -- a refusal
-        // re-arms the pill with only a status line (see
+        // re-arms the pill with only a log line (see
         // startSingleAfterOutputPicked), a start takes over via
         // the job mirrors.
         state.checkingSpace = false
@@ -2168,7 +2230,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    StatusLogPanel(state, Modifier.weight(1f))
+                    JobLogPanel(state, Modifier.weight(1f))
                 }
             }
         } else {
@@ -2189,7 +2251,7 @@ fun DecryptScreen(state: DecryptUiState) {
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    StatusLogPanel(state, Modifier.weight(1f))
+                    JobLogPanel(state, Modifier.weight(1f))
                 }
             }
         }
@@ -2400,7 +2462,6 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 // below would read the Cia default until Done.
                 state.requestedFormat = bs.requestedFormat
                 state.percent = bs.currentPercent
-                if (bs.statusMessage.isNotEmpty()) state.status = bs.statusMessage
                 state.metadata = bs.currentMetadata
             }
             is BatchState.Done -> {
@@ -2433,14 +2494,20 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                         state.singleLogSeenEvictions = body.evictions
                     }
                 }
-                state.status = when (val result = r.result) {
+                // The outcome wording lands as the log's last line
+                // (the bar keeps its own Done/Failed/Cancelled
+                // pill): appendLogLine drops it when the service
+                // log's own last line already says it -- the
+                // already-decrypted-converted and nothing-to-do
+                // lines the service logs per item.
+                state.appendLogLine(when (val result = r.result) {
                     is DecryptResult.Success -> {
                         // The input was already decrypted and this
                         // run only converted it (the service logged
-                        // the same line per item): mirror it as the
-                        // status, with the format actually written --
-                        // from the result metadata for a 3DS title,
-                        // the requested NDS format otherwise.
+                        // the same line per item): say so with the
+                        // format actually written -- from the result
+                        // metadata for a 3DS title, the requested
+                        // NDS format otherwise.
                         val converted = when {
                             !r.metadata.alreadyDecrypted -> null
                             r.metadata.ndsFamily != null -> bs.requestedNdsFormat.extension
@@ -2467,7 +2534,7 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                         ctx.getString(R.string.single_cancelled)
                     is DecryptResult.Failure ->
                         ctx.getString(R.string.error_generic, result.message)
-                }
+                })
             }
             is BatchState.Cancelled -> {
                 if (bs.isBatch) {
@@ -2484,18 +2551,19 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
                 state.cancelReason = bs.reason
                 // A foreground-time-limit cancel must not read as
                 // "cancelled by user": both the bar and the log
-                // line carry the limit wording for it. The status
-                // line above the log would only repeat the bar
-                // (the same text a third time), so clear it.
+                // line carry the limit wording for it, once each.
                 val timeLimit = bs.reason == CancelReason.ForegroundTimeLimit
-                state.status = ""
                 // The catch-up above already mirrored the log up
                 // to the cancel (BatchState.Cancelled carries no
-                // log copy); only the cancelled line is added here.
+                // log copy); only the cancelled line is added here,
+                // and only when the mirrored log does not end with
+                // it already -- the service logs the time-limit
+                // line itself, just before its cancelled marker,
+                // so that wording must not land twice in the log.
                 val cancelledLine = ctx.getString(
                     if (timeLimit) R.string.error_fg_limit else R.string.log_cancelled_by_user,
                 )
-                if (state.logLines.lastOrNull() != cancelledLine) {
+                if (state.logLines.takeLast(2).none { it == cancelledLine }) {
                     state.logLines += cancelledLine
                     state.mirroredLogSize += 1
                 }
@@ -2505,59 +2573,30 @@ private fun ServiceMirror(service: DecryptionService?, state: DecryptUiState) {
     }
 }
 
-// The status line over the log panel, reading only DecryptUiState
-// mirrors: a leaf, so log ticks recompose it without touching the
-// controls (tiles included) beside it. A multi-item job renders
-// the batch view even when this state has no batch input loaded
-// (relaunched while a batch runs or after it ended, while this
-// state launched it); a finished batch renders from the mirrors
-// above, so it is still here after a Settings/About round-trip
-// destroyed the service that produced it.
+// The job's log panel, reading only DecryptUiState mirrors: a
+// leaf, so log ticks recompose it without touching the controls
+// (tiles included) beside it. A multi-item job renders the batch
+// view even when this state has no batch input loaded (relaunched
+// while a batch runs or after it ended, while this state launched
+// it); a finished batch renders from the mirrors above, so it is
+// still here after a Settings/About round-trip destroyed the
+// service that produced it. Outcome lines for anything no service
+// log line covers are appended to this log itself (see
+// appendLogLine), never shown over it.
 @Composable
-private fun StatusLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
+private fun JobLogPanel(state: DecryptUiState, modifier: Modifier = Modifier) {
     val batchJobView = state.batchJob || state.runningBatch?.isBatch == true
-    if (batchJobView) {
-        if (state.runningBatch == null && state.status.isNotEmpty()) {
-            Text(
-                text = state.status,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        // The mirrored whole-batch log (header, one section per
-        // item, the summary at the end); the session-header
-        // logLines only stand in before the first catch-up lands.
-        val batchLines = state.batchLogLines.ifEmpty { state.logLines }
-        LogPanel(
-            lines = batchLines,
-            listState = state.logListState,
-            previousSize = state.logPreviousSize,
-            modifier = modifier,
-        )
-    } else {
-        // The single-mode status line, as in the batch branch
-        // above: while running the pill carries it, and once
-        // finished it is the only place the outcome wording
-        // (incl. launch failures no log line covers) reaches
-        // the screen.
-        if (!state.isRunning && state.status.isNotEmpty()) {
-            Text(
-                text = state.status,
-                style = MaterialTheme.typography.bodySmall,
-                color = when (state.lastResult) {
-                    is DecryptResult.Failure -> MaterialTheme.colorScheme.error
-                    is DecryptResult.AlreadyDecrypted -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-            )
-        }
-        LogPanel(
-            lines = state.logLines,
-            listState = state.logListState,
-            previousSize = state.logPreviousSize,
-            modifier = modifier,
-        )
-    }
+    // The mirrored whole-batch log (header, one section per item,
+    // the summary at the end); the session-header logLines only
+    // stand in before the first catch-up lands.
+    val lines = if (batchJobView) state.batchLogLines.ifEmpty { state.logLines }
+        else state.logLines
+    LogPanel(
+        lines = lines,
+        listState = state.logListState,
+        previousSize = state.logPreviousSize,
+        modifier = modifier,
+    )
 }
 
 // The bar along the bottom: the start button and the progress in
@@ -2585,6 +2624,20 @@ private fun JobActionBar(
     val stopLabel = stringResource(R.string.stop_decrypting)
     val tapToStop = stringResource(R.string.tap_to_stop)
     val pill: ProgressPillState = when {
+        // A stopped job whose native call is still returning is
+        // still Running in the service: its bar says so, without
+        // a tap (Stop already happened; a second tap would do
+        // nothing) and without offering a new start. Checked
+        // before both running pills below, single and batch.
+        bs != null && bs.stopping -> ProgressPillState(
+            fill = if (bs.isBatch) {
+                ((bs.index + bs.currentPercent.coerceIn(0, 100) / 100f) / bs.total.coerceAtLeast(1))
+            } else {
+                bs.currentPercent.coerceIn(0, 100) / 100f
+            },
+            fillColor = scheme.primary,
+            label = stringResource(R.string.progress_stopping),
+        )
         // The batch pill (index/total/percent/name) is for batch
         // jobs only: a single job's Running also lands in
         // runningBatch, and showing the batch label for it hid
@@ -2611,11 +2664,9 @@ private fun JobActionBar(
         state.isRunning -> ProgressPillState(
             fill = state.percent.coerceIn(0, 100) / 100f,
             fillColor = scheme.primary,
-            label = (if (state.status.isNotEmpty()) {
-                stringResource(R.string.progress_percent_status, state.percent, state.status)
-            } else {
-                stringResource(R.string.progress_percent, state.percent)
-            }),
+            label = bs?.statusMessage?.takeIf { it.isNotEmpty() }
+                ?.let { stringResource(R.string.progress_percent_status, state.percent, it) }
+                ?: stringResource(R.string.progress_percent, state.percent),
             trailingHint = tapToStop,
             onClick = onStopTap,
             onClickLabel = stopLabel,

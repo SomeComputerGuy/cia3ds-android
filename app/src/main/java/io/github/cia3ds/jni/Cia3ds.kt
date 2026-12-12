@@ -94,6 +94,23 @@ class Cia3ds private constructor(private val appCtx: Context) {
 
     val isNativeBusy: Boolean get() = nativeJobMutex.isLocked
 
+    // Suspends until no native job holds nativeJobMutex, i.e. the
+    // last native call has returned and released its descriptors.
+    // The service's job awaits this in its terminal paths before
+    // publishing Done/Cancelled: a cancel completes the collector
+    // (and the runNative caller) while the NonCancellable producer
+    // is still inside native, and the job must not read as over
+    // until that producer has really stopped. NonCancellable
+    // makes the wait itself uncancellable, for exactly the
+    // cancelled-collector case: the lock then only ever waits on
+    // the finishing native call, never on a live one.
+    suspend fun awaitNativeIdle() {
+        withContext(NonCancellable) {
+            nativeJobMutex.lock()
+            nativeJobMutex.unlock()
+        }
+    }
+
     private suspend fun decrypt(
         input: Uri,
         output: Uri,
