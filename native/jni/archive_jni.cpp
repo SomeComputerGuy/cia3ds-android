@@ -245,7 +245,8 @@ jobject make_extract_result(JNIEnv *env,
  * class, not an instance. */
 extern "C" JNIEXPORT jobject JNICALL
 Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(JNIEnv *env, jclass,
-                                                  jint fd, jobject callback) {
+                                                  jint fd, jobject callback,
+                                                  jlong maxRetainedPrefixBytes) {
     JniCallbacks jniCb;
     NullCallbacks nullCb;
     ArchiveCallbacks *cb = &nullCb;
@@ -259,6 +260,8 @@ Java_io_github_cia3ds_jni_ArchiveNative_nativeScan(JNIEnv *env, jclass,
         }
     }
     ArchiveLimits limits;
+    limits.maxRetainedPrefixBytes =
+        maxRetainedPrefixBytes > 0 ? (uint64_t)maxRetainedPrefixBytes : 0;
     ArchiveScanOutcome outcome;
     if (!callbackFailed) {
         outcome = archive_scan_fd((int)fd, std::string(), *cb, limits);

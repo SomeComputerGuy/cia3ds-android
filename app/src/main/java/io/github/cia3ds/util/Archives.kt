@@ -48,10 +48,12 @@ const val NDS_HEADER_PREFIX_BYTES = 0x160
 const val MAX_ARCHIVE_ENTRIES = 10000
 
 // Aggregate budget for the prefix bytes one scan retains across all
-// entries (each entry's own keeping is keepBytesFor's): once it is
-// spent, later entries are kept without a prefix and their verdict
-// settles from the extracted entry instead. Without it, 10,000
-// .cia-named entries would hold ~160 MiB of prefixes at pick time.
+// entries (each entry's own keeping is keepBytesFor's): an entry
+// keeps its prefix only when the full ask fits what remains of the
+// budget (no partial prefixes), so past that, later entries are
+// kept without a prefix and their verdict settles from the
+// extracted entry instead. Without it, 10,000 .cia-named entries
+// would hold ~160 MiB of prefixes at pick time.
 const val MAX_RETAINED_PREFIX_BYTES = 4 * 1024 * 1024
 
 // The cache directory every archive temp lives in: extracted-entry

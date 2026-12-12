@@ -25,9 +25,11 @@ object ArchiveStatus {
 // scan how many of its leading bytes to retain (0 keeps none), and
 // keepGoing(bytesDone) about every MiB whether the caller is still
 // interested -- false aborts the call with ArchiveStatus.CANCELLED.
-// The callback travels with the call and touches no engine global,
-// so an archive scan never stops (or is stopped by) a
-// decrypt job running beside it.
+// bytesDone is the compressed input bytes served so far (bytes a
+// seek passes over are not served and not counted). The callback
+// travels with the call and touches no engine global, so an archive
+// scan never stops (or is stopped by) a decrypt job running beside
+// it.
 interface ArchiveCallback {
     fun prefixBytesFor(name: ByteArray): Int
     fun keepGoing(bytesDone: Long): Boolean
@@ -46,7 +48,9 @@ interface ArchiveCallback {
 // name from the archive name), sizes[i] is the header size (-1
 // when the header has none and the entry was not counted), and
 // prefixes[i] the retained leading bytes (null when 0 were asked
-// for, the short bytes themselves when the entry is shorter).
+// for or the full ask exceeds the scan's remaining prefix budget
+// -- no partial prefixes --, the short bytes themselves when the
+// entry is shorter).
 class ArchiveScanResult {
     @JvmField var status: Int = ArchiveStatus.IO_ERROR
     @JvmField var message: String? = null
@@ -73,9 +77,14 @@ class ArchiveExtractResult {
 // both fds. nativeExtract writes the entry at entryIndex (position
 // in the scan's regular-file list) to outFd and stops CORRUPT when
 // the data exceeds expectedSize (>= 0) or ends short of it.
+// nativeScan takes the scan's aggregate prefix budget (util
+// MAX_RETAINED_PREFIX_BYTES) so the retained prefixes of every
+// reader share the one budget.
 object ArchiveNative {
     init { System.loadLibrary("cia3ds") }
-    @JvmStatic external fun nativeScan(fd: Int, callback: ArchiveCallback): ArchiveScanResult
+    @JvmStatic external fun nativeScan(
+        fd: Int, callback: ArchiveCallback, maxRetainedPrefixBytes: Long,
+    ): ArchiveScanResult
     @JvmStatic external fun nativeExtract(
         fd: Int, entryIndex: Int, expectedSize: Long, outFd: Int, callback: ArchiveCallback,
     ): ArchiveExtractResult
