@@ -19,6 +19,16 @@
  * file for the rest of the process. */
 class StdoutCapture {
 public:
+    /* The destructor restores the process-global stdout/stderr from the
+     * saved dups, so a copy would restore twice (the second time from
+     * fd numbers another open may since have reused) and a move would
+     * do the same from the moved-from shell; every caller is a
+     * fixed-scope local, so both are deleted. */
+    StdoutCapture(const StdoutCapture &) = delete;
+    StdoutCapture &operator=(const StdoutCapture &) = delete;
+    StdoutCapture(StdoutCapture &&) = delete;
+    StdoutCapture &operator=(StdoutCapture &&) = delete;
+
     StdoutCapture(const std::string &path) : path_(path), saved_stdout_(-1), saved_stderr_(-1),
                                              redirected_stdout_(false), redirected_stderr_(false) {
         fflush(stdout);

@@ -155,16 +155,23 @@ bool banner_icon_decode(const uint8_t *banner, size_t banner_len,
 /* Reads the banner block (header offset 0x68) once -- bounded by the
  * file size, so a banner cut short by EOF decodes what is whole --
  * and fills out's banner_title and banner_icon from that one read.
- * A failed read leaves both at their defaults (empty/no icon). */
-void sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
+ * Returns false (with out.io_errno set) when the read itself fails,
+ * like every other sniff read; the caller stops the sniff with an
+ * IO error instead of reporting a ROM with a blank banner. */
+bool sniff_banner(int fd, uint32_t banner_off, uint64_t file_size,
                   NdsInfo &out) {
-    if (banner_off == 0 || banner_off >= file_size) return;
+    if (banner_off == 0 || banner_off >= file_size) return true;
     uint8_t banner[0x440];
     uint64_t avail = file_size - banner_off;
     size_t want = avail < sizeof(banner) ? (size_t)avail : sizeof(banner);
-    if (!pread_full(fd, banner, want, banner_off)) return;
+    errno = 0;
+    if (!pread_full(fd, banner, want, banner_off)) {
+        out.io_errno = errno;
+        return false;
+    }
     out.banner_title = banner_title(banner, want);
     out.has_banner_icon = banner_icon_decode(banner, want, out.banner_icon);
+    return true;
 }
 
 struct ModcryptProgress {
@@ -255,7 +262,9 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
      * the truncation check below, so a truncated ROM still reports
      * what was found; one bounded read decodes both. */
     if (wants & NDS_SNIFF_WANT_BANNER) {
-        sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out);
+        if (!sniff_banner(fd, rd_u32_le(hdr + 0x68), out.file_size, out)) {
+            return 22;
+        }
     }
 
     if (st.st_size < 0x4000) { out.truncated = true; return 22; }  // valid header, truncated ROM
@@ -263,6 +272,20 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
     if (!pread_full(fd, hdr + 0x160, 0x4000 - 0x160, 0x160)) {
         out.io_errno = errno; return 22;
     }
+
+    /* A DS-mode dump of a DSi-enhanced cart ends at the 0x80 NDS used
+     * size: the 0x210 total size (NDS + DSi areas) runs past the end of
+     * the file while the 0x80 size fits, and the DSi area is simply not
+     * in this file. Such a dump is processed as NDS at the 0x80 size
+     * (used below): no modcrypt detect can run on areas the file does
+     * not hold, and the secure area it does hold still decrypts.
+     * Unitcode 3 keeps the truncated-dump refusal, as does a file
+     * shorter than even the 0x80 size. */
+    uint32_t nds_used_size = rd_u32_le(hdr + 0x80);
+    uint32_t dsi_total_size = rd_u32_le(hdr + 0x210);
+    out.dsi_area_missing = unitcode == 2 && dsi_total_size != 0 &&
+                           (uint64_t)dsi_total_size > out.file_size &&
+                           (uint64_t)nds_used_size <= out.file_size;
 
     if (out.arm9_rom_offset >= 0x4000) {
         if (st.st_size < 0x4008) { out.truncated = true; return 22; }
@@ -284,7 +307,13 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
 
     struct NdsModcryptArea areas[2] = {};
     if (wants & NDS_SNIFF_WANT_MODCRYPT) {
-        if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
+        if (out.dsi_area_missing) {
+            /* DS-mode dump: the modcrypt areas lie in the DSi area this
+             * file does not hold, so there is no state to detect -- and
+             * no modcrypt op can run on it. Report the checked NONE a
+             * ROM with no areas in this file reports. */
+            out.modcrypt = NDS_MODCRYPT_STATE_NONE;
+        } else if ((unitcode & 2) == 0 || nds_modcrypt_areas(hdr, areas) == 0) {
             /* Checked: a non-DSi ROM, or a DSi one with no areas. */
             out.modcrypt = NDS_MODCRYPT_STATE_NONE;
         } else {
@@ -294,19 +323,23 @@ int nds_sniff_fd(int fd, NdsInfo &out, int wants) {
              * HMAC is an IO error (22), not an unknown verdict: the state
              * could not be checked at all. */
             enum NdsModcryptState state = NDS_MODCRYPT_STATE_UNKNOWN;
+            errno = 0;
             int modcrypt_rc = nds_modcrypt_detect_state(fd, hdr, areas, out.file_size,
                                           &state);
             if (modcrypt_rc != 0) {
-                out.io_errno = modcrypt_rc;
+                /* The detect's own rc is always EIO; report the failed
+                 * read's errno instead (0 when none is available: a
+                 * short read at EOF, or a crypto failure). */
+                out.io_errno = errno;
                 return 22;
             }
             out.modcrypt = state;
         }
     }
 
-    uint32_t used = rd_u32_le(hdr + 0x80);
-    if ((unitcode & 2) && rd_u32_le(hdr + 0x210) != 0) {
-        used = rd_u32_le(hdr + 0x210);
+    uint32_t used = nds_used_size;
+    if (!out.dsi_area_missing && (unitcode & 2) && dsi_total_size != 0) {
+        used = dsi_total_size;
     }
     /* A retail dump carries the 0x88-byte Download Play RSA signature
      * ("ac" + 0x0001) right past the used size; trimming to the used
@@ -364,7 +397,15 @@ int nds_check_complete(const NdsInfo &info,
         }
         return 23;
     }
-    if (info.trim_size <= info.file_size) return 0;
+    if (info.trim_size <= info.file_size) {
+        /* The one finding a complete file can still carry: a DS-mode
+         * dump processed at its 0x80 NDS used size. Both process paths
+         * run this check exactly once, so the note is logged here. */
+        if (info.dsi_area_missing && log) {
+            log("DSi area missing (DS-mode dump); processing as NDS");
+        }
+        return 0;
+    }
     if (log) {
         log("ERR: file is shorter than the used size in its header "
             "(truncated dump?)");
@@ -419,7 +460,9 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
      * shorter than the used size its header claims, are refused
      * (23) for every op set -- including a plain copy (ops 0),
      * which must not succeed silently on a file its own header says
-     * is incomplete. It is the only truncation refusal here. */
+     * is incomplete. It is the only truncation refusal that reads only
+     * the sniff info; the secure-area length refusal below stays with
+     * the staged file it checks. */
     if (int rc = nds_check_complete(info, log); rc != 0) return rc;
 
     /* The staged file is opened once, O_RDWR, and every step below
@@ -476,6 +519,15 @@ int nds_process_staged(const char *path, int ops, const NdsInfo &info,
     if ((ops & NDS_OP_SECURE_DECRYPT) && file_size < 0x8000) {
         emit("ERR: file is truncated inside the secure area");
         return 23;
+    }
+    if ((ops & NDS_OP_MODCRYPT_DECRYPT) && info.dsi_area_missing) {
+        /* A DS-mode dump holds no DSi area, so the modcrypt areas are
+         * not in this file to toggle (the sniff reported NONE for
+         * exactly that reason): 21, like the other op-not-applicable
+         * refusals here, rather than the not-checked refusal below. */
+        emit("ERR: DSi area missing (DS-mode dump); the modcrypt areas "
+             "are not in this file");
+        return 21;
     }
     if ((ops & NDS_OP_MODCRYPT_DECRYPT) &&
         info.modcrypt == NDS_MODCRYPT_STATE_UNCHECKED) {
