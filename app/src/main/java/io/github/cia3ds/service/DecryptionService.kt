@@ -17,6 +17,7 @@ import io.github.cia3ds.R
 import io.github.cia3ds.jni.ActualFormat
 import io.github.cia3ds.jni.Cia3ds
 import io.github.cia3ds.jni.CiaProfile
+import io.github.cia3ds.jni.CiaProfileAttempt
 import io.github.cia3ds.jni.DecryptMetadata
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.DecryptUpdate
@@ -342,16 +343,22 @@ class DecryptionService : Service() {
             LogStream.append("== batch start: ${items.size} item(s) ==")
             // The one volume resolution for this batch, taken
             // lazily at the first item's first space check and
-            // reused by every item and phase: resolving the
-            // destination volume (provider query, fd open) is the
-            // expensive part, every output of this batch lands in
-            // the same folder on the same volume, and only the
-            // charge drawn on the volumes changes between checks.
-            // refreshed() (per item below, and after each zip
-            // extract) re-reads the free-space StatFs of the
-            // resolved paths -- the previous item's output and
-            // temp deletion, this item's extracted temp -- without
-            // re-resolving any volume.
+            // reused by every item and phase: resolving the cache
+            // volume is a local StatFs and the destination volume
+            // an fd open on the first item's output, every output
+            // of this batch lands in the same folder on the same
+            // volume. refreshed() (per item below, and after each
+            // zip extract) re-reads the free space of both
+            // volumes -- the previous item's output and temp
+            // deletion, this item's extracted temp -- without
+            // re-resolving the destination volume to a path: it
+            // re-opens the current item's output uri and StatFs'es
+            // it through its fd. The current item's output, not
+            // the resolution-time one: a failed, skipped or
+            // cancelled item's output is taken back (deleted), so
+            // re-opening the first item's output would fail at
+            // every later refresh and keep gating later items on
+            // the batch-start destination snapshot.
             var spaceVolumes: SpaceVolumes? = null
             try {
                 items.forEachIndexed { index, item ->
@@ -361,11 +368,15 @@ class DecryptionService : Service() {
                     batchLog.beginItem(index, items.size, item.displayName)
                     // Re-read free space for this item: the last
                     // item's output shrank the destination and its
-                    // temp deletion freed cache again. StatFs of
-                    // the already-resolved paths only (see the
-                    // batch-level spaceVolumes above); a no-op for
-                    // the first item, which resolves lazily below.
-                    spaceVolumes = spaceVolumes?.refreshed()
+                    // temp deletion freed cache again. Cache by
+                    // path, destination by re-opening this item's
+                    // output uri (prep-created and not yet deleted;
+                    // null only for a prep-decided no-op item,
+                    // which refreshed() falls back to the stored
+                    // uri for) -- see the batch-level spaceVolumes
+                    // above. The ?. makes it a no-op for the first
+                    // item, which resolves lazily below.
+                    spaceVolumes = spaceVolumes?.refreshed(item.output)
                     // The item's lines live only in batchLog's
                     // section for this item: addLog appends there
                     // (O(1), no publish, no second copy anywhere --
@@ -440,10 +451,15 @@ class DecryptionService : Service() {
                     // charges, where the staged copy is not yet out
                     // of the free total; a zip item's temp is a
                     // regular file the native side reads by fd, so
-                    // it never needs staging.
+                    // it never needs staging. It arrives as a
+                    // provider invoked only when this charge's
+                    // flags would use it (a 3DS charge): the
+                    // multiplier ignores staging for NDS/TWL, so
+                    // the probe (a provider round-trip) never runs
+                    // for those, nor for any pre-extract charge.
                     fun spaceCharge(
                         verdict: NdsVerdict,
-                        needsStaging: Boolean = false,
+                        needsStaging: () -> Boolean = { false },
                         zipTemp: Boolean = false,
                     ): Pair<Long, Long> {
                         val (isNds, isTwlCia) = spaceFlagsForVerdict(verdict, item.isCia)
@@ -451,10 +467,8 @@ class DecryptionService : Service() {
                             item.inputSizeBytes,
                             isNds = isNds,
                             isTwlCia = isTwlCia,
-                            needsStaging = needsStaging,
+                            needsStaging = if (!isNds && !isTwlCia) needsStaging() else false,
                             zipTemp = zipTemp,
-                            threeDsRomName = item.isThreeDsRom,
-                            useNcsdRebuild = format.useNcsdRebuild,
                         )
                     }
 
@@ -499,21 +513,36 @@ class DecryptionService : Service() {
                             return DecryptResult.AlreadyDecrypted
                         }
                         val outputUri = item.output ?: return alreadyDecryptedSkip()
-                        // A direct 3DS input's profile is sniffed
-                        // up front (header preads only), so a
-                        // decided no-op needs no staging probe and
-                        // no space charge either. A carried NDS
-                        // info decides here too, before a zip
-                        // entry is extracted for a second time.
-                        var directProfile: CiaProfile? = null
+                        // The item's 3DS profile, carried from prep
+                        // or the single-file preview when one was
+                        // handed along (Settled, null included): the
+                        // service decides from it and never sniffs
+                        // this uri again -- a pipe-backed direct
+                        // input settles null on every sniff, so a
+                        // retry here would only repeat it. An item
+                        // nobody profiled (NotTried; every zip entry,
+                        // whose profile prep never sniffs) is sniffed
+                        // once, below or here: a direct 3DS input up
+                        // front (header preads only), so a decided
+                        // no-op needs no staging probe and no space
+                        // charge either. A carried NDS info decides
+                        // here too, before a zip entry is extracted
+                        // for a second time.
+                        val carriedAttempt = item.ciaProfile
+                        var profileTried = carriedAttempt is CiaProfileAttempt.Settled
+                        var settledProfile: CiaProfile? =
+                            (carriedAttempt as? CiaProfileAttempt.Settled)?.profile
                         val directUri = (item.source as? BatchSource.Direct)?.uri
-                        if (directUri != null && item.verdict == NdsVerdict.NotNds) {
-                            directProfile = engine.ciaProfile(directUri)
+                        if (!profileTried && directUri != null &&
+                            item.verdict == NdsVerdict.NotNds
+                        ) {
+                            settledProfile = engine.ciaProfile(directUri)
+                            profileTried = true
                             ensureActive()
                         }
                         if (alreadyDecryptedNoOp(
                                 item.verdict, item.displayName, format, ndsFormat,
-                                directProfile,
+                                settledProfile,
                             )
                         ) {
                             return alreadyDecryptedSkip()
@@ -577,11 +606,12 @@ class DecryptionService : Service() {
                                 // snapshot taken for the pre-extract
                                 // check overstates free space by the
                                 // temp's size from here on. Refresh
-                                // its StatFs (the destination volume
-                                // stays the batch's one resolution)
-                                // so the pre-sniff check gates on
-                                // fresh free space.
-                                spaceVolumes = spaceVolumes?.refreshed()
+                                // both volumes (cache by path, the
+                                // destination by re-opening this
+                                // item's output uri, which still
+                                // exists here) so the pre-sniff check
+                                // gates on fresh free space.
+                                spaceVolumes = spaceVolumes?.refreshed(outputUri)
                                 Uri.fromFile(tmp)
                             }
                         }
@@ -604,15 +634,22 @@ class DecryptionService : Service() {
                         // input whole into cache (a direct file on
                         // a pipe/streaming provider; a zip item's
                         // temp is a regular file it reads by fd).
-                        // Detected once per item, here on the job's
-                        // IO thread; the charge is drawn on it at
-                        // the pre- and post-sniff checks alike.
-                        val itemNeedsStaging =
+                        // Lazy: probing opens the provider, and the
+                        // charge reads it only for a 3DS charge (see
+                        // spaceCharge) -- an NDS/TWL item, a decided
+                        // no-op above, or a job the user continued
+                        // past low space never pays for the probe.
+                        // When it does run it runs once, here on the
+                        // job's IO thread, and the charge is drawn
+                        // on it at the pre- and post-sniff checks
+                        // alike.
+                        val itemNeedsStaging by lazy {
                             if (item.source is BatchSource.Direct) {
                                 inputNeedsStaging(this@DecryptionService, inputUri)
                             } else {
                                 false
                             }
+                        }
                         // Space before the sniff: when the sniff does
                         // run on a DSiWare CIA it stages the CIA and
                         // extracts its SRL (native/jni/nds_jni.cpp
@@ -626,7 +663,7 @@ class DecryptionService : Service() {
                         if (!ignoreLowSpace && item.verdict != NdsVerdict.NotNds) {
                             val charge = spaceCharge(
                                 item.verdict,
-                                needsStaging = itemNeedsStaging,
+                                needsStaging = { itemNeedsStaging },
                             )
                             preSniffCharge = charge
                             preSniffResult = checkSpace(charge.first, charge.second)
@@ -648,10 +685,16 @@ class DecryptionService : Service() {
                         // header profile, sniffed on the input (for
                         // a zip entry, on its extracted temp -- the
                         // extraction was the sniff, and no second
-                        // one follows). A decided no-op skips here,
-                        // before the space gate, so no charge can
-                        // fail it and no engine runs for it.
-                        val profile = directProfile ?: if (sniffedInfo == null &&
+                        // one follows) -- unless the item already
+                        // carries a settled profile (prep, a preview,
+                        // or the up-front sniff above), in which case
+                        // that profile decides here and this uri is
+                        // never sniffed twice. A decided no-op skips
+                        // here, before the space gate, so no charge
+                        // can fail it and no engine runs for it.
+                        val profile = if (profileTried) {
+                            settledProfile
+                        } else if (sniffedInfo == null &&
                             sniffResult !is NdsSniffResult.Failed
                         ) {
                             engine.ciaProfile(inputUri).also { ensureActive() }
@@ -763,10 +806,17 @@ class DecryptionService : Service() {
                         } catch (t: Throwable) {
                             DecryptResult.Failure(t.message ?: "crash")
                         }
-                        val (cacheBytes, destBytes) = spaceCharge(
-                            if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
-                            needsStaging = itemNeedsStaging,
-                        )
+                        // Lazy, like the staging probe inside it:
+                        // the branches above (a pre-sniff low, a
+                        // failed sniff, a low-space Continue) never
+                        // draw this charge, so neither the charge
+                        // nor its probe runs for them.
+                        val sniffedCharge by lazy {
+                            spaceCharge(
+                                if (sniffedInfo != null) NdsVerdict.Nds(sniffedInfo) else NdsVerdict.NotNds,
+                                needsStaging = { itemNeedsStaging },
+                            )
+                        }
                         return if (preSniffLow != null) {
                             lowSpaceFailure(preSniffLow.needed, preSniffLow.available)
                         } else if (sniffResult is NdsSniffResult.Failed) {
@@ -791,8 +841,8 @@ class DecryptionService : Service() {
                             // the sniff reclassified the item --
                             // still gets its own check.
                             preSniffResult?.takeIf {
-                                preSniffCharge == (cacheBytes to destBytes)
-                            } ?: checkSpace(cacheBytes, destBytes)) {
+                                preSniffCharge == sniffedCharge
+                            } ?: checkSpace(sniffedCharge.first, sniffedCharge.second)) {
                             is SpaceCheckResult.Low -> lowSpaceFailure(space.needed, space.available)
                             is SpaceCheckResult.Ok -> {
                                 val msg = lowSpaceLogLine(item.inputSizeBytes, space.needed, space.available).replace("failed", "ok")
@@ -1168,11 +1218,19 @@ data class BatchItem(
     val verdict: NdsVerdict = NdsVerdict.Unknown,
     // The entry-name facts the space charges need, set once at prep
     // where the entry name is known: whether the entry is a .cia
-    // (an unsettled one is charged as DSiWare) and whether it is a
-    // 3DS ROM name. Never re-derived by the service from
-    // displayName, which is only a human-readable label.
+    // (an unsettled one is charged as DSiWare). Never re-derived by
+    // the service from displayName, which is only a human-readable
+    // label.
     val isCia: Boolean = false,
-    val isThreeDsRom: Boolean = false,
+    // The header-only 3DS profile for this item when one has been
+    // sniffed (batch prep for a direct file, or the single-file
+    // preview), next to the verdict the way NdsInfo rides on it.
+    // Settled -- even settled to null, a pipe fd the sniff cannot
+    // pread -- means the service decides the already-decrypted
+    // no-op from it and never sniffs this uri a second time; an
+    // item nobody profiled stays NotTried and the service sniffs
+    // it once (a zip entry on its extracted temp).
+    val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
 )
 
 sealed interface BatchSource {

@@ -25,25 +25,6 @@ class SpaceCheckTest {
     }
 
     @Test
-    fun ncsdBaseIsDirectFdPeakWithStagingChargedExplicitly() {
-        assertEquals(
-            3.0,
-            spaceHeadroomMultiplier(
-                isNds = false, threeDsRomName = true, useNcsdRebuild = true,
-            ),
-            0.0,
-        )
-        assertEquals(
-            4.0,
-            spaceHeadroomMultiplier(
-                isNds = false, needsStaging = true,
-                threeDsRomName = true, useNcsdRebuild = true,
-            ),
-            0.0,
-        )
-    }
-
-    @Test
     fun ndsAndTwlBasesAlreadyCountTheirStagedCopy() {
         // The pipe stage is the same copy those bases count, not
         // an extra one.

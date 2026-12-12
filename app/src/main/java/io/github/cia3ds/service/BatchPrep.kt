@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
 import io.github.cia3ds.jni.Cia3ds
+import io.github.cia3ds.jni.CiaProfileAttempt
 import io.github.cia3ds.jni.DecryptResult
 import io.github.cia3ds.jni.NdsOutputFormat
 import io.github.cia3ds.jni.NdsSniffResult
@@ -17,7 +18,6 @@ import io.github.cia3ds.jni.alreadyDecryptedNoOp
 import io.github.cia3ds.prefs.applyTemplate
 import io.github.cia3ds.util.ZipEntryInfo
 import io.github.cia3ds.util.isCiaName
-import io.github.cia3ds.util.isThreeDsRomName
 import io.github.cia3ds.util.settleZipEntryVerdict
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -25,14 +25,18 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
 // One supported file from a multi-pick: its uri and name, its size
-// for the space charges, and the verdict the pick-time settle stamped
-// on it (Unknown until that settle lands, or when its sniff failed --
-// batch prep retries those, as it does unsettled zip entries).
+// for the space charges, the verdict the pick-time settle stamped
+// on it (Unknown until that settle lands, or when its sniff failed
+// -- batch prep retries those, as it does unsettled zip entries),
+// and the 3DS header profile its tile preview settled, when the
+// preview fetched one (NotTried until then: prep sniffs the file
+// itself rather than re-reading what a preview already settled).
 data class MultiPickEntryInfo(
     val uri: Uri,
     val name: String,
     val size: Long,
     val verdict: NdsVerdict = NdsVerdict.Unknown,
+    val ciaProfile: CiaProfileAttempt = CiaProfileAttempt.NotTried,
 )
 
 // The output name for one item: the templated candidate, uniquified
@@ -317,7 +321,6 @@ suspend fun buildBatchItemsForZip(
                         inputSizeBytes = entry.size,
                         verdict = verdict,
                         isCia = entryName.isCiaName(),
-                        isThreeDsRom = entryName.isThreeDsRomName(),
                     )
                 )
                 continue
@@ -341,7 +344,6 @@ suspend fun buildBatchItemsForZip(
                     inputSizeBytes = entry.size,
                     verdict = verdict,
                     isCia = entryName.isCiaName(),
-                    isThreeDsRom = entryName.isThreeDsRomName(),
                 )
             )
         }
@@ -408,21 +410,31 @@ suspend fun buildBatchItemsForDirect(
             }
             // The direct twin of the zip prep decision: an
             // already-decrypted no-op gets no output file. An NDS
-            // verdict decides from its carried info; a 3DS
-            // verdict needs the header-only profile, sniffed here
-            // (preads only -- a pipe input settles nothing and
-            // keeps its output file, for the service's sniff to
-            // decide on the staged copy).
-            val profile = if (verdict == NdsVerdict.NotNds) {
-                try {
-                    Cia3ds.get(ctx).ciaProfile(entry.uri)
-                } catch (t: Throwable) {
-                    if (t is CancellationException) throw t
-                    null
+            // verdict decides from its carried info; a 3DS verdict
+            // needs the header-only profile. A profile the tile
+            // preview already settled rides on the entry and is
+            // used as handed; otherwise it is sniffed here (preads
+            // only -- a pipe input settles null and keeps its
+            // output file). Either way the settled attempt --
+            // null included -- rides on the BatchItem, so the
+            // service decides from it and never sniffs this uri a
+            // second time.
+            val profileAttempt = if (verdict == NdsVerdict.NotNds) {
+                when (val carried = entry.ciaProfile) {
+                    is CiaProfileAttempt.Settled -> carried
+                    CiaProfileAttempt.NotTried -> CiaProfileAttempt.Settled(
+                        try {
+                            Cia3ds.get(ctx).ciaProfile(entry.uri)
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            null
+                        }
+                    )
                 }
             } else {
-                null
+                entry.ciaProfile
             }
+            val profile = (profileAttempt as? CiaProfileAttempt.Settled)?.profile
             if (alreadyDecryptedNoOp(verdict, entry.name, format, ndsFormat, profile)) {
                 out.add(
                     BatchItem(
@@ -432,7 +444,7 @@ suspend fun buildBatchItemsForDirect(
                         inputSizeBytes = entry.size,
                         verdict = verdict,
                         isCia = entry.name.isCiaName(),
-                        isThreeDsRom = entry.name.isThreeDsRomName(),
+                        ciaProfile = profileAttempt,
                     )
                 )
                 continue
@@ -456,7 +468,7 @@ suspend fun buildBatchItemsForDirect(
                     inputSizeBytes = entry.size,
                     verdict = verdict,
                     isCia = entry.name.isCiaName(),
-                    isThreeDsRom = entry.name.isThreeDsRomName(),
+                    ciaProfile = profileAttempt,
                 )
             )
         }

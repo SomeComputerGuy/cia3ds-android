@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
@@ -269,27 +270,20 @@ class Cia3ds private constructor(private val appCtx: Context) {
     // the native call failed): callers then fall through to the
     // engine, whose own sniff settles the same question. A TWL
     // CIA settles null here too -- it is an NDS-family input, and
-    // the NDS sniff decides for it. Cancellation propagates, with
-    // the same stale-flag discipline as ndsInfo above.
+    // the NDS sniff decides for it. Cancellation propagates as a
+    // plain coroutine check before the call: nativeCiaProfile
+    // never reads the job cancel flag (g_cancel), so there is no
+    // stale flag to clear and no nativeJobMutex to take for it --
+    // the native side serializes on g_process_mutex regardless.
     suspend fun ciaProfile(input: Uri): CiaProfile? = withContext(Dispatchers.IO) {
         try {
+            currentCoroutineContext().ensureActive()
             val pfd = appCtx.contentResolver.openFileDescriptor(input, "r")
                 ?: return@withContext null
             pfd.use { pfd ->
-                nativeJobMutex.lock()
-                try {
-                    runCatching { nativeClearCancel() }
-                    if (currentCoroutineContext().job.isCancelled) {
-                        throw CancellationException()
-                    }
-                } finally {
-                    nativeJobMutex.unlock()
-                }
                 val r = nativeCiaProfile(pfd.fd) ?: return@use null
                 CiaProfile(
-                    titleId = r.titleId,
                     kind = TitleKind.fromNative(r.kind),
-                    version = r.version,
                     alreadyDecrypted = r.alreadyDecrypted,
                     isNcsd = r.isNcsd,
                 )
@@ -596,9 +590,7 @@ class Cia3ds private constructor(private val appCtx: Context) {
     }
 
     class CiaProfileResult {
-        @JvmField var titleId: String = ""
         @JvmField var kind: String = ""
-        @JvmField var version: String = ""
         @JvmField var alreadyDecrypted: Boolean = false
         @JvmField var isNcsd: Boolean = false
     }
@@ -653,12 +645,24 @@ data class GamePreview(
 // The header-only 3DS profile ciaProfile settles: the same fields
 // preview carries for the decision, without the icon/name work.
 data class CiaProfile(
-    val titleId: String = "",
     val kind: TitleKind = TitleKind.Unknown,
-    val version: String = "",
     val alreadyDecrypted: Boolean = false,
     val isNcsd: Boolean = false,
 )
+
+// The tri-state of a carried 3DS header profile (the 3DS twin of
+// NdsVerdict's carrying of NdsInfo): not tried yet, or settled --
+// including settled to null, which is a legitimate result (a pipe
+// fd the header sniff cannot pread, or a file that is not a
+// CIA/NCSD) that a second sniff on the same uri would only repeat.
+// Callers unwrap with (attempt as? Settled)?.profile for the
+// already-decrypted decision, which reads null either way, and
+// use the Settled arm itself to tell "already sniffed" from
+// "sniff it now".
+sealed interface CiaProfileAttempt {
+    data object NotTried : CiaProfileAttempt
+    data class Settled(val profile: CiaProfile?) : CiaProfileAttempt
+}
 
 fun interface NativeProgressCallback {
     fun onProgress(percent: Int, message: String)
