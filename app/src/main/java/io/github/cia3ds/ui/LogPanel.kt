@@ -45,8 +45,8 @@ fun LogPanel(
     var sizeBefore by previousSize
     // Whether this composition has already judged its first size:
     // the first pass after a return/recreation restores the held
-    // position instantly (scrollToItem) instead of animating a
-    // replay to the bottom.
+    // position instantly instead of animating a replay to the
+    // bottom.
     var restored by remember { mutableStateOf(false) }
 
     // Pin to the bottom only when the reader already is there:
@@ -62,21 +62,29 @@ fun LogPanel(
             return@LaunchedEffect
         }
         // Restored pass with nothing appended while away: the held
-        // list state already sits at the reading position, so just
-        // settle it there instantly.
-        if (!restored && sizeBefore == lines.size) {
-            restored = true
-            listState.scrollToItem(listState.firstVisibleItemIndex.coerceAtMost(lines.size - 1))
+        // list state already sits at the reading position (index
+        // and within-item offset), so there is nothing to do --
+        // scrolling to the first visible index would drop the
+        // held offset and jump a mid-line reader to the item top.
+        val isRestorePass = !restored
+        restored = true
+        if (isRestorePass && sizeBefore == lines.size) {
             return@LaunchedEffect
         }
-        restored = true
         val wasAtBottom = lines.size < sizeBefore ||
             sizeBefore == 0 ||
             listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
                 ?.let { it >= sizeBefore - 1 } ?: true
         sizeBefore = lines.size
         if (wasAtBottom) {
-            listState.animateScrollToItem(lines.size - 1)
+            // A restore that must land at the bottom after lines
+            // grew while away goes there instantly; only an append
+            // while on screen animates.
+            if (isRestorePass) {
+                listState.scrollToItem(lines.size - 1)
+            } else {
+                listState.animateScrollToItem(lines.size - 1)
+            }
         }
     }
 
